@@ -1,0 +1,477 @@
+/*
+ * Copyright (c) 2027 fsyyft-ai
+ * Licensed under the MIT License. See the LICENSE file in the project root.
+ * SPDX-License-Identifier: MIT
+ */
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Script } from 'node:vm';
+
+const artifact = fileURLToPath(new URL('../dist/client.js', import.meta.url));
+const script = new Script(readFileSync(artifact, 'utf8'), { filename: artifact });
+const packageName = '@fsyyft-ai/dsh-feishu-bridge';
+const secretRef = 'DSH_FEISHU_BRIDGE_APP_SECRET';
+const slotName = 'plugins.bundle.config';
+
+// Model the React boundary. Render explicitly after events and flush effects after each render.
+function createRenderer() {
+  const hooks = [];
+  const effects = [];
+  let nextHook = 0;
+  const react = {
+    createElement(type, props, ...children) { return { type, props: props ?? {}, children }; },
+    useState(initial) {
+      const index = nextHook++;
+      if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial;
+      return [hooks[index], update => {
+        hooks[index] = typeof update === 'function' ? update(hooks[index]) : update;
+      }];
+    },
+    useRef(initial) {
+      const index = nextHook++;
+      return hooks[index] ??= { current: initial };
+    },
+    useEffect(effect, dependencies) {
+      const index = nextHook++;
+      const previous = hooks[index];
+      if (previous && dependencies.every((value, i) => Object.is(value, previous.dependencies[i]))) return;
+      effects.push(() => {
+        previous?.dispose();
+        hooks[index] = { dependencies, dispose: effect() };
+      });
+    },
+  };
+  return {
+    react,
+    render(component, props) {
+      nextHook = 0;
+      let root = component(props);
+      while (typeof root.type === 'function') root = root.type(root.props);
+      effects.splice(0).forEach(run => run());
+      return root;
+    },
+    unmount() {
+      for (const hook of hooks) hook?.dispose?.();
+      hooks.length = 0;
+    },
+  };
+}
+
+function createForm(initial = { status: 'ready', writable: true, revision: 1 }) {
+  let snapshot = initial;
+  let listener;
+  const calls = [];
+  return {
+    calls,
+    mutator: async () => true,
+    getSnapshot() { return snapshot; },
+    subscribe(next) {
+      assert.equal(listener, undefined);
+      listener = next;
+      return () => { listener = undefined; };
+    },
+    hasSubscriber() { return listener !== undefined; },
+    publish(next) { snapshot = next; listener?.(); },
+    async mutate(ops, revision) {
+      calls.push({ ops: structuredClone(ops), revision });
+      return this.mutator(ops, revision);
+    },
+  };
+}
+
+function setup(options = {}) {
+  const renderer = createRenderer();
+  const form = options.form ?? createForm();
+  const operations = [];
+  const cleanup = [];
+  let httpFetch = () => assert.fail('diagnostics must be triggered manually');
+  let registration;
+  let component;
+  let messages;
+  let locale = options.locale ?? 'en';
+  const window = {
+    __ModuleLoader__: { load(value) { registration = value; } },
+    fetch(url, init) { return httpFetch(url, init); },
+  };
+  script.runInNewContext({ window });
+  assert.equal(registration.id, packageName);
+  const plugin = registration.factory(id => {
+    assert.equal(id, 'react');
+    return renderer.react;
+  });
+  plugin.apply({
+    effect(activate, label) { operations.push(['effect', label]); cleanup.push(activate()); },
+    configForms: Object.hasOwn(options, 'configForms') ? options.configForms : {
+      get(id) { operations.push(['getForm', id]); return form; },
+    },
+    remote: Object.hasOwn(options, 'remote') ? options.remote : { credentials: options.credentials },
+    locale: {
+      register(namespace, dictionaries) {
+        operations.push(['locale', namespace]);
+        messages = structuredClone(dictionaries);
+        return () => operations.push(['unregisterLocale', namespace]);
+      },
+    },
+    slots: {
+      inject(name, activate) { operations.push(['injectSlot', name]); cleanup.push(activate()); },
+      register(spec, view) {
+        operations.push(['registerSlot', structuredClone(spec)]);
+        component = view;
+        return () => operations.push(['unregisterSlot', spec.name]);
+      },
+    },
+  });
+  const translate = key => {
+    assert.ok(Object.hasOwn(messages[locale], key), `missing ${locale} translation for ${key}`);
+    return messages[locale][key];
+  };
+  return {
+    form, plugin, messages, translate, operations,
+    locale(nextLocale) { locale = nextLocale; },
+    render() { return renderer.render(component, { t: translate }); },
+    fetch(next) { httpFetch = next; },
+    dispose() { renderer.unmount(); cleanup.reverse().forEach(dispose => dispose()); },
+  };
+}
+
+function nodes(root, predicate) {
+  if (!root || typeof root !== 'object') return [];
+  return [...(predicate(root) ? [root] : []), ...root.children.flatMap(node => nodes(node, predicate))];
+}
+
+function node(root, predicate) {
+  const matches = nodes(root, predicate);
+  assert.equal(matches.length, 1);
+  return matches[0];
+}
+
+function field(root, name) { return node(root, el => ['input', 'select'].includes(el.type) && el.props.name === name); }
+function text(root) {
+  if (!root || typeof root !== 'object') return root ?? '';
+  return root.children.map(text).join('');
+}
+function diagnostics(root) { return nodes(root, el => el.type === 'dd').map(text); }
+function button(root, label) { return node(root, el => el.type === 'button' && text(el) === label); }
+function update(ui, name, target) { field(ui.render(), name).props.onChange({ target }); }
+function submit(ui) {
+  let prevented = false;
+  const result = ui.render().props.onSubmit({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  return result;
+}
+function refresh(ui) { return button(ui.render(), ui.translate('refreshDiagnostics')).props.onClick(); }
+function deferred() {
+  let resolve;
+  const promise = new Promise(accept => { resolve = accept; });
+  return { promise, resolve };
+}
+
+function assertFeedback(ui, label, role = 'alert') {
+  const root = ui.render();
+  assert.ok(nodes(root, el => el.props.role === role && text(el) === ui.translate(label)).length, label);
+  return root;
+}
+
+test('classic registration binds the package slot, namespaced locale and Host config form', () => {
+  const ui = setup();
+  assert.deepEqual(Array.from(ui.plugin.inject), ['slots', 'configForms', 'locale', 'remote', 'remote.credentials']);
+  assert.deepEqual(ui.operations, [
+    ['effect', 'feishu-bridge.locale'], ['locale', packageName], ['injectSlot', slotName],
+    ['registerSlot', { name: slotName, key: packageName, locale: packageName }],
+  ]);
+  assert.deepEqual(Object.keys(ui.messages.zh).sort(), Object.keys(ui.messages.en).sort());
+  for (const locale of ['en', 'zh']) {
+    const meta = JSON.parse(readFileSync(new URL(`../locale/${locale}.json`, import.meta.url), 'utf8')).meta;
+    assert.ok(meta.title.length > 0);
+    assert.match(meta.description, /\/compact/);
+  }
+  assert.equal(ui.form.hasSubscriber(), false);
+  assert.equal(ui.render().type, 'form');
+  assert.deepEqual(ui.operations.at(-1), ['getForm', 'dsh-feishu-bridge']);
+  assert.equal(ui.form.hasSubscriber(), true);
+  ui.locale('zh');
+  assert.equal(button(ui.render(), '保存').props.disabled, false);
+  ui.dispose();
+  assert.equal(ui.form.hasSubscriber(), false);
+  assert.deepEqual(ui.operations.slice(-2), [['unregisterSlot', slotName], ['unregisterLocale', packageName]]);
+});
+
+test('missing settings services or forms render the localized unavailable message', () => {
+  for (const configForms of [undefined, { get: () => undefined }, { get() { throw new Error('private details'); } }]) {
+    const ui = setup({ configForms });
+    const root = ui.render();
+    assert.equal(root.type, 'p');
+    assert.equal(root.props.role, 'status');
+    assert.equal(text(root), ui.translate('unavailable'));
+  }
+});
+
+test('form defaults, Host overrides and field options are visible with the secret masked', () => {
+  const ui = setup();
+  const root = ui.render();
+  for (const [name, expected] of Object.entries({
+    appId: '', allowOpenIds: '', domain: 'feishu', ackEmoji: 'Get', reactionEmoji: 'OnIt', doneEmoji: 'Done',
+    progressStyle: 'card', progressVisibleLimit: 10, compactTimeoutSeconds: 300,
+  })) assert.equal(field(root, name).props.value, expected, name);
+  for (const [name, expected] of Object.entries({ enableFeishuCard: true, groupReplyAll: true, injectSender: false })) {
+    assert.equal(field(root, name).props.checked, expected, name);
+  }
+  assert.deepEqual(field(root, 'domain').children.map(el => el.props.value), ['feishu', 'lark']);
+  assert.deepEqual(field(root, 'progressStyle').children.map(el => el.props.value), ['card', 'none']);
+  assert.deepEqual(diagnostics(root), Array(4).fill(ui.translate('unverified')));
+  assert.equal(root.props.noValidate, true);
+  assert.ok(text(root).includes(ui.translate('replyToTrigger')));
+  assert.ok(text(root).includes(ui.translate('outputScope')));
+  ui.form.publish({ status: 'ready', writable: true, revision: 2, value: {
+    appId: 'Host app', appSecret: 'never-render-this-secret', injectSender: true, enableFeishuCard: false,
+    compactTimeoutSeconds: 0, ackEmoji: '', allowOpenIds: null,
+  } });
+  const updated = ui.render();
+  assert.equal(field(updated, 'appId').props.value, 'Host app');
+  assert.equal(field(updated, 'appId').props.autoComplete, 'off');
+  assert.equal(field(updated, 'appSecret').props.type, 'password');
+  assert.equal(field(updated, 'appSecret').props.autoComplete, 'new-password');
+  assert.equal(field(updated, 'appSecret').props.value, '');
+  assert.equal(field(updated, 'injectSender').props.checked, true);
+  assert.equal(field(updated, 'enableFeishuCard').props.checked, false);
+  assert.equal(field(updated, 'compactTimeoutSeconds').props.value, 0);
+  assert.equal(field(updated, 'ackEmoji').props.value, '');
+  assert.equal(field(updated, 'allowOpenIds').props.value, '');
+  assert.doesNotMatch(JSON.stringify(updated), /never-render-this-secret/);
+});
+
+test('loading, unavailable, and read-only snapshots block saves and update without remounting', async () => {
+  const form = createForm({ status: 'loading', writable: false, value: null });
+  const ui = setup({ form });
+  assert.equal(button(assertFeedback(ui, 'loading'), ui.translate('save')).props.disabled, true);
+  await submit(ui);
+  form.publish({ status: 'ready', writable: true, revision: 1, value: { appId: 'previous' } });
+  update(ui, 'appId', { value: 'draft' });
+  form.publish({ status: 'unavailable', writable: false });
+  const unavailable = assertFeedback(ui, 'unavailable');
+  assert.equal(button(unavailable, ui.translate('reload')).props.disabled, true);
+  await submit(ui);
+  form.publish({ status: 'ready', writable: false, revision: 2, value: { appId: 'read-only' } });
+  const readOnly = assertFeedback(ui, 'readOnly');
+  assert.equal(field(readOnly, 'appId').props.disabled, true);
+  assert.equal(button(readOnly, ui.translate('reload')).props.disabled, false);
+  await submit(ui);
+  button(readOnly, ui.translate('reload')).props.onClick();
+  assert.equal(field(ui.render(), 'appId').props.value, 'read-only');
+  assert.deepEqual(form.calls, []);
+});
+
+test('a stale draft preserves edits and its revision until reload clears them', async () => {
+  const ui = setup();
+  update(ui, 'appId', { value: 'my draft' });
+  update(ui, 'appSecret', { value: 'my stored draft secret' });
+  ui.form.publish({ status: 'ready', writable: true, revision: 2, value: { appId: 'other editor' } });
+  let root = assertFeedback(ui, 'conflict');
+  assert.equal(field(root, 'appId').props.value, 'my draft');
+  assert.equal(field(root, 'appSecret').props.value, 'my stored draft secret');
+  update(ui, 'domain', { value: 'lark' });
+  await submit(ui);
+  root = assertFeedback(ui, 'conflict');
+  assert.equal(field(root, 'domain').props.value, 'lark');
+  assert.deepEqual(ui.form.calls, []);
+  button(root, ui.translate('reload')).props.onClick();
+  root = assertFeedback(ui, 'reloaded');
+  assert.equal(field(root, 'appId').props.value, 'other editor');
+  assert.equal(field(root, 'appSecret').props.value, '');
+  assert.equal(field(root, 'domain').props.value, 'feishu');
+});
+
+test('validates both inclusive integer ranges and skips empty saves', async () => {
+  const ui = setup();
+  await submit(ui);
+  assertFeedback(ui, 'noChanges');
+  update(ui, 'appSecret', { value: '   ' });
+  await submit(ui);
+  assertFeedback(ui, 'noChanges');
+  for (const [key, invalid, message] of [
+    ['progressVisibleLimit', ['', '0', '65', '3.5'], 'invalidProgressLimit'],
+    ['compactTimeoutSeconds', ['', '-1', '2147484', '1.5'], 'invalidCompactTimeout'],
+  ]) {
+    for (const value of invalid) {
+      update(ui, key, { value });
+      assert.equal(field(ui.render(), key).props.value, value === '' ? '' : Number(value));
+      await submit(ui);
+      assertFeedback(ui, message);
+    }
+    update(ui, key, { value: key === 'progressVisibleLimit' ? '1' : '0' });
+  }
+  assert.deepEqual(ui.form.calls, []);
+  await submit(ui);
+  assertFeedback(ui, 'saved');
+  assert.deepEqual(ui.form.calls[0].ops.map(op => op.value), [1, 0]);
+  update(ui, 'progressVisibleLimit', { value: '64' });
+  update(ui, 'compactTimeoutSeconds', { value: '2147483' });
+  await submit(ui);
+  assertFeedback(ui, 'saved');
+  assert.deepEqual(ui.form.calls[1].ops.map(op => op.value), [64, 2147483]);
+});
+
+test('saves raw credentials before trimmed settings with an optimistic revision and blocks duplicate actions', async () => {
+  const writes = [];
+  const pending = deferred();
+  const ui = setup({ credentials: { set(ref, value) { writes.push([ref, value]); return pending.promise; } } });
+  ui.form.mutator = async () => { writes.push(['settings']); return true; };
+  update(ui, 'appSecret', { value: ' preserve whitespace ' });
+  update(ui, 'appId', { value: ' cli_dev ' });
+  update(ui, 'enableFeishuCard', { checked: false });
+  update(ui, 'domain', { value: 'lark' });
+  update(ui, 'progressStyle', { value: 'none' });
+  update(ui, 'progressVisibleLimit', { value: '25' });
+  const first = submit(ui);
+  let root = assertFeedback(ui, 'saving');
+  assert.equal(root.props['aria-busy'], true);
+  assert.equal(button(root, ui.translate('saving')).props.disabled, true);
+  assert.equal(button(root, ui.translate('reload')).props.disabled, true);
+  button(root, ui.translate('reload')).props.onClick();
+  await submit(ui);
+  assert.deepEqual(writes, [[secretRef, ' preserve whitespace ']]);
+  assert.deepEqual(ui.form.calls, []);
+  pending.resolve({ ok: true });
+  await first;
+  root = assertFeedback(ui, 'saved');
+  assert.equal(root.props['aria-busy'], false);
+  assert.equal(field(root, 'appSecret').props.value, '');
+  assert.deepEqual(nodes(root, el => text(el) === ui.translate('reloadHint')), []);
+  assert.deepEqual(writes, [[secretRef, ' preserve whitespace '], ['settings']]);
+  assert.deepEqual(ui.form.calls, [{ revision: 1, ops: [
+    { op: 'set', path: ['appId'], value: 'cli_dev' },
+    { op: 'set', path: ['enableFeishuCard'], value: false },
+    { op: 'set', path: ['domain'], value: 'lark' },
+    { op: 'set', path: ['progressStyle'], value: 'none' },
+    { op: 'set', path: ['progressVisibleLimit'], value: 25 },
+  ] }]);
+
+  update(ui, 'appSecret', { value: 'only the secret' });
+  await submit(ui);
+  assertFeedback(ui, 'saved');
+  assert.equal(ui.form.calls.length, 1);
+  assert.deepEqual(writes.at(-1), [secretRef, 'only the secret']);
+});
+
+test('missing and failed credential writes retain the draft and suppress remote error text', async () => {
+  const secret = 'raw confidential value';
+  for (const [remote, label] of [
+    [undefined, 'credentialsUnavailable'],
+    [{ credentials: {} }, 'credentialsUnavailable'],
+    [{ credentials: { set: async () => undefined } }, 'secretSaveFailed'],
+    [{ credentials: { set: async () => ({ ok: false, error: secret }) } }, 'secretSaveFailed'],
+    [{ credentials: { set: async () => { throw new Error(secret); } } }, 'secretSaveFailed'],
+  ]) {
+    const ui = setup({ remote });
+    update(ui, 'appSecret', { value: secret });
+    update(ui, 'appId', { value: 'unapplied draft' });
+    await submit(ui);
+    const root = assertFeedback(ui, label);
+    assert.equal(field(root, 'appSecret').props.value, secret);
+    assert.equal(field(root, 'appId').props.value, 'unapplied draft');
+    assert.ok(!text(root).includes(secret));
+    assert.deepEqual(ui.form.calls, []);
+  }
+});
+
+test('a revision change during credential storage still fences the pending settings mutation', async () => {
+  const pending = deferred();
+  const ui = setup({ credentials: { set: () => pending.promise } });
+  update(ui, 'appId', { value: 'draft' });
+  update(ui, 'appSecret', { value: 'pending secret' });
+  const save = submit(ui);
+  ui.form.publish({ status: 'ready', writable: true, revision: 2, value: { appId: 'concurrent update' } });
+  ui.form.mutator = async (_ops, expectedRevision) => expectedRevision === ui.form.getSnapshot().revision;
+  pending.resolve({ ok: true });
+  await save;
+  const root = assertFeedback(ui, 'secretSaveFailed');
+  assert.deepEqual(ui.form.calls, [{ revision: 1, ops: [{ op: 'set', path: ['appId'], value: 'draft' }] }]);
+  assert.equal(field(root, 'appId').props.value, 'draft');
+  assert.equal(field(root, 'appSecret').props.value, 'pending secret');
+  assertFeedback(ui, 'conflict');
+});
+
+test('Host mutation failures retain drafts and distinguish partial credential saves', async () => {
+  for (const withSecret of [false, true]) {
+    for (const mutator of [async () => false, async () => { throw new Error('confidential error'); }]) {
+      const ui = setup({ credentials: { set: async () => ({ ok: true }) } });
+      ui.form.mutator = mutator;
+      if (withSecret) update(ui, 'appSecret', { value: 'new secret' });
+      update(ui, 'allowOpenIds', { value: ' ou_1,ou_2 ' });
+      await submit(ui);
+      const root = assertFeedback(ui, withSecret ? 'secretSaveFailed' : 'saveFailed');
+      assert.ok(!text(root).includes('confidential error'));
+      assert.equal(field(root, 'allowOpenIds').props.value, ' ou_1,ou_2 ');
+      assert.equal(field(root, 'appSecret').props.value, withSecret ? 'new secret' : '');
+      assert.equal(ui.form.calls[0].ops[0].value, 'ou_1,ou_2');
+      ui.form.mutator = async () => true;
+      await submit(ui);
+      assertFeedback(ui, 'saved');
+    }
+  }
+});
+
+test('manual diagnostics use a single same-origin request and display only typed status and UTC timestamps', async () => {
+  const ui = setup();
+  const request = deferred();
+  let fetches = 0;
+  ui.fetch((url, init) => {
+    assert.equal(url, '/api/feishu-bridge/status');
+    assert.deepEqual(structuredClone(init), { credentials: 'same-origin', cache: 'no-store' });
+    fetches++;
+    return request.promise;
+  });
+  ui.render();
+  assert.equal(fetches, 0);
+  const first = refresh(ui);
+  const root = assertFeedback(ui, 'diagnosticLoading', 'status');
+  assert.equal(button(root, ui.translate('refreshDiagnostics')).props.disabled, true);
+  await refresh(ui);
+  assert.equal(fetches, 1);
+  request.resolve({ ok: true, json: async () => ({ ok: true, value: {
+    configured: true, online: false, lastInboundAt: '2026-11-11T08:04:00+08:00', lastOutboundAt: 1000,
+    secret: 'do not display remote secret',
+  } }) });
+  await first;
+  const loaded = assertFeedback(ui, 'diagnosticUpdated', 'status');
+  assert.deepEqual(diagnostics(loaded), [ui.translate('configured'), ui.translate('offline'),
+    '2026-11-11T00:04:00.000Z', '1970-01-01T00:00:01.000Z']);
+  assert.ok(!text(loaded).includes('do not display remote secret'));
+
+  const check = async (value, expected) => {
+    ui.fetch(async () => ({ ok: true, json: async () => ({ ok: true, value }) }));
+    await refresh(ui);
+    assert.deepEqual(diagnostics(ui.render()), expected.map(ui.translate));
+  };
+  await check({ configured: false, online: true, lastInboundAt: '', lastOutboundAt: 'date???' },
+    ['notConfigured', 'online', 'noRecord', 'noRecord']);
+  await check({ configured: 'yes', online: 1, lastInboundAt: {}, lastOutboundAt: null },
+    ['unverified', 'unverified', 'noRecord', 'noRecord']);
+});
+
+test('failed or malformed diagnostic responses clear the last snapshot and allow retry', async () => {
+  const ui = setup();
+  for (const response of [
+    () => { throw new Error('secret network detail'); },
+    async () => ({ ok: false }),
+    async () => ({ ok: true, json: async () => { throw new Error('secret parse detail'); } }),
+    async () => ({ ok: true, json: async () => undefined }),
+    async () => ({ ok: true, json: async () => null }),
+    async () => ({ ok: true, json: async () => ({ ok: false, value: { online: true } }) }),
+    async () => ({ ok: true, json: async () => ({ ok: true, value: null }) }),
+    async () => ({ ok: true, json: async () => ({ ok: true, value: 'secret payload' }) }),
+  ]) {
+    ui.fetch(async () => ({ ok: true, json: async () => ({ ok: true, value: { online: true } }) }));
+    await refresh(ui);
+    assert.equal(diagnostics(ui.render())[1], ui.translate('online'));
+    ui.fetch(response);
+    await refresh(ui);
+    const root = assertFeedback(ui, 'diagnosticFailed');
+    assert.deepEqual(diagnostics(root), Array(4).fill(ui.translate('unverified')));
+    assert.doesNotMatch(text(root), /secret (network detail|parse detail|payload)/);
+    assert.equal(button(root, ui.translate('refreshDiagnostics')).props.disabled, false);
+  }
+});

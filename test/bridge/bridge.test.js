@@ -1,0 +1,1751 @@
+/*
+ * Copyright (c) 2027 fsyyft-ai
+ * Licensed under the MIT License. See the LICENSE file in the project root.
+ * SPDX-License-Identifier: MIT
+ */
+
+import assert from 'node:assert/strict';
+import fs, { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+import os, { hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+import { createBridge, reasoningOf, safeSummary, textOf } from '../../dist/bridge.js';
+
+const ok = (data = {}) => ({ code: 0, data });
+const message = (messageId, text = 'hello', overrides = {}) => ({
+  messageId, chatId: 'chat', openId: 'owner', senderType: 'user', messageType: 'text',
+  content: { text }, ...overrides,
+});
+const stateWithBinding = { chats: { chat: { workspaceId: 'w', sessionId: 's' } } };
+
+async function setup(t, {
+  state = stateWithBinding, config: configOverrides, services: serviceOverrides,
+  useContext = false, start = true, makeExtras = extras => extras,
+} = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-bridge-'));
+  const statePath = join(dir, 'state.json');
+  const bridges = [];
+  const gates = [];
+  t.after(async () => {
+    for (const gate of gates) gate.release();
+    for (const bridge of bridges.reverse()) {
+      await bridge.stop();
+      await bridge.idle().catch(() => {});
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  if (state !== null) await writeFile(statePath, JSON.stringify(state));
+  const prompts = [];
+  const creations = [];
+  const log = [];
+  const calls = [];
+  const hooks = {};
+  const transport = (kind, response) => async request => {
+    calls.push({ kind, request });
+    if (hooks[kind]) return hooks[kind](request);
+    return ok(response?.());
+  };
+  const newConnection = () => ({
+    client: {
+      im: {
+        message: {
+          reply: transport('reply', () => ({ message_id: `reply-${calls.length}` })),
+          patch: transport('patch'),
+        },
+        messageReaction: {
+          create: transport('reaction', () => ({ reaction_id: `reaction-${calls.length}` })),
+          delete: transport('deleteReaction'),
+        },
+        file: { create: transport('file', () => ({ file_key: 'uploaded-file' })) },
+        image: { create: transport('image', () => ({ image_key: 'uploaded-image' })) },
+        messageResource: { get: transport('download') },
+      },
+      cardkit: { v1: { card: {
+        create: transport('card', () => ({ card_id: `entity-${calls.length}` })),
+        settings: transport('settings'), update: transport('cardUpdate'), batchUpdate: transport('batch'),
+      }, cardElement: { content: transport('element') } } },
+    },
+    stop: transport('stop'),
+  });
+  const workspaces = [
+    { id: 'w', title: 'Workspace', path: 'C:\\Repo\\Project\\', sessionIds: ['s'] },
+    { id: 'empty', title: 'Empty', path: '/empty' },
+  ];
+  const sessions = [{ sessionId: 's', title: 'Session', cwd: 'c:/repo/Project' }];
+  const agent = { status: 'idle', session: { id: 's' } };
+  const services = {
+    logger: {
+      info: text => log.push({ level: 'info', text }),
+      error: text => log.push({ level: 'error', text }),
+    },
+    workspaceRegistry: { list: () => workspaces },
+    sessionController: {
+      list: async () => ({ items: sessions }),
+      prompt: async (request, signal) => {
+        prompts.push(request);
+        await hooks.prompt?.(request, signal);
+      },
+      create: async (request) => {
+        creations.push(request);
+        return { sessionId: 'created-session' };
+      },
+    },
+    agents: { get: id => id === 's' ? agent : undefined },
+    ...serviceOverrides,
+  };
+  const config = { allowOpenIds: 'owner, other; permitted', enableFeishuCard: false, ...configOverrides };
+  let bridge;
+  const startBridge = (connection = newConnection()) => {
+    const ctx = useContext ? { ...services, get: name => services[name] } : {};
+    const extras = { statePath, connection, ...(useContext ? {} : { services }) };
+    bridge = createBridge(ctx, config, makeExtras(extras));
+    bridges.push(bridge);
+    return bridge;
+  };
+  startBridge();
+  if (start) await bridge.start();
+  const emit = (type, data, id = 's') => bridge.onEvent({ id }, { type, data });
+  const claim = (index, turn) => {
+    const request = prompts[index];
+    emit('turn/start', { turn }, request.sessionId);
+    bridge.onClaimed({ session: { id: request.sessionId } }, { source: { rpcId: request.requestId } }, turn);
+  };
+  const answer = (turn, text = 'RESULT', { channel = 'final', parts = [], id = 's' } = {}) =>
+    emit('assistant/message', { turn, message: { channel, content: [{ type: 'text', text }, ...parts] } }, id);
+  const end = async (turn, kind = 'completed', id = 's') => {
+    emit('turn/end', { turn, reason: { kind } }, id);
+    await bridge.idle();
+  };
+  const readState = async () => JSON.parse(await readFile(statePath, 'utf8'));
+  const replies = (id, type = 'text') => calls.filter(({ kind, request }) =>
+    kind === 'reply' && request.path.message_id === id && request.data.msg_type === type);
+  const texts = id => replies(id).map(({ request }) => JSON.parse(request.data.content).text);
+  const emojis = id => calls.filter(({ kind, request }) => kind === 'reaction' && request.path.message_id === id)
+    .map(({ request }) => request.data.reaction_type.emoji_type);
+  return {
+    get bridge() { return bridge; }, startBridge, newConnection,
+    dir, statePath, readState, config, services, workspaces, sessions, agent,
+    calls, log, hooks, prompts, creations, emit, claim, answer, end, replies, texts, emojis,
+    gate() {
+      const gate = manualGate();
+      gates.push(gate);
+      return gate;
+    },
+  };
+}
+
+function manualGate() {
+  const entered = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  return {
+    entered: entered.promise,
+    release: released.resolve,
+    wait: async value => {
+      entered.resolve(value);
+      await released.promise;
+    },
+  };
+}
+
+function goal(fixture, operation, id = 'goal-1') {
+  fixture.emit('goal/change', { operation, goal: { id } });
+}
+
+test('isolates owned turns, freezes queued routing, and marks Done only for explicit goal completion', async t => {
+  const f = await setup(t, { useContext: true });
+  f.emit('turn/start', { turn: 1 });
+  f.emit('user/message', { source: { kind: 'user', rpcId: 'desktop' } });
+  f.answer(1, 'private desktop answer');
+  await f.end(1);
+  assert.equal(f.calls.length, 0);
+  await f.bridge.receive(message('first'));
+  await f.bridge.receive(message('queued', 'queued body'));
+  await f.bridge.idle();
+  assert.equal(f.prompts.length, 1);
+  assert.deepEqual(f.emojis('queued'), ['Get']);
+  f.emit('turn/start', { turn: 2 });
+  f.emit('user/message', { source: { kind: 'user', rpcId: f.prompts[0].requestId } });
+  f.emit('user/message', { source: { kind: 'inject' } });
+  f.answer(2, 'first answer', { parts: [{ type: 'reasoning', text: 'private reasoning' }] });
+  await f.end(2);
+  assert.equal(f.prompts.length, 2);
+  assert.deepEqual(f.prompts[1].content, [{ type: 'text', text: 'queued body' }]);
+  assert.ok(!f.emojis('first').includes('Done'));
+  await f.bridge.receive(message('new-workspace', '/use empty'));
+  f.claim(1, 3);
+  goal(f, 'create');
+  goal(f, 'complete', 'another-goal');
+  goal(f, 'complete');
+  f.answer(3, 'queued answer');
+  await f.end(3);
+  assert.equal(f.prompts[1].sessionId, 's');
+  assert.match(f.texts('queued')[0], /^queued answer\n/);
+  assert.deepEqual(f.emojis('queued'), ['Get', 'OnIt', 'Done']);
+  const state = await f.readState();
+  assert.equal(state.chats.chat.sessionId, undefined);
+  assert.equal(state.outbox[1].summary.workspace, 'Project');
+  assert.doesNotMatch(JSON.stringify({ state, calls: f.calls }), /private reasoning|private desktop answer/);
+  await f.bridge.stop();
+  const count = f.calls.length;
+  await f.bridge.receive(message('after-stop'));
+  f.bridge.onClaimed({ id: 's' }, { source: { rpcId: f.prompts[1].requestId } }, 4);
+  f.bridge.onStream({ agent: { id: 's' }, frame: { type: 'start', turn: 4 } });
+  f.answer(4);
+  assert.equal(f.calls.length, count);
+});
+
+test('external human input revokes overlapping turn output and native sends', async t => {
+  const f = await setup(t);
+  assert.equal(f.bridge.nativeSendStatus('s').available, false);
+  const send = text => f.bridge.nativeSend('s', { action: 'message', text }, undefined, text);
+  await assert.rejects(send('unbound transport'), /NO_ACTIVE_FEISHU_ORIGIN/);
+  await f.bridge.receive(message('root'));
+  f.claim(0, 1);
+  await f.bridge.idle();
+  assert.equal(f.bridge.nativeSendStatus('s').available, true);
+  assert.equal((await send('native message')).status, 'sent');
+  f.config.allowOpenIds = 'other';
+  await assert.rejects(send('unauthorized'), /NO_ACTIVE_FEISHU_ORIGIN/);
+  f.config.allowOpenIds = 'owner';
+  f.emit('agent/inbox/spliced', { inserted: [{ source: { kind: 'retry', rpcId: 'desktop' } }] });
+  f.answer(1, 'mixed private answer');
+  await f.end(1);
+  await f.end(1);
+  assert.equal(f.bridge.nativeSendStatus('s').available, false);
+  assert.equal(f.texts('root').length, 1);
+  assert.equal(f.texts('root')[0], 'native message');
+  assert.equal((await f.readState()).outbox.length, 0);
+});
+
+test('recovers only undispatched requests and deduplicates a restarted inbound message', async t => {
+  const f = await setup(t, { config: { injectSender: true, domain: { get: () => 'lark' } } });
+  await f.bridge.receive(message('ambiguous'));
+  await f.bridge.receive(message('queued', 'save this once'));
+  assert.equal(f.prompts.length, 1);
+  const old = await f.readState();
+  await f.bridge.stop();
+  f.workspaces[0].path = '/different';
+  await f.startBridge().start();
+  await f.bridge.idle();
+  assert.equal(f.prompts.length, 2);
+  assert.equal(f.prompts[1].requestId, old.pending.find(row => row.messageId === 'queued').requestId);
+  assert.deepEqual(f.prompts[1].content, old.pending.find(row => row.messageId === 'queued').content);
+  assert.match(f.prompts[1].content[0].text, /save this once$/);
+  assert.equal(f.bridge.diagnostics().interruptedRequests, 1);
+  await f.bridge.receive(message('ambiguous'));
+  await f.bridge.receive(message('status', '/status'));
+  assert.equal(f.prompts.length, 2);
+  assert.match(f.texts('status')[0], /提交状态不明确/);
+  f.claim(1, 1);
+  await f.end(1);
+  assert.equal((await f.readState()).outbox[0].summary.workspace, 'Project');
+});
+
+test('fails closed on corrupt state and retains interruption reasons for revoked and expired requests', async t => {
+  const row = { sessionId: 's', chatId: 'chat', openId: 'owner', config: { enableFeishuCard: false, ackEmoji: '' } };
+  const f = await setup(t, {
+    state: { ...stateWithBinding, pending: [
+      { ...row, requestId: 'expired', messageId: 'file-expired', content: [{ type: 'file', receiptId: 'expired' }] },
+      { ...row, requestId: 'revoked', messageId: 'owner-revoked', content: [{ type: 'text', text: 'ignored' }] },
+      { ...row, requestId: 'valid', messageId: 'allowed', openId: 'other', content: [{ type: 'text', text: 'allowed' }] },
+    ] },
+    config: { allowOpenIds: 'other' },
+  });
+  await f.bridge.idle();
+  assert.deepEqual(f.prompts.map(request => request.requestId), ['valid']);
+  assert.equal(f.bridge.diagnostics().interruptedRequests, 2);
+  await f.bridge.receive(message('status', '/status', { openId: 'other' }));
+  assert.match(f.texts('status')[0], /附件暂存凭据已过期/);
+  assert.match(f.texts('status')[0], /发送者授权已撤销/);
+  f.claim(0, 1);
+  await f.end(1);
+  assert.equal((await f.readState()).outbox[0].summary.workspace, 'X');
+  await f.bridge.stop();
+  await writeFile(f.statePath, '{broken');
+  await assert.rejects(f.startBridge().start(), /状态文件损坏/);
+  assert.equal(await readFile(f.statePath, 'utf8'), '{broken');
+});
+
+test('serializes one chat through a failed dispatch and admits the next chat independently', async t => {
+  const f = await setup(t, {
+    state: { chats: { ...stateWithBinding.chats, independent: { sessionId: 'unrelated' } } },
+  });
+  const gate = f.gate();
+  f.hooks.prompt = async request => {
+    if (request.content[0].text === 'blocked') {
+      await gate.wait();
+      throw Object.assign(new Error('prompt refused'), { code: 701 });
+    }
+  };
+  const first = f.bridge.receive(message('first', 'blocked'));
+  await gate.entered;
+  const next = f.bridge.receive(message('next', 'after refusal'));
+  await f.bridge.receive(message('independent', 'different chat', { chatId: 'independent' }));
+  assert.deepEqual(f.prompts.map(prompt => prompt.content[0].text), ['blocked', 'different chat']);
+  gate.release();
+  await Promise.all([first, next]);
+  assert.match(f.texts('first')[0], /没有进入会话：prompt refused/);
+  assert.deepEqual(f.prompts.map(prompt => prompt.content[0].text), ['blocked', 'different chat', 'after refusal']);
+});
+
+function cardButtons(card) {
+  return card.elements.flatMap(element => element.actions ?? []).map(action => action.value);
+}
+
+function menuEvent(fixture, trigger) {
+  const replies = fixture.replies(trigger, 'interactive');
+  assert.equal(replies.length, 1);
+  const [{ request }] = replies;
+  return {
+    messageId: `reply-${fixture.calls.indexOf(replies[0]) + 1}`,
+    chatId: 'chat', openId: 'owner',
+    buttons: cardButtons(JSON.parse(request.data.content)),
+  };
+}
+
+function patchedButtons(fixture) {
+  const { request } = fixture.calls.findLast(({ kind }) => kind === 'patch');
+  return cardButtons(JSON.parse(request.data.content));
+}
+
+test('navigation paginates, refreshes in place, and enforces owner, card, chat, and current workspace', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  f.agent.status = 'running';
+  for (let index = 0; index < 7; ++index) f.workspaces.push({ id: `w${index}`, title: `Repo ${index}` });
+  await f.bridge.receive(message('menu', '/workspace'));
+  const { buttons, ...event } = menuEvent(f, 'menu');
+  const next = buttons.find(button => button.action === 'page');
+  for (const overrides of [{ openId: 'other' }, { chatId: 'elsewhere' }, { messageId: 'old-card' }]) {
+    assert.equal((await f.bridge.onAction({ ...event, ...overrides, value: next })).toast.type, 'error');
+  }
+  assert.equal((await f.bridge.onAction({ ...event, value: { ...next, page: '1' } })).toast.content, '操作不可用。');
+  assert.equal((await f.bridge.onAction({ ...event, value: { ...next, action: 'switch' } })).toast.content, '操作不可用。');
+  assert.equal(f.calls.filter(call => call.kind === 'patch').length, 0);
+  assert.equal((await f.bridge.onAction({ ...event, value: next })).toast.type, 'success');
+  const secondPage = patchedButtons(f);
+  assert.ok(secondPage.some(button => button.id === 'w6'));
+  const previous = secondPage.find(button => button.action === 'page');
+  assert.equal((await f.bridge.onAction({ ...event, value: previous })).toast.type, 'success');
+  const refreshed = patchedButtons(f);
+  assert.equal((await f.bridge.onAction({ ...event, value: refreshed.find(button => button.action === 'refresh') })).toast.type, 'success');
+  assert.equal((await f.bridge.onAction({ ...event, value: refreshed.find(button => button.id === 'w') })).toast.type, 'success');
+  const sessionButtons = patchedButtons(f);
+  assert.match(f.calls.findLast(call => call.kind === 'patch').request.data.content, /执行状态：运行中/);
+  const switchButton = sessionButtons.find(button => button.action === 'switch');
+  assert.equal((await f.bridge.onAction({ ...event, value: switchButton })).toast.type, 'success');
+  const newButton = sessionButtons.find(button => button.action === 'new');
+  assert.equal((await f.bridge.onAction({ ...event, value: newButton })).toast.type, 'success');
+  assert.deepEqual(f.creations, [{ workspaceId: 'w' }]);
+  await f.bridge.receive(message('change', '/use empty'));
+  assert.equal((await f.bridge.onAction({ ...event, value: switchButton })).toast.content, '菜单已过期或无权操作，请重新发送命令。');
+  assert.ok(f.calls.filter(call => call.kind === 'patch').every(call => call.request.path.message_id === event.messageId));
+  await f.bridge.stop();
+  assert.equal(await f.bridge.onAction({ ...event, value: switchButton }), undefined);
+});
+
+test('reports failed navigation or card action and falls back to text', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  f.hooks.reply = request => {
+    if (request.path.message_id === 'bad-menu' && request.data.msg_type === 'interactive') return { code: 722 };
+    return ok({ message_id: `reply-${f.calls.length}` });
+  };
+  await f.bridge.receive(message('bad-menu', '/workspaces'));
+  assert.match(f.texts('bad-menu')[0], /Workspace/);
+  await f.bridge.receive(message('menu', '/list'));
+  const { buttons, ...event } = menuEvent(f, 'menu');
+  f.services.sessionController.create = async () => { throw Object.assign(new Error('secret'), { code: 723 }); };
+  const result = await f.bridge.onAction({ ...event, value: buttons.find(button => button.action === 'new') });
+  assert.deepEqual(result.toast, { type: 'error', content: '操作失败，请重试。' });
+  const log = await readFile(join(f.dir, 'activity.log'), 'utf8');
+  assert.match(log, /"stage":"navigation-send","errorCode":722/);
+  assert.match(log, /"stage":"navigation-action","errorCode":723/);
+  assert.doesNotMatch(log, /secret/);
+});
+
+test('handles plain commands, filters internal sessions, and creates a session from the current cwd', async t => {
+  const f = await setup(t, { state: {} });
+  f.sessions.push(
+    { sessionId: 'automatic', cwd: 'C:/Repos/Projected', projections: { values: { title: ' Projected title ' } } },
+    { sessionId: 'alternate', cwd: '/', projections: { values: { sessionTitle: ' Alternate title ' } } },
+    { sessionId: 'basenamed', cwd: 'C:\\Repos\\Directory\\' },
+    { sessionId: 'root', cwd: '/' },
+    { sessionId: 'untitled-long-identifier' },
+    { sessionId: 'exclude-subagent', origin: 'subagent' },
+    { sessionId: 'exclude-parented', parentSessionId: 's' },
+    { sessionId: 'exclude-blank', blank: true },
+  );
+  const command = async text => {
+    const id = `command-${f.calls.length}`;
+    await f.bridge.receive(message(id, text));
+    return f.texts(id)[0];
+  };
+  assert.match(await command('/status'), /还没有绑定/);
+  assert.match(await command('/new'), /先用/);
+  assert.match(await command('/help'), /\/resend/);
+  assert.match(await command('/not-a-command'), /命令不可用/);
+  assert.match(await command('/use'), /没有这个工作区/);
+  assert.match(await command('/switch 99'), /没有这个会话/);
+  const sessions = await command('/list');
+  assert.match(sessions, /Projected title/);
+  assert.match(sessions, /Alternate title/);
+  assert.match(sessions, /Directory/);
+  assert.match(sessions, /untitled/);
+  assert.doesNotMatch(sessions, /exclude-/);
+  assert.match(await command('/switch Projected title'), /会话：Projected title/);
+  assert.match(await command('/new'), /created-session/);
+  assert.deepEqual(f.creations, [{ cwd: 'C:/Repos/Projected' }]);
+  assert.match(await command('/unbind'), /已解除/);
+  assert.match(await command('/use 1'), /绑定唯一会话/);
+  f.agent.status = 'running';
+  assert.match(await command('/status'), /正在回复/);
+  f.services.sessionController.create = async () => ({ agent: { id: 'agent-id' } });
+  assert.match(await command('/new'), /agent-id/);
+  f.services.sessionController.create = async () => ({});
+  assert.match(await command('/new'), /没有得到新会话编号/);
+  assert.match(await command('/use Empty'), /没有可继续的会话/);
+  assert.match(await command('ordinary unbound text'), /还没有绑定会话/);
+  assert.equal(f.prompts.length, 0);
+});
+
+test('prevents unauthorized, app and unmentioned group inputs from reaching the host', async t => {
+  const f = await setup(t, { config: { groupReplyAll: false, injectSender: true } });
+  await f.bridge.receive(message('', 'missing message id'));
+  await f.bridge.receive(message('missing-chat', 'ignored', { chatId: '' }));
+  await f.bridge.receive(message('app', 'ignored', { senderType: 'app' }));
+  await f.bridge.receive(message('group', 'ignored', { chatType: 'group' }));
+  await f.bridge.receive(message('denied', 'secret of untrusted sender', { openId: 'blocked', userId: 'private-sender' }));
+  await f.bridge.receive(message('unknown', 'ignored', { openId: '', messageType: undefined }));
+  assert.equal(f.prompts.length, 0);
+  assert.match(f.texts('denied')[0], /未授权.*\nblocked/);
+  assert.match(f.texts('unknown')[0], /没有 open_id/);
+  const deniedLog = await readFile(join(f.dir, 'unauthorized.log'), 'utf8');
+  assert.match(deniedLog, /private-sender/);
+  const activity = await readFile(join(f.dir, 'activity.log'), 'utf8');
+  assert.doesNotMatch(activity, /secret of untrusted sender|private-sender/);
+  const allowed = message('allowed', '@_user_1 group request', { chatType: 'group', mentions: [{ key: '@_user_1' }] });
+  await Promise.all([f.bridge.receive(allowed), f.bridge.receive(allowed)]);
+  assert.equal(f.prompts.length, 1);
+  assert.match(f.prompts[0].content[0].text, /group request$/);
+  assert.doesNotMatch(f.prompts[0].content[0].text, /@_user_1/);
+});
+
+const png = Buffer.from('89504e470d0a1a0a', 'hex');
+
+test('admission stages files, recognizes image bytes, and rejects invalid or oversized input', async t => {
+  const f = await setup(t, { config: { injectSender: true } });
+  const staged = [];
+  f.services.fileUploads = { async uploadStream({ sessionId, data, name, signal }) {
+    for await (const chunk of data) staged.push({ sessionId, chunk: Buffer.from(chunk), name, aborted: signal.aborted });
+    return { receiptId: 'receipt-1' };
+  } };
+  const file = (id, key, name) => message(id, '', { messageType: 'file', content: { file_key: key, file_name: name } });
+  const image = (id, key) => message(id, '', { messageType: 'image', content: { image_key: key } });
+  f.hooks.download = ({ path }) => {
+    if (path.file_key === 'png') return png;
+    if (path.file_key === 'large') return Buffer.alloc(20 * 1024 * 1024 + 1);
+    return Buffer.from('binary attachment');
+  };
+  await f.bridge.receive(image('picture', 'png'));
+  assert.equal(f.prompts[0].content[0].type, 'text');
+  assert.deepEqual(f.prompts[0].content[1], { type: 'image', name: 'image', mediaType: 'image/png', data: png.toString('base64') });
+  await f.bridge.receive(file('file-picture', 'png', 'renamed.bin'));
+  await f.bridge.receive(file('valid', 'bin', 'notes.bin'));
+  assert.deepEqual(staged, [{ sessionId: 's', chunk: Buffer.from('binary attachment'), name: 'notes.bin', aborted: false }]);
+  f.claim(0, 1);
+  await f.end(1);
+  assert.equal(f.prompts[1].content[1].name, 'renamed.bin');
+  f.claim(1, 2);
+  await f.end(2);
+  assert.deepEqual(f.prompts[2].content[1], { type: 'file', receiptId: 'receipt-1' });
+  await f.bridge.receive(image('bad-type', 'bin'));
+  assert.match(f.texts('bad-type')[0], /不是 PNG/);
+  await f.bridge.receive(file('too-big', 'large', 'large.bin'));
+  assert.match(f.texts('too-big')[0], /文件超过 20MB/);
+  delete f.services.fileUploads;
+  await f.bridge.receive(file('no-upload', 'bin', 'notes.bin'));
+  assert.match(f.texts('no-upload')[0], /没有文件上传服务/);
+  await f.bridge.receive(message('empty', ''));
+  assert.match(f.texts('empty')[0], /没有文本、图片或文件/);
+  assert.equal(f.prompts.length, 3);
+});
+
+test('replays only the failed attachment and keeps earlier delivery receipts across restart', async t => {
+  const f = await setup(t);
+  f.services.attachments = {
+    readImage: async () => ({ data: png.toString('base64') }),
+    async *readFileStream(attachment) {
+      yield Buffer.from(attachment.name);
+      yield Buffer.from(' attachment');
+    },
+  };
+  const uploads = [];
+  const readUpload = async stream => {
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  };
+  f.hooks.image = async request => {
+    assert.deepEqual(await readUpload(request.data.image), png);
+    uploads.push('picture');
+    return { image_key: 'picture-key' };
+  };
+  let failFile = true;
+  f.hooks.file = async request => {
+    uploads.push((await readUpload(request.data.file)).toString());
+    if (failFile) return { code: 721 };
+    return { file_key: 'file-key' };
+  };
+  await f.bridge.receive(message('source'));
+  f.claim(0, 1);
+  goal(f, 'create');
+  goal(f, 'complete');
+  f.answer(1, 'final response', { parts: [
+    { type: 'image', attachment: { id: 'picture', name: 'picture.png' } },
+    { type: 'file', attachment: { id: 'document', name: 'file.txt' } },
+  ] });
+  await f.end(1);
+  const { outbox: [record] } = await f.readState();
+  assert.equal(record.resultSent, true);
+  assert.equal(record.sentAttachments.length, 1);
+  assert.equal(f.bridge.diagnostics().deliveryFailures, 1);
+  assert.ok(!f.emojis('source').includes('Done'));
+  await f.bridge.stop();
+  await f.startBridge().start();
+  failFile = false;
+  await f.bridge.receive(message('denied-replay', `/resend ${record.requestId}`, { openId: 'other' }));
+  assert.match(f.texts('denied-replay')[0], /没有可重发/);
+  await f.bridge.receive(message('replay', '/resend source'));
+  await f.bridge.idle();
+  assert.deepEqual(uploads, ['picture', 'file.txt attachment', 'file.txt attachment']);
+  assert.equal(f.replies('source', 'image').length, 1);
+  assert.equal(f.replies('source', 'file').length, 1);
+  assert.equal(f.texts('source').filter(text => text.startsWith('final response')).length, 1);
+  assert.equal(f.prompts.length, 1);
+  assert.ok(f.emojis('source').includes('Done'));
+  await f.bridge.receive(message('replay-again', '/resend'));
+  assert.equal(f.texts('source').filter(text => text.startsWith('final response')).length, 2);
+  assert.equal(uploads.length, 3);
+});
+
+for (const [mode, expected] of [
+  ['unbound', /还没有绑定/],
+  ['no-service', /没有斜杠命令服务/],
+  ['busy', /会话忙碌/],
+  ['no-agent', /会话还没打开/],
+  ['unknown', /不可用/],
+  ['failed', /压缩出错/],
+  ['empty-result', /命令执行失败/],
+  ['success', /压缩完成/],
+  ['empty-success', /已执行/],
+]) {
+  test(`/compact reports ${mode} with the correct reaction lifecycle`, async t => {
+    const f = await setup(t, mode === 'unbound' ? { state: {} } : {});
+    f.agent.status = mode === 'busy' ? 'running' : 'idle';
+    f.services.agents = mode === 'no-agent' || mode === 'empty-success' ? undefined : f.services.agents;
+    if (mode === 'empty-success') f.services.fileUploads = { resolveAgent: async id => {
+      assert.equal(id, 's');
+      return f.agent;
+    } };
+    const flushes = [];
+    f.services.sessions = { flush: async session => {
+      flushes.push(session);
+      throw new Error('best-effort flush');
+    } };
+    let calls = 0;
+    if (mode !== 'no-service') f.services.commands = { execute: async (agent, raw, flags, signal) => {
+      ++calls;
+      assert.equal(agent, f.agent);
+      assert.equal(raw, '/compact detail');
+      assert.deepEqual(flags, []);
+      assert.equal(signal.aborted, false);
+      if (mode === 'unknown') return undefined;
+      if (mode === 'failed') return { result: { kind: 'error', text: '压缩出错' } };
+      if (mode === 'empty-result') return {};
+      if (mode === 'empty-success') return { result: { kind: 'success' } };
+      return { result: { kind: 'success', text: '压缩完成' } };
+    } };
+    await f.bridge.receive(message('compact', '/compact detail'));
+    await f.bridge.idle();
+    assert.match(f.texts('compact')[0], expected);
+    assert.equal(calls, ['unbound', 'no-service', 'busy', 'no-agent'].includes(mode) ? 0 : 1);
+    assert.equal(f.emojis('compact').includes('Done'), ['success', 'empty-success'].includes(mode));
+    assert.equal(flushes.length, ['failed', 'empty-result', 'success', 'empty-success'].includes(mode) ? 1 : 0);
+    assert.equal(f.prompts.length, 0);
+  });
+}
+
+for (const cause of ['timeout', 'stop']) {
+  test(`/compact ${cause} cancels waiting without a Done or model rerun`, async t => {
+    const f = await setup(t, { config: { compactTimeoutSeconds: cause === 'timeout' ? 1 : 0 } });
+    const executing = Promise.withResolvers();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    f.services.commands = { execute: async (_agent, _raw, _flags, signal) => {
+      executing.resolve(signal);
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('host cancelled')), { once: true }));
+    } };
+    const work = f.bridge.receive(message('compact', '/compact'));
+    const signal = await executing.promise;
+    assert.equal(signal.aborted, false);
+    if (cause === 'timeout') t.mock.timers.tick(1000);
+    else await f.bridge.stop();
+    await work;
+    await f.bridge.idle();
+    assert.equal(signal.aborted, true);
+    assert.equal(f.emojis('compact').includes('Done'), false);
+    assert.equal(f.prompts.length, 0);
+    if (cause === 'timeout') assert.match(f.texts('compact')[0], /实际压缩结果需在 DSH 会话中查看/);
+    else assert.deepEqual(f.texts('compact'), []);
+  });
+}
+
+test('finalizes after late progress creation without delaying delivery on progress creation', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const progress = f.gate();
+  const result = f.gate();
+  f.hooks.card = async request => {
+    await progress.wait(request);
+    return ok({ card_id: 'late-card' });
+  };
+  f.hooks.reply = async request => {
+    if (request.data.content.includes('FINAL_RESPONSE')) await result.wait(request);
+    return ok({ message_id: `reply-${f.calls.length}` });
+  };
+  await f.bridge.receive(message('source'));
+  const progressRequest = await progress.entered;
+  assert.match(progressRequest.data.data, /已排队/);
+  f.claim(0, 1);
+  goal(f, 'resume');
+  goal(f, 'complete');
+  f.answer(1, 'FINAL_RESPONSE');
+  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const replyRequest = await result.entered;
+  assert.equal(replyRequest.path.message_id, 'source');
+  assert.equal(f.calls.filter(call => call.kind === 'cardUpdate').length, 0);
+  result.release();
+  progress.release();
+  await f.bridge.idle();
+  const cardUpdates = f.calls.filter(call => call.kind === 'cardUpdate');
+  assert.equal(cardUpdates.length, 1);
+  assert.match(cardUpdates[0].request.data.card.data, /处理完成/);
+  assert.ok(f.emojis('source').includes('Done'));
+  const [{ card }] = (await f.readState()).outbox;
+  assert.equal(card.cardId, 'late-card');
+  assert.equal(card.closed, true);
+});
+
+test('records progress creation, update, and finalization errors with sanitized diagnostics', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  f.hooks.card = () => ({ code: 724, msg: 'private transport detail' });
+  await f.bridge.receive(message('failed-card'));
+  f.claim(0, 1);
+  f.answer(1, 'first final');
+  await f.end(1);
+  assert.equal(f.bridge.diagnostics().lastProgressErrorCode, 724);
+  assert.match(JSON.stringify(f.replies('failed-card', 'interactive')), /first final/);
+  delete f.hooks.card;
+  await f.bridge.receive(message('source'));
+  await f.bridge.idle();
+  f.claim(1, 2);
+  f.hooks.cardUpdate = () => { throw new Error('private transport detail'); };
+  f.emit('assistant/message', { turn: 2, message: { channel: 'commentary', content: [{ type: 'text', text: 'Public update' }] } });
+  f.emit('assistant/message', { turn: 2, message: { channel: 'analysis', content: [{ type: 'text', text: 'Private reasoning' }] } });
+  t.mock.timers.tick(1500);
+  await f.bridge.idle();
+  assert.equal(f.bridge.diagnostics().lastProgressErrorCode, 'TRANSPORT_ERROR');
+  f.hooks.cardUpdate = () => ({ code: 725, msg: 'private transport detail' });
+  await f.end(2, 'cancelled');
+  const diagnostics = f.bridge.diagnostics();
+  assert.equal(diagnostics.progressFailures, 3);
+  assert.equal(diagnostics.lastProgressErrorCode, 725);
+  const activity = await readFile(join(f.dir, 'activity.log'), 'utf8');
+  assert.match(activity, /progress-create/);
+  assert.match(activity, /progress-update/);
+  assert.match(activity, /progress-final/);
+  assert.doesNotMatch(activity, /private transport detail|Private reasoning/);
+  assert.match(JSON.stringify(f.replies('source', 'interactive')), /处理未完成/);
+});
+
+test('uses an owner-bound replay card after failed result delivery and falls back if the card itself fails', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true, progressStyle: 'none' } });
+  let failResult = true;
+  let failCard = false;
+  f.hooks.reply = request => {
+    if (failResult && request.data.content.includes('RESULT')) throw new Error('unavailable');
+    if (failCard && request.data.msg_type === 'interactive') throw new Error('card unavailable');
+    return ok({ message_id: `reply-${f.calls.length}` });
+  };
+  await f.bridge.receive(message('source'));
+  f.claim(0, 1);
+  await f.bridge.idle();
+  f.answer(1);
+  await f.end(1);
+  const [, replayCard] = f.replies('source', 'interactive');
+  const [value] = cardButtons(JSON.parse(replayCard.request.data.content));
+  const action = { messageId: `reply-${f.calls.indexOf(replayCard) + 1}`, chatId: 'chat', openId: 'owner', value };
+  assert.equal((await f.bridge.onAction({ ...action, value: { ...value, id: 'wrong' } })).toast.type, 'error');
+  failResult = false;
+  assert.equal((await f.bridge.onAction({ ...action, value: { ...value, id: 'source' } })).toast.type, 'success');
+  assert.equal(f.bridge.diagnostics().deliveryFailures, 1);
+  assert.equal(f.prompts.length, 1);
+  const successful = f.replies('source', 'interactive').at(-1).request;
+  assert.match(successful.data.content, /RESULT/);
+  assert.equal(successful.data.uuid, f.replies('source', 'interactive')[0].request.data.uuid);
+  await f.bridge.receive(message('second'));
+  f.claim(1, 2);
+  f.answer(2);
+  failResult = true;
+  failCard = true;
+  await f.end(2);
+  assert.match(f.texts('second')[0], /重发未送达内容/);
+  assert.equal(f.calls.filter(call => call.kind === 'card').length, 0);
+});
+
+test('keeps bounded public commentary and tool progress while preserving the final answer only', async t => {
+  const f = await setup(t);
+  await f.bridge.receive(message('source'));
+  f.claim(0, 1);
+  f.emit('tool/call', { turn: 1, name: 'missing id' });
+  f.emit('tool/call', { turn: 1, callId: 'explicit', arguments: '{"command":"ls --token abc123","workdir":"/repo"}', step: 1 });
+  f.emit('tool/call', { turn: 1, callId: 'unstructured', name: 'inspect', arguments: 'unstructured input' });
+  f.emit('tool/result', { turn: 1, error: true, message: { toolCallId: 'explicit', content: '[exit code: -1]' } });
+  f.emit('tool/result', { turn: 1, message: { toolCallId: 'unstructured', isError: true } });
+  f.emit('tool/result', { turn: 1, message: { toolCallId: 'passed', content: '[exit code: 0]' } });
+  f.emit('tool/result', { turn: 1, message: { toolCallId: 'empty' } });
+  f.answer(1, 'First sentence. discard this.', { channel: 'commentary' });
+  f.answer(1, 'First sentence. duplicate summary', { channel: 'commentary' });
+  f.answer(1, '```\nprivate code\n```', { channel: 'commentary' });
+  f.answer(1, 'Hidden analysis', { channel: 'analysis' });
+  f.answer(1, 'Private channel', { channel: 'private' });
+  f.emit('assistant/message', { turn: 1, message: { content: [] } });
+  f.emit('assistant/message', { turn: 1 });
+  f.emit('assistant/message', { turn: 1, data: {}, message: { content: [
+    { type: 'text', text: 'Working on tools.' },
+    { type: 'tool-call', id: 'tool-id', arguments: { description: 'Public description', cwd: '/project' } },
+    { type: 'tool-call', toolCallId: 'toolCallId', name: 'read', arguments: '{"file_path":"/project/file"}' },
+    { type: 'tool-call', callId: 'callId', name: 'glob', arguments: { pattern: '*.js' } },
+    { type: 'tool-call' },
+  ] } });
+  f.answer(1, 'Final answer');
+  await f.end(1);
+  const [{ summary }] = (await f.readState()).outbox;
+  assert.deepEqual(summary.thinking.map(item => item.text), ['First sentence.', 'Working on tools.']);
+  assert.deepEqual(summary.tools.map(tool => [tool.id, tool.status]), [
+    ['explicit', '失败'], ['unstructured', '失败'], ['passed', '完成'], ['empty', '完成'],
+    ['tool-id', '未报告结果'], ['toolCallId', '未报告结果'], ['callId', '未报告结果'],
+  ]);
+  assert.equal(summary.tools[0].cwd, '/repo');
+  assert.equal(summary.tools[0].exitCode, -1);
+  assert.equal(summary.tools[1].result, '工具报告错误');
+  assert.equal(summary.tools[2].exitCode, 0);
+  assert.equal(summary.tools[3].result, '已报告结果');
+  assert.match(f.texts('source')[0], /^Final answer\n/);
+  assert.doesNotMatch(JSON.stringify(summary), /abc123|discard this|private code|Hidden analysis|Private channel/);
+  f.bridge.onStream({ agent: { id: 's' }, frame: { type: 'start', turn: 2 } });
+  for (let index = 0; index < 202; ++index) {
+    f.emit('tool/call', { turn: 2, callId: `tool-${index}`, arguments: { query: 'query' } });
+    f.answer(2, `Step ${index}.`, { channel: 'commentary' });
+  }
+  f.emit('tool/result', { turn: 2, message: { toolCallId: 'explicit', content: '' } });
+  await f.end(2, 'cancelled');
+  const capped = (await f.readState()).outbox[1].summary;
+  assert.equal(capped.tools.length, 200);
+  assert.equal(capped.thinking.length, 200);
+  assert.equal(capped.totals.tools, 209);
+  assert.equal(capped.totals.thinking, 204);
+  assert.equal(capped.tools[0].id, 'tool-2');
+  assert.equal(capped.tools.at(-1).status, '取消 / 未报告结果');
+  assert.equal(capped.thinking[0].text, 'Step 2.');
+});
+
+test('public summary utilities preserve visible text and redact before truncation', () => {
+  const unsafe = {
+    token: 'secret-token', payload: '{"nested":[{"pwd":"first-secret"},12,null]}', depth: {},
+    details: 'Authorization: Bearer auth-credential\npassword="sesame" URL=https://me:pass@example.com/?q=raw&safe=visible --api-key CLI_SECRET ghp_123_GIT',
+  };
+  let deep = unsafe.depth;
+  for (let depth = 0; depth < 33; ++depth) deep = deep.next = {};
+  const safe = safeSummary(unsafe, 4000);
+  assert.match(safe, /REDACTED/);
+  assert.match(safe, /OMITTED/);
+  assert.doesNotMatch(safe, /secret-token|first-secret|auth-credential|sesame|me:pass|=raw|=visible|CLI_SECRET|123_GIT/);
+  assert.equal(safeSummary('password=sesame', 14), 'password=[REDA…');
+  assert.equal(safeSummary(null), '');
+  assert.equal(safeSummary('12'), '12');
+  assert.equal(safeSummary('[1,2]'), '[1,2]');
+  assert.equal(textOf([false, 'first', { type: 'text-delta' }, { type: 'text-delta', text: ' ' },
+    { type: 'block-end', block: { text: 'second' } }, { type: 'reasoning-delta', text: 'hidden' },
+    { type: 'tool-call-delta', text: 'hidden' }, { type: 'tool-call', text: 'hidden' }, { delta: ' ' },
+    { content: [{ type: 'text', text: 'last' }, { type: 'text' }] }, { type: 'text', text: 0 },
+  ]), 'first second last');
+  assert.equal(reasoningOf({ type: 'reasoning-delta', text: 'primary', delta: 'secondary' }), 'primary');
+  assert.equal(reasoningOf({ type: 'reasoning-delta', delta: 'secondary' }), 'secondary');
+  assert.equal(reasoningOf({ type: 'reasoning-delta' }), '');
+  assert.equal(reasoningOf(), '');
+});
+
+test('uses cached workspace and session query metadata when Host lookups fail', async t => {
+  const f = await setup(t, { start: false });
+  let workspaceFailure = true;
+  let queryFailure = true;
+  f.services.workspaceRegistry.list = () => {
+    if (workspaceFailure) throw new Error('workspace unavailable');
+    return [{ id: 'w', path: '/repo/Cached' }, { id: 'unknown' }];
+  };
+  f.services.sessionController.list = async () => { throw 'list unavailable'; };
+  f.services.sessionQuery = { async listSessions() {
+    if (queryFailure) throw 'query unavailable';
+    return [{ header: { id: 's', title: 'Recovered title', cwd: '/repo/Cached/' }, updatedAt: '2026-01-01T00:00:00Z' }];
+  } };
+  await f.bridge.start();
+  assert.match(f.log[0].text, /启动时读取工作区失败/);
+  assert.ok(f.log.some(({ text }) => text.includes('启动时读取会话失败')));
+  await f.bridge.receive(message('empty-workspaces', '/ws'));
+  assert.match(f.texts('empty-workspaces')[0], /没有工作区/);
+  workspaceFailure = false;
+  queryFailure = false;
+  await f.bridge.receive(message('workspaces', '/ws'));
+  assert.match(f.texts('workspaces')[0], /\/repo\/Cached/);
+  assert.match(f.texts('workspaces')[0], /unknown/);
+  await f.bridge.receive(message('sessions', '/sessions'));
+  assert.match(f.texts('sessions')[0], /Recovered title.*\n.*260101080000/);
+  queryFailure = true;
+  workspaceFailure = true;
+  await f.bridge.receive(message('cached', '/list'));
+  assert.match(f.texts('cached')[0], /Recovered title/);
+  let lookups = 0;
+  f.services.agents.get = () => {
+    if (++lookups === 1) throw new Error('agent not loaded');
+    return f.agent;
+  };
+  f.services.sessions = { flush: async () => { throw new Error('flush failed'); } };
+  await f.bridge.receive(message('prompt'));
+  assert.equal((await f.readState()).pending[0].metadata.workspace, 'Cached');
+  assert.equal(f.prompts.length, 1);
+});
+
+test('continues queued operations after transient state and activity storage failures', async t => {
+  const f = await setup(t);
+  const activity = join(f.dir, 'activity.log');
+  const rotated = activity + '.1';
+  await writeFile(activity, 'x'.repeat(256 * 1024 + 1));
+  await mkdir(rotated);
+  const temporary = f.statePath + '.tmp';
+  await mkdir(temporary);
+  const first = f.bridge.receive(message('first', '/help'));
+  const failed = assert.rejects(first, /EISDIR/);
+  await failed;
+  assert.equal(f.texts('first').length, 0);
+  await rm(temporary, { recursive: true });
+  await rm(rotated, { recursive: true });
+  await f.bridge.receive(message('second', '/help'));
+  assert.match(f.texts('second')[0], /查看命令/);
+  assert.ok((await readFile(rotated, 'utf8')).length > 256 * 1024);
+  await rm(activity);
+  await mkdir(activity);
+  f.hooks.reply = () => { throw 'transport offline'; };
+  await f.bridge.receive(message('failed-reply', '/help'));
+  assert.ok(f.log.some(({ level, text }) => level === 'error' && text.includes('transport offline')));
+  await rm(activity, { recursive: true });
+  delete f.hooks.reply;
+  await f.bridge.receive(message('third', '/status'));
+  assert.match(f.texts('third')[0], /会话：s/);
+  assert.match(await readFile(activity, 'utf8'), /"messageId":"third"/);
+});
+
+test('background delivery persistence failure leaves earlier state intact and permits later requests', async t => {
+  const f = await setup(t);
+  const before = await f.readState();
+  await f.bridge.receive(message('first'));
+  f.claim(0, 1);
+  const temporary = f.statePath + '.tmp';
+  await mkdir(temporary);
+  f.answer(1, 'will be retained in memory');
+  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await assert.rejects(f.bridge.idle(), /EISDIR/);
+  assert.deepEqual((await f.readState()).outbox, before.outbox ?? []);
+  assert.equal(f.texts('first').length, 0);
+  assert.ok(f.log.some(({ text }) => text.includes('BRIDGE_BACKGROUND_ERROR')));
+  await rm(temporary, { recursive: true });
+  await f.bridge.receive(message('resend', '/resend first'));
+  assert.match(f.texts('first')[0], /will be retained in memory/);
+  assert.equal(f.prompts.length, 1);
+});
+
+test('revokes an owned request while reply metadata is outstanding', async t => {
+  const f = await setup(t);
+  const metadata = f.gate();
+  f.services.workingDirectory = { ensure: async () => {
+    await metadata.wait();
+    return '/late';
+  } };
+  await f.bridge.receive(message('owned'));
+  f.claim(0, 1);
+  f.answer(1, 'visible only while owned');
+  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await metadata.entered;
+  f.emit('user/message', { source: { kind: 'user', rpcId: 'desktop' } });
+  metadata.release();
+  await f.bridge.idle();
+  assert.equal(f.texts('owned').length, 0);
+  assert.equal(f.bridge.diagnostics().retainedResults, 0);
+  assert.deepEqual((await f.readState()).outbox, []);
+  await f.bridge.stop();
+  await f.startBridge().start();
+  await f.bridge.receive(message('resend-after-restart', '/resend owned'));
+  assert.match(f.texts('resend-after-restart')[0], /没有可重发/);
+  assert.equal(f.texts('owned').length, 0);
+});
+
+test('a later turn keeps its card and result while earlier delivery is still in flight', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const earlier = f.gate();
+  const later = Promise.withResolvers();
+  f.hooks.reply = async request => {
+    if (request.data.content.includes('OLDER_RESULT')) await earlier.wait();
+    if (request.data.content.includes('NEWER_RESULT')) later.resolve();
+    return ok({ message_id: `reply-${f.calls.length}` });
+  };
+  await f.bridge.receive(message('source'));
+  await f.bridge.idle();
+  f.claim(0, 1);
+  f.answer(1, 'OLDER_RESULT');
+  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await earlier.entered;
+  f.bridge.onStream({ agent: { session: { id: 's' } }, frame: { type: 'start', turn: 2 } });
+  f.answer(2, 'NEWER_RESULT');
+  f.emit('turn/end', { turn: 2, reason: { kind: 'completed' } });
+  await later.promise;
+  earlier.release();
+  await f.bridge.idle();
+  const { outbox } = await f.readState();
+  assert.deepEqual(outbox.map(record => [record.turn, record.text, record.delivered]), [
+    [1, 'OLDER_RESULT', true], [2, 'NEWER_RESULT', true],
+  ]);
+  assert.equal(outbox[0].card.cardId, outbox[1].card.cardId);
+  assert.equal(f.prompts.length, 1);
+});
+
+test('revokes a generated attachment after reading begins and does not send its bytes', async t => {
+  const f = await setup(t);
+  const file = f.gate();
+  f.services.attachments = { async *readFileStream() {
+    await file.wait();
+    yield Buffer.from('never sent');
+  } };
+  await f.bridge.receive(message('source'));
+  f.claim(0, 1);
+  f.answer(1, 'text was sent', { parts: [{ type: 'file', attachment: { id: 'slow', name: 'slow.bin' } }] });
+  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await file.entered;
+  f.emit('user/message', { source: { kind: 'user', rpcId: 'desktop' } });
+  file.release();
+  await f.bridge.idle();
+  assert.match(f.texts('source')[0], /^text was sent/);
+  assert.equal(f.calls.filter(call => call.kind === 'file').length, 0);
+  assert.equal((await f.readState()).outbox[0].delivered, undefined);
+});
+
+test('rejects a generated file stream over the attachment bound while preserving the delivered text', async t => {
+  const f = await setup(t);
+  f.services.attachments = { async *readFileStream() {
+    yield Buffer.alloc(20 * 1024 * 1024);
+    yield Buffer.from('overflow');
+  } };
+  await f.bridge.receive(message('source'));
+  f.claim(0, 1);
+  f.answer(1, 'delivered text', { parts: [{ type: 'file', attachment: { id: 'large', name: 'large.bin' } }] });
+  await f.end(1);
+  assert.match(f.texts('source')[0], /^delivered text/);
+  assert.match(f.texts('source')[1], /重发未送达内容/);
+  assert.equal(f.calls.filter(call => call.kind === 'file').length, 0);
+  assert.equal((await f.readState()).outbox[0].resultSent, true);
+});
+
+test('bounds recent results and deduplication state when persisted history is already full', async t => {
+  const previous = Array.from({ length: 30 }, (_, index) => ({
+    requestId: `previous-${index}`, messageId: `result-${index}`, chatId: 'chat', openId: 'owner', sessionId: 's', text: 'saved answer',
+  }));
+  const seen = Array.from({ length: 1000 }, (_, index) => `id-${index}`);
+  const interrupted = Array.from({ length: 100 }, (_, index) => ({
+    messageId: `old-${index}`, chatId: 'elsewhere', openId: 'owner', reason: 'older interruption',
+  }));
+  const f = await setup(t, { state: { ...stateWithBinding, outbox: previous, seen, interrupted, pending: [
+    { requestId: 'uncertain', messageId: 'uncertain', chatId: 'chat', openId: 'owner', sessionId: 's', dispatched: true },
+  ] } });
+  assert.equal(f.bridge.diagnostics().interruptedRequests, 100);
+  await f.bridge.receive(message('new'));
+  f.claim(0, 1);
+  f.answer(1, 'new answer');
+  await f.end(1);
+  const state = await f.readState();
+  assert.equal(state.outbox.length, 30);
+  assert.equal(state.outbox[0].requestId, 'previous-1');
+  assert.equal(state.outbox.at(-1).messageId, 'new');
+  assert.equal(state.seen.length, 1000);
+  assert.equal(state.seen[0], 'id-1');
+  assert.equal(state.seen.at(-1), 'new');
+  assert.equal(state.interrupted[0].messageId, 'old-1');
+});
+
+test('connects with current config, restarts on credential change, and invalidates the previous card menu', async t => {
+  const credentials = { allowOpenIds: 'owner', enableFeishuCard: true };
+  const connections = [];
+  const f = await setup(t, {
+    start: false,
+    makeExtras: ({ connection: _unused, ...extras }) => ({
+      ...extras,
+      version: 'test-version',
+      readConfig: () => credentials,
+      async connectFeishu(callbacks) {
+        const connection = f.newConnection();
+        const number = connections.length;
+        connections.push({ callbacks, connection });
+        if (number === 1) throw 'connection down';
+        connection.getConnectionStatus = () => number === 0
+          ? { online: true, state: 'connected' }
+          : { online: false, state: '' };
+        return connection;
+      },
+    }),
+  });
+  await f.bridge.start();
+  assert.equal(connections.length, 0);
+  assert.equal(f.bridge.diagnostics().configured, false);
+  assert.equal(JSON.parse(await readFile(join(f.dir, 'diagnostics.json'), 'utf8')).lastEvent, 'started');
+  assert.ok(f.log.some(({ text }) => text.includes('未连接')));
+  credentials.appId = 'test-app';
+  credentials.appSecret = { get: () => 'first-secret' };
+  credentials.domain = 'lark';
+  await f.bridge.reconfigure();
+  const { callbacks, connection } = connections[0];
+  assert.deepEqual([callbacks.appId, callbacks.appSecret, callbacks.domain], ['test-app', 'first-secret', 'lark']);
+  const diagnostics = f.bridge.diagnostics();
+  assert.equal(diagnostics.configured, true);
+  assert.equal(diagnostics.online, true);
+  assert.equal(diagnostics.credentialsVerified, false);
+  assert.equal(diagnostics.version, 'test-version');
+  await callbacks.onNotice({ kind: 'bot-added', chatId: 'chat' });
+  assert.equal(f.calls.length, 0);
+  await callbacks.onMessage(message('menu', '/workspace'));
+  const { buttons, ...event } = menuEvent(f, 'menu');
+  await callbacks.onMessage(message('admitted'));
+  f.claim(0, 1);
+  await f.bridge.idle();
+  await f.bridge.reconfigure();
+  assert.equal(connections.length, 1, 'same credentials leave the socket alone');
+  const originalStop = connection.stop;
+  connection.stop = async () => {
+    await originalStop();
+    throw new Error('failed to close cleanly');
+  };
+  credentials.appSecret = 'next-secret';
+  await Promise.all([f.bridge.reconfigure(), f.bridge.reconfigure()]);
+  assert.equal(connections.length, 3, 'serialized reconfigure retries the failed connect');
+  assert.ok(f.log.some(({ level, text }) => level === 'error' && /connection down/.test(text)));
+  assert.equal(f.bridge.diagnostics().connection, 'unknown');
+  assert.equal((await connections.at(-1).callbacks.onAction({ ...event, value: buttons[0] })).toast.type, 'error');
+  const persisted = await readFile(join(f.dir, 'connection.json'), 'utf8');
+  assert.equal(JSON.parse(persisted).status, 'unknown');
+  assert.ok(!persisted.includes('first-secret'));
+  assert.ok(!persisted.includes(credentials.appSecret));
+  assert.equal(f.prompts.length, 1, 'reconnect must not resubmit in-flight work');
+});
+
+test('stops a socket which completes after bridge shutdown', async t => {
+  const f = await setup(t, {
+    start: false,
+    config: { appId: 'test-app', appSecret: 'test-secret' },
+    makeExtras: ({ connection: _unused, ...extras }) => ({
+      ...extras,
+      async connectFeishu() {
+        await gate.wait();
+        return f.newConnection();
+      },
+    }),
+  });
+  const gate = f.gate();
+  const starting = f.bridge.start();
+  await gate.entered;
+  await f.bridge.stop();
+  gate.release();
+  await starting;
+  assert.equal(f.calls.filter(call => call.kind === 'stop').length, 1);
+  assert.equal(f.bridge.diagnostics().online, false);
+  await assert.rejects(readFile(join(f.dir, 'connection.json')), /ENOENT/);
+});
+
+test('reconfigure can recover from a failed connection diagnostics write', async t => {
+  const config = { appId: 'id', appSecret: 'secret' };
+  const f = await setup(t, {
+    start: false,
+    makeExtras: ({ connection: _unused, ...extras }) => ({
+      ...extras,
+      readConfig: () => config,
+      connectFeishu: async () => f.newConnection(),
+    }),
+  });
+  const diagnostics = join(f.dir, 'diagnostics.json');
+  await mkdir(diagnostics);
+  await assert.rejects(f.bridge.reconfigure(), /EISDIR/);
+  await rm(diagnostics, { recursive: true });
+  await f.bridge.reconfigure();
+  const connection = JSON.parse(await readFile(join(f.dir, 'connection.json'), 'utf8'));
+  assert.equal(connection.connected, false);
+  assert.equal(connection.status, 'stopped');
+});
+
+test('does not prompt after shutdown interrupts inbound resource download', async t => {
+  const f = await setup(t);
+  const downloading = f.gate();
+  f.hooks.download = async () => {
+    await downloading.wait();
+    return png;
+  };
+  const inbound = f.bridge.receive(message('picture', '', { messageType: 'image', content: { image_key: 'key' } }));
+  await downloading.entered;
+  const stopping = f.bridge.stop();
+  downloading.release();
+  await Promise.all([inbound, stopping]);
+  assert.equal(f.prompts.length, 0);
+  assert.deepEqual(f.texts('picture'), []);
+});
+
+test('logs a thrown transport error through the default logger and remains responsive', async t => {
+  const logs = [];
+  t.mock.method(console, 'error', text => logs.push(text));
+  t.mock.method(console, 'info', text => logs.push(text));
+  const f = await setup(t, { services: { logger: undefined } });
+  f.hooks.reply = () => { throw new Error('reply temporarily failed'); };
+  await f.bridge.receive(message('failed', '/help'));
+  assert.match(logs[0], /飞书回复失败: reply temporarily failed/);
+  f.hooks.prompt = async () => { throw 'prompt temporarily failed'; };
+  delete f.hooks.reply;
+  await f.bridge.receive(message('failed-prompt'));
+  assert.match(f.texts('failed-prompt')[0], /prompt temporarily failed/);
+  delete f.hooks.prompt;
+  await f.bridge.receive(message('success'));
+  assert.equal(f.prompts.length, 2);
+  assert.equal(f.bridge.diagnostics().pending, 1);
+  f.hooks.stop = async () => { throw new Error('transport shutdown rejected'); };
+  await f.bridge.stop();
+  assert.equal(f.bridge.diagnostics().online, false);
+});
+
+test('construction reports missing Host and withholds delivery until a connection starts', async t => {
+  assert.throws(() => createBridge(undefined, {}), /缺少 DSH 服务上下文/);
+  const bridge = createBridge({}, {});
+  assert.equal(bridge.nativeSendStatus('s').available, false);
+  assert.equal(bridge.diagnostics().configured, false);
+  await bridge.stop();
+  await bridge.reconfigure();
+  const f = await setup(t, { start: false });
+  await f.bridge.receive(message('idle-text'));
+  await f.bridge.receive(message('idle-help', '/help'));
+  await f.bridge.reconfigure();
+  assert.equal(f.prompts.length, 0);
+  assert.equal(f.calls.length, 0);
+});
+
+test('unconfigured start rechecks the Host after shutdown interrupted startup', async t => {
+  const f = await setup(t, { start: false });
+  const listing = f.gate();
+  f.services.sessionController.list = async () => {
+    await listing.wait();
+    return [];
+  };
+  const starting = f.bridge.start();
+  await listing.entered;
+  await f.bridge.stop();
+  listing.release();
+  await starting;
+  assert.equal(f.bridge.diagnostics().online, false);
+  assert.equal(f.calls.length, 0);
+});
+
+test('logs command rejection and keeps the next command operational', async t => {
+  const f = await setup(t);
+  f.services.commands = { async execute() { throw 'non-Error command rejection'; } };
+  await f.bridge.receive(message('compact', '/compact'));
+  assert.match(f.texts('compact')[0], /处理失败：non-Error command rejection/);
+  await f.bridge.receive(message('help', '/help'));
+  assert.match(f.texts('help')[0], /查看命令/);
+});
+
+test('a rejected reaction receipt has no effect on completion or result delivery', async t => {
+  const f = await setup(t);
+  f.hooks.reaction = () => ok();
+  await f.bridge.receive(message('reaction-without-id'));
+  await f.bridge.idle();
+  f.claim(0, 1);
+  f.bridge.onStream({ agent: { id: 's' }, frame: { type: 'start', turn: 1 } });
+  f.answer(1, 'answer remains available');
+  await f.end(1);
+  assert.match(f.texts('reaction-without-id')[0], /answer remains available/);
+  assert.ok(f.log.some(({ text }) => text.includes('REACTION_CREATE_FAILED')));
+  assert.deepEqual(f.emojis('reaction-without-id'), ['Get', 'OnIt']);
+});
+
+test('missing queued prompt content reports a failure and releases the queue', async t => {
+  const row = { sessionId: 's', chatId: 'chat', openId: 'owner', config: { enableFeishuCard: false } };
+  const f = await setup(t, { state: { ...stateWithBinding, pending: [
+    { ...row, requestId: 'without-content', messageId: 'missing' },
+    { ...row, requestId: 'with-content', messageId: 'usable', content: [{ type: 'text', text: 'available' }] },
+  ] } });
+  await f.bridge.idle();
+  assert.match(f.texts('missing')[0], /排队请求缺少消息内容/);
+  assert.deepEqual(f.prompts.map(request => request.requestId), ['with-content']);
+  assert.equal(f.bridge.diagnostics().pending, 1);
+});
+
+test('drops leading interruption entries when admission rejects another revoked row', async t => {
+  const interrupted = Array.from({ length: 100 }, (_, index) => ({
+    messageId: `older-${index}`, chatId: 'chat', openId: 'owner', reason: 'older interruption',
+  }));
+  const f = await setup(t, { state: { ...stateWithBinding, interrupted, pending: [
+    { requestId: 'denied', sessionId: 's', chatId: 'chat', openId: 'withdrawn', messageId: 'denied', content: [{ type: 'text', text: 'ignored' }] },
+  ] } });
+  await f.bridge.idle();
+  const saved = (await f.readState()).interrupted;
+  assert.equal(saved.length, 100);
+  assert.equal(saved[0].messageId, 'older-1');
+  assert.equal(saved.at(-1).messageId, 'denied');
+  assert.deepEqual(f.prompts, []);
+});
+
+test('ignores malformed Host events and keeps public text fallback safe', async t => {
+  const f = await setup(t);
+  assert.equal(safeSummary(Symbol('internal')), '');
+  f.bridge.onEvent(undefined, { type: 'turn/start', data: { turn: 1 } });
+  f.bridge.onStream(undefined);
+  f.bridge.onClaimed({}, {}, 1);
+  await f.bridge.receive(message('owned'));
+  const source = { rpcId: f.prompts[0].requestId };
+  f.bridge.onClaimed({ id: 'different-session' }, { source }, 1);
+  f.bridge.onClaimed({ id: 's' }, { source }, 'invalid-turn');
+  assert.equal(f.bridge.nativeSendStatus('s').available, false);
+  f.bridge.onClaimed({ id: 's' }, { source }, 1);
+  f.emit('agent/inbox/spliced', { inserted: [{ source: { kind: 'goal', goalId: 'from-message' } }] });
+  f.emit('turn/start', { turn: 1 });
+  goal(f, 'complete', 'from-message');
+  f.emit('irrelevant', {});
+  f.emit('assistant/message', { turn: 1, channel: 'reasoning', message: { content: [{ type: 'text', text: 'hidden' }] } });
+  f.emit('assistant/message', { turn: 1, message: { content: [null, false, { type: 'text' }] } });
+  f.emit('tool/call', { turn: 1, callId: 'empty', arguments: {} });
+  f.emit('turn/end', { turn: 1 });
+  await f.bridge.idle();
+  assert.match(f.texts('owned')[0], /处理未完成：unknown/);
+  assert.ok(!f.emojis('owned').includes('Done'));
+  const [record] = (await f.readState()).outbox;
+  assert.equal(record.taskCompleted, true);
+  assert.equal(record.summary.tools[0].description, '');
+  assert.doesNotMatch(JSON.stringify(record), /hidden/);
+});
+
+test('a conflicting claim mutes the overlapping turn and cleans up its pending card timer', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  await f.bridge.receive(message('first'));
+  f.claim(0, 1);
+  await f.bridge.receive(message('second'));
+  await f.bridge.idle();
+  const { pending } = await f.readState();
+  f.bridge.onClaimed({ id: 's' }, { source: { rpcId: pending[1].requestId } }, 1);
+  f.answer(1, 'ambiguous answer');
+  await f.end(1);
+  t.mock.timers.tick(1500);
+  await f.bridge.idle();
+  assert.equal((await f.readState()).outbox.length, 0);
+  assert.doesNotMatch(JSON.stringify(f.calls), /ambiguous answer/);
+});
+
+test('can use listed cwd and workspace title as target metadata fallbacks', async t => {
+  const f = await setup(t, { state: { chats: { chat: {
+    sessionId: 's', sessions: [{ id: 's', title: 'Unrelated title', cwd: '/' }],
+  } } }, start: false });
+  f.services.sessionController.list = async () => [];
+  f.services.workspaceRegistry.list = () => [{ id: 'assigned', title: 'Workspace label', sessionIds: ['s'] }];
+  await f.bridge.start();
+  await f.bridge.receive(message('workspace-title'));
+  assert.deepEqual((await f.readState()).pending[0].metadata, { hostname: hostname(), workspace: 'Workspace label' });
+  f.claim(0, 1);
+  await f.end(1);
+  f.services.workspaceRegistry = undefined;
+  f.sessions.length = 0;
+  await f.bridge.receive(message('listed'));
+  assert.equal((await f.readState()).pending[0].metadata.workspace, 'Workspace label');
+});
+
+test('supports silent startup without optional workspace and query services', async t => {
+  const f = await setup(t, { start: false, services: { workspaceRegistry: undefined } });
+  f.services.sessionController.list = async () => undefined;
+  await f.bridge.start();
+  await f.bridge.receive(message('missing-list', '/list'));
+  assert.match(f.texts('missing-list')[0], /没有可继续的会话/);
+  f.services.sessionController.list = async () => { throw new Error('no listing service'); };
+  await f.bridge.receive(message('missing-query', '/list'));
+  assert.match(f.texts('missing-query')[0], /没有可继续的会话/);
+  assert.ok(f.log.some(({ text }) => text.includes('会话列表走查询接口')));
+});
+
+test('falls back to plain session navigation when the rich reply fails', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  f.hooks.reply = request => {
+    if (request.data.msg_type === 'interactive') throw new Error('plain text only');
+    return ok({ message_id: 'fallback' });
+  };
+  await f.bridge.receive(message('menu', '/sessions'));
+  assert.match(f.texts('menu')[0], /会话：\n1\. Session/);
+});
+
+for (const action of ['stop', 'desktop input']) {
+  test(`${action} clears a live progress timer and freezes its output`, async t => {
+    const f = await setup(t, { config: { enableFeishuCard: true } });
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+    await f.bridge.receive(message('pending-card'));
+    await f.bridge.idle();
+    f.claim(0, 1);
+    f.answer(1, 'should not escape');
+    if (action === 'stop') await f.bridge.stop();
+    else {
+      f.emit('user/message', { source: { kind: 'user', rpcId: 'desktop' } });
+      await f.end(1);
+    }
+    t.mock.timers.tick(1500);
+    await f.bridge.idle();
+    assert.equal(f.replies('pending-card', 'interactive').length, 1);
+    assert.equal(f.calls.filter(call => ['cardUpdate', 'batch'].includes(call.kind)).length, 0);
+    assert.doesNotMatch(JSON.stringify(f.calls), /should not escape/);
+  });
+}
+
+for (const action of ['stop', 'desktop input']) {
+  test(`${action} while sending the initial card prevents later card updates`, async t => {
+    const f = await setup(t, { config: { enableFeishuCard: true } });
+    const cardReply = f.gate();
+    f.hooks.reply = async request => {
+      if (request.data.msg_type === 'interactive') await cardReply.wait();
+      return ok({ message_id: 'late-progress-card' });
+    };
+    await f.bridge.receive(message('pending-card'));
+    await cardReply.entered;
+    f.claim(0, 1);
+    if (action === 'stop') {
+      const stopping = f.bridge.stop();
+      cardReply.release();
+      await stopping;
+    } else {
+      f.emit('user/message', { source: { kind: 'user', rpcId: 'desktop' } });
+      cardReply.release();
+      await f.end(1);
+    }
+    await f.bridge.idle();
+    assert.equal(f.replies('pending-card', 'interactive').length, 1);
+    assert.equal(f.calls.filter(call => ['cardUpdate', 'batch'].includes(call.kind)).length, 0);
+  });
+}
+
+test('a failed explicit replay finalizes an existing progress card and clears its queued update', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  await f.bridge.receive(message('source'));
+  await f.bridge.idle();
+  f.claim(0, 1);
+  f.answer(1);
+  await f.end(1);
+  f.hooks.reply = request => {
+    if (request.data.content.includes('RESULT')) throw new Error('explicit replay failed');
+    return ok({ message_id: 'retry-menu' });
+  };
+  await f.bridge.receive(message('replay', '/resend source'));
+  await f.bridge.idle();
+  const updates = f.calls.filter(call => ['cardUpdate', 'batch'].includes(call.kind));
+  t.mock.timers.tick(1500);
+  await f.bridge.idle();
+  assert.equal(f.calls.filter(call => ['cardUpdate', 'batch'].includes(call.kind)).length, updates.length);
+  assert.match(JSON.stringify(updates), /结果待重发/);
+});
+
+test('stops without opening a progress card while dispatched admission is in flight', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const prompt = f.gate();
+  f.hooks.prompt = prompt.wait;
+  const receive = f.bridge.receive(message('admitting'));
+  await prompt.entered;
+  const stopping = f.bridge.stop();
+  prompt.release();
+  await Promise.all([receive, stopping]);
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.calls.filter(call => call.kind === 'card').length, 0);
+});
+
+test('stops safely while recording an inbound receipt or showing a navigation card', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true }, services: {
+    logger: undefined,
+  } });
+  const inboundEntered = Promise.withResolvers();
+  let watch = false;
+  const config = f.config;
+  config.appId = { get() {
+    if (watch) inboundEntered.resolve();
+    return '';
+  } };
+  watch = true;
+  const receive = f.bridge.receive(message('during-log', '/workspaces'));
+  await inboundEntered.promise;
+  const stopping = f.bridge.stop();
+  await Promise.all([receive, stopping]);
+  assert.equal(f.replies('during-log', 'interactive').length, 0);
+});
+
+test('suppresses remaining result work when a reader or provider detects ownership revocation', async t => {
+  const f = await setup(t);
+  const build = async (id, index, turn, failReply) => {
+    let intercepted = false;
+    f.hooks.reply = request => {
+      if (request.path.message_id === id && request.data.msg_type === 'text') {
+        intercepted = true;
+        f.emit('user/message', { source: { kind: 'user', rpcId: `desktop-${id}` } });
+        if (failReply) throw new Error('provider dropped response');
+      }
+      return ok({ message_id: 'reply' });
+    };
+    await f.bridge.receive(message(id));
+    f.claim(index, turn);
+    f.answer(turn, 'owned result', { parts: [{ type: 'file', attachment: { id: 'skip.bin' } }] });
+    await f.end(turn);
+    assert.equal(intercepted, true);
+  };
+  await build('sent-before-revoke', 0, 1, false);
+  await build('failed-after-revoke', 1, 2, true);
+  assert.equal(f.bridge.diagnostics().deliveryFailures, 0);
+  assert.equal(f.calls.filter(call => call.kind === 'file').length, 0);
+});
+
+test('discards an inbound attachment whose ownership generation changed during download', async t => {
+  const f = await setup(t);
+  const downloading = f.gate();
+  f.hooks.download = async () => {
+    await downloading.wait();
+    return png;
+  };
+  const incoming = f.bridge.receive(message('stale-picture', '', { messageType: 'image', content: { image_key: 'key' } }));
+  await downloading.entered;
+  f.emit('user/message', { source: { kind: 'user', rpcId: 'desktop' } });
+  downloading.release();
+  await incoming;
+  await f.bridge.idle();
+  assert.deepEqual(f.prompts, []);
+  assert.deepEqual((await f.readState()).pending, []);
+  await f.bridge.receive(message('fresh-prompt'));
+  assert.equal(f.prompts.length, 1);
+});
+
+function mockBuiltin(t, target, name, replacement) {
+  const method = t.mock.method(target, name, replacement);
+  syncBuiltinESMExports();
+  return () => {
+    method.mock.restore();
+    syncBuiltinESMExports();
+  };
+}
+
+for (const stopDuring of ['admission', 'dispatch']) {
+  test(`stopping during ${stopDuring} state persistence never invokes the model`, async t => {
+    const f = await setup(t);
+    const blocked = f.gate();
+    const rename = fs.rename;
+    const restore = mockBuiltin(t, fs, 'rename', async (from, to) => {
+      if (to === f.statePath) {
+        const { pending } = JSON.parse(await readFile(from, 'utf8'));
+        if (pending.length && pending[0].dispatched === (stopDuring === 'dispatch')) await blocked.wait();
+      }
+      return rename(from, to);
+    });
+    try {
+      const receive = f.bridge.receive(message('pending'));
+      await blocked.entered;
+      const stop = f.bridge.stop();
+      blocked.release();
+      await Promise.all([receive, stop]);
+      assert.deepEqual(f.prompts, []);
+      assert.equal((await f.readState()).pending[0].dispatched, stopDuring === 'dispatch');
+      assert.deepEqual(f.texts('pending'), []);
+    } finally {
+      restore();
+    }
+  });
+}
+
+test('rejects an obsolete claim and keeps a revoked old turn silent after a fresh origin', async t => {
+  const f = await setup(t);
+  const downloading = f.gate();
+  const committing = f.gate();
+  f.hooks.download = async () => {
+    await downloading.wait();
+    return png;
+  };
+  const rename = fs.rename;
+  const restore = mockBuiltin(t, fs, 'rename', async (from, to) => {
+    if (to === f.statePath) {
+      const { pending } = JSON.parse(await readFile(from, 'utf8'));
+      const stale = pending.find(row => row.messageId === 'stale-picture');
+      if (stale) await committing.wait(stale);
+    }
+    return rename(from, to);
+  });
+  try {
+    await f.bridge.receive(message('first'));
+    f.claim(0, 1);
+    f.emit('turn/start', { turn: 2 });
+    const incoming = f.bridge.receive(message('stale-picture', '', { messageType: 'image', content: { image_key: 'key' } }));
+    await downloading.entered;
+    f.emit('user/message', { source: { kind: 'user', rpcId: 'desktop' } });
+    downloading.release();
+    const stale = await committing.entered;
+    f.bridge.onClaimed({ id: 's' }, { source: { rpcId: stale.requestId } }, 2);
+    assert.equal(f.bridge.nativeSendStatus('s').available, false);
+    committing.release();
+    await incoming;
+    await f.bridge.receive(message('fresh'));
+    f.claim(1, 3);
+    f.answer(1, 'old answer');
+    await f.end(1);
+    f.answer(3, 'fresh answer');
+    await f.end(3);
+    assert.deepEqual((await f.readState()).outbox.map(record => record.text), ['fresh answer']);
+    assert.equal(f.texts('first').length, 0);
+    assert.equal(f.prompts.length, 2);
+  } finally {
+    restore();
+  }
+});
+
+test('bypasses attachment transport after shutdown during result persistence', async t => {
+  const f = await setup(t);
+  const committing = f.gate();
+  const rename = fs.rename;
+  const restore = mockBuiltin(t, fs, 'rename', async (from, to) => {
+    if (to === f.statePath) {
+      const { outbox } = JSON.parse(await readFile(from, 'utf8'));
+      if (outbox[0]?.resultSent && !outbox[0].delivered) await committing.wait();
+    }
+    return rename(from, to);
+  });
+  try {
+    await f.bridge.receive(message('source'));
+    f.claim(0, 1);
+    f.answer(1, 'result before shutdown', { parts: [{ type: 'file', attachment: { id: 'skipped' } }] });
+    f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    await committing.entered;
+    const stop = f.bridge.stop();
+    committing.release();
+    await stop;
+    assert.equal(f.calls.filter(call => call.kind === 'file').length, 0);
+    assert.match(f.texts('source')[0], /^result before shutdown/);
+  } finally {
+    restore();
+  }
+});
+
+test('logs and retries failed Host startup and Feishu connection without replacing pending work', async t => {
+  let attempt = 0;
+  const f = await setup(t, {
+    config: { appId: 'id', appSecret: 'secret' },
+    start: false,
+    makeExtras: ({ connection: _unused, ...extras }) => ({
+      ...extras,
+      connectFeishu: async () => {
+        if (++attempt === 1) throw new Error('connect error');
+        return f.newConnection();
+      },
+    }),
+  });
+  f.services.workspaceRegistry.list = () => { throw 'registry error'; };
+  f.services.sessionController.list = async () => { throw new Error('controller error'); };
+  f.services.sessionQuery = { async listSessions() { throw new Error('query error'); } };
+  await f.bridge.start();
+  assert.ok(f.log.some(({ text }) => /启动时读取工作区失败: registry error/.test(text)));
+  assert.ok(f.log.some(({ text }) => /启动时读取会话失败: query error/.test(text)));
+  assert.ok(f.log.some(({ text }) => /飞书连接失败: connect error/.test(text)));
+  await f.bridge.reconfigure();
+  await f.bridge.receive(message('workspace-list', '/workspaces'));
+  await f.bridge.receive(message('session-list', '/sessions'));
+  assert.match(f.texts('workspace-list')[0], /没有工作区/);
+  assert.match(f.texts('session-list')[0], /没有可继续的会话/);
+  assert.equal(attempt, 2);
+  assert.ok(f.log.some(({ text }) => /刷新工作区失败.*registry error/.test(text)));
+  assert.ok(f.log.some(({ text }) => /刷新会话失败.*query error/.test(text)));
+});
+
+for (const unavailable of ['', new Error('host name lookup failed')]) {
+  test(`uses an unknown host name when the platform lookup ${unavailable ? 'throws' : 'returns empty'}`, async t => {
+    const f = await setup(t);
+    const restore = mockBuiltin(t, os, 'hostname', () => {
+      if (unavailable instanceof Error) throw unavailable;
+      return unavailable;
+    });
+    try {
+      await f.bridge.receive(message('source'));
+      assert.equal((await f.readState()).pending[0].metadata.hostname, 'X');
+    } finally {
+      restore();
+    }
+  });
+}
+
+test('fails early when the installed plugin package manifest omits its version', () => {
+  const require = createRequire(import.meta.url);
+  const path = require.resolve('../../package.json');
+  require(path);
+  const cached = require.cache[path];
+  const manifest = cached.exports;
+  cached.exports = {};
+  try {
+    assert.throws(() => createBridge({}, {}), /插件清单缺少版本/);
+  } finally {
+    cached.exports = manifest;
+  }
+});
+
+test('a failed reconnect aborts a multi-image prompt and suppresses late reaction creation', async t => {
+  let connected = false;
+  const f = await setup(t, {
+    config: { appId: 'id', appSecret: 'initial' },
+    start: false,
+    makeExtras: ({ connection: _unused, ...extras }) => ({
+      ...extras,
+      connectFeishu: async () => {
+        if (connected) throw new Error('no socket after credential rotation');
+        connected = true;
+        return f.newConnection();
+      },
+    }),
+  });
+  await f.bridge.start();
+  await f.bridge.receive(message('owned'));
+  await f.bridge.idle();
+  const deleting = f.gate();
+  const downloading = f.gate();
+  f.hooks.deleteReaction = async () => { await deleting.wait(); return ok(); };
+  f.hooks.download = async () => { await downloading.wait(); return png; };
+  f.claim(0, 1);
+  await deleting.entered;
+  const incoming = f.bridge.receive(message('images', '', {
+    messageType: 'post', content: { content: [[
+      { tag: 'img', image_key: 'first-image' }, { tag: 'img', image_key: 'second-image' },
+    ]] },
+  }));
+  await downloading.entered;
+  f.config.appSecret = 'rotated';
+  await f.bridge.reconfigure();
+  downloading.release();
+  deleting.release();
+  await incoming;
+  await f.bridge.idle();
+  assert.equal(f.calls.filter(call => call.kind === 'download').length, 1);
+  assert.deepEqual(f.emojis('owned'), ['Get']);
+  assert.equal(f.prompts.length, 1);
+  assert.ok(f.log.some(({ text }) => text.includes('no socket after credential rotation')));
+});
+
+test('an unclaimed turn with public progress cannot produce a delivery', async t => {
+  const f = await setup(t);
+  f.emit('turn/start', { turn: 9 });
+  f.emit('tool/call', { turn: 9, callId: 'not-owned' });
+  f.answer(9, 'unclaimed text');
+  await f.end(9);
+  assert.equal(f.calls.length, 0);
+});
+
+test('shutdown between outbox commit and result delivery preserves a replayable result', async t => {
+  const f = await setup(t);
+  const committing = f.gate();
+  const rename = fs.rename;
+  const restore = mockBuiltin(t, fs, 'rename', async (from, to) => {
+    if (to === f.statePath) {
+      const { outbox } = JSON.parse(await readFile(from, 'utf8'));
+      if (outbox[0] && !outbox[0].resultSent) await committing.wait();
+    }
+    return rename(from, to);
+  });
+  try {
+    await f.bridge.receive(message('source'));
+    f.claim(0, 1);
+    f.answer(1, 'answer waits for replay');
+    f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    await committing.entered;
+    const stop = f.bridge.stop();
+    committing.release();
+    await stop;
+    assert.deepEqual(f.texts('source'), []);
+    assert.equal((await f.readState()).outbox[0].resultSent, false);
+  } finally {
+    restore();
+  }
+  await f.startBridge().start();
+  await f.bridge.receive(message('replay', '/resend source'));
+  assert.match(f.texts('source')[0], /answer waits for replay/);
+  assert.equal(f.prompts.length, 1);
+});
+
+test('does not refresh navigation after shutdown interrupts workspace selection', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const listing = f.gate();
+  await f.bridge.receive(message('menu', '/workspace'));
+  const { buttons, ...event } = menuEvent(f, 'menu');
+  const list = f.services.sessionController.list;
+  f.services.sessionController.list = async () => {
+    await listing.wait();
+    return list();
+  };
+  const action = f.bridge.onAction({ ...event, value: buttons[0] });
+  await listing.entered;
+  const stop = f.bridge.stop();
+  listing.release();
+  await Promise.all([action, stop]);
+  assert.ok(!f.calls.some(call => call.kind === 'patch'));
+});
+
+test('accepts Host ownership before a turn number arrives and delivers once the turn exists', async t => {
+  const f = await setup(t);
+  await f.bridge.receive(message('source'));
+  f.emit('user/message', { source: { kind: 'user', rpcId: f.prompts[0].requestId } });
+  assert.equal(f.bridge.nativeSendStatus('s').available, true);
+  f.emit('turn/start', { turn: 1 });
+  f.bridge.onStream({ agent: { id: 's' }, frame: { type: 'start', turn: 1 } });
+  f.answer(1, 'claimed later');
+  await f.end(1);
+  assert.equal(f.texts('source').length, 1);
+  assert.match(f.texts('source')[0], /^claimed later/);
+  assert.equal(f.prompts.length, 1);
+});
+
+test('a message already waiting in the same chat proceeds when the preceding receipt cannot commit', async t => {
+  const f = await setup(t);
+  const failing = f.gate();
+  const rename = fs.rename;
+  let firstCommit = true;
+  const restore = mockBuiltin(t, fs, 'rename', async (from, to) => {
+    if (to === f.statePath && firstCommit) {
+      firstCommit = false;
+      await failing.wait();
+      throw new Error('receipt commit failed');
+    }
+    return rename(from, to);
+  });
+  try {
+    const first = f.bridge.receive(message('failed', '/help'));
+    const rejected = assert.rejects(first, /receipt commit failed/);
+    await failing.entered;
+    const next = f.bridge.receive(message('next', '/status'));
+    failing.release();
+    await Promise.all([rejected, next]);
+    assert.deepEqual(f.texts('failed'), []);
+    assert.match(f.texts('next')[0], /会话：s/);
+  } finally {
+    restore();
+  }
+});

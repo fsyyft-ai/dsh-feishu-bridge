@@ -1,0 +1,1361 @@
+/*
+ * Copyright (c) 2027 fsyyft-ai
+ * Licensed under the MIT License. See the LICENSE file in the project root.
+ * SPDX-License-Identifier: MIT
+ */
+
+import { randomUUID } from 'node:crypto'
+import { appendFile, mkdir, readFile, writeFile, rename, stat }  from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { homedir, hostname } from 'node:os'
+import { dirname, join } from 'node:path'
+import {
+  closeCard,
+  stopSending,
+  connectFeishu,
+  downloadResource,
+  fileRef,
+  imageKeys,
+  messageText,
+  addReaction,
+  deleteReaction,
+  openCard,
+  replyText,
+  sendFile,
+  sendImage,
+  replyResult,
+  replyNavigation,
+  refreshNavigation,
+  getConnectionStatus,
+  sniffImageType,
+  updateCard,
+} from './feishu.js'
+
+import { CompactWaitTimeout, compactTimeoutSeconds, executeWithCommandTimeout } from './command-timeout.js'
+import { createNavigation, navigationCard, formatUpdatedAt } from './navigation.js'
+import { createNativeSender } from './native-send.js'
+import { senderContext } from './sender-context.js'
+import { createReactionStates } from './reaction-state.js'
+import { progressVisibleLimit } from './transport/cards.js'
+import { captureReplyFooter, latestReplyUsage } from './reply-footer.js'
+
+import type { FeishuAction, FeishuConnection, FeishuEvent } from './feishu.js'
+import type { NavigationKind, NavigationMenu } from './navigation.js'
+import { arrayValues, errorCode, errorMessage, hostService, numberValue, readValue, record, requiredHostService, stringValue } from './bridge/host.js'
+import type { Attachment, BridgeConfig, BridgeContext, PromptPart, SessionListItem } from './bridge/host.js'
+import { attachmentParts, restoreState } from './bridge/state.js'
+import type { Activity, AttachmentType, BridgeCard, ChatBinding, Diagnostic, Interrupted, LiveConfig, MessageRoute, OwnedItem, PendingItem, Progress, ReactionConfig, RetainedResult, SessionSnapshot, ToolRow, WorkspaceSnapshot } from './bridge/types.js'
+
+export type { BridgeConfig, BridgeContext } from './bridge/host.js'
+
+/** Optional injection points for the Host and tests. */
+export interface BridgeOptions {
+  services?: Record<string, unknown>
+  statePath?: string
+  connection?: FeishuConnection
+  connectFeishu?: typeof connectFeishu
+  readConfig?: () => BridgeConfig
+  version?: string
+}
+
+const MAX_BYTES = 20 * 1024 * 1024
+const HISTORY_LIMIT = 200
+
+// Redact before truncating so a truncated credential cannot escape matching.
+export function safeSummary(value: unknown, limit = 1200): string {
+  const sensitiveKey = /authorization|token|password|passwd|secret|credential|api[_-]?key|access[_-]?key|^pwd$/i
+  const sanitize = (node: unknown, depth = 0): unknown => {
+    if (depth > 30) return '[OMITTED]'
+    if (Array.isArray(node)) return node.map(item => sanitize(item, depth + 1))
+    if (node && typeof node === 'object') return Object.fromEntries(Object.entries(node).map(([key, item]) => [key, sensitiveKey.test(key) ? '[REDACTED]' : sanitize(item, depth + 1)]))
+    if (typeof node !== 'string') return node
+    // JSON arguments can themselves contain nested serialized JSON values.
+    try {
+      const parsed: unknown = JSON.parse(node)
+      if (parsed && typeof parsed === 'object') return JSON.stringify(sanitize(parsed, depth + 1))
+    } catch {}
+    return redactText(node)
+  }
+  const sanitized = sanitize(value ?? '')
+  const text = typeof sanitized === 'string' ? sanitized : JSON.stringify(sanitized) ?? ''
+  return text.length > limit ? text.slice(0, limit) + '…' : text
+}
+
+function redactText(text: string) {
+  return text.replace(/(["']?authorization["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+)?[^\r\n,;}"']+/gi, '$1[REDACTED]')
+    .replace(/(["']?(?:[\w.-]*(?:token|password|passwd|secret|credential|api[_-]?key|access[_-]?key)[\w.-]*|pwd)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&}]+)/gi, '$1[REDACTED]')
+    .replace(/([?&][^=\s&#]+)=([^&#\s]+)/g, '$1=[REDACTED]')
+    .replace(/((?:--?|\/)(?:password|passwd|pwd|token|secret|api[_-]?key)(?:\s+|=))(?:(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|\S+)/gi, '$1[REDACTED]')
+    .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[REDACTED]@')
+    .replace(/\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]+/g, '[REDACTED]')
+}
+
+function toolDetails(value: unknown) {
+  let parsed = value
+  if (typeof value === 'string') { try { parsed = JSON.parse(value) } catch {} }
+  const fields = parsed !== null && typeof parsed === 'object' ? record(parsed) : undefined
+  const description = fields
+    ? fields.description || fields.command || fields.file_path || fields.path || fields.pattern || fields.url || fields.query || ''
+    : parsed
+  const input = stringValue(fields?.command) ?? parsed
+  const cwd = fields?.workdir || fields?.cwd
+  return { description: safeSummary(description, 240), input: safeSummary(input, 1200), ...(cwd ? { cwd: safeSummary(cwd, 240) } : {}) }
+}
+
+function rememberTool(item: PendingItem, id: string, details: Partial<ToolRow>) {
+  item.toolIds ??= new Set()
+  let row = item.progress.tools.find(tool => tool.id === id)
+  if (!row && !item.toolIds.has(id)) {
+    item.toolIds.add(id)
+    item.progress.totals ??= {}
+    item.progress.totals.tools = (item.progress.totals.tools ?? 0) + 1
+    row = { id, name: '工具', status: '运行中' }
+    item.progress.tools.push(row)
+    if (item.progress.tools.length > HISTORY_LIMIT) item.progress.tools.shift()
+  }
+  if (row) Object.assign(row, details)
+}
+
+function rememberSummary(item: PendingItem, text: string, step: number | undefined) {
+  // Only callers with public execution commentary may enter this lane. Keep a
+  // single short sentence, never an assistant answer or hidden reasoning.
+  const compact = safeSummary(text, 10000).replace(/```[\s\S]*?(?:```|$)/g, '').replace(/\s+/g, ' ').trim()
+  const sentence = compact.match(/^.*?(?:[。！？]|[.!?](?:\s|$))|^.+$/u)?.[0]?.trim() ?? ''
+  const summary = Array.from(sentence).slice(0, 120).join('')
+  if (!summary || item.progress.thinking.at(-1)?.text === summary) return
+  item.progress.totals ??= {}
+  const count = item.progress.totals.thinking = (item.progress.totals.thinking ?? 0) + 1
+  item.progress.thinking.push({ id: `summary-${count}`, step, text: summary })
+  item.progress.thinking = item.progress.thinking.slice(-HISTORY_LIMIT)
+}
+
+function cardReference(card: BridgeCard | undefined): BridgeCard | undefined {
+  if (!card) return undefined
+  return { cardId: card.cardId, messageId: card.messageId, sourceMessageId: card.sourceMessageId, sequence: card.sequence, model: card.model, closed: card.closed, unsent: card.unsent, lastError: card.lastError, rejectedFingerprint: card.rejectedFingerprint, requestId: card.requestId }
+}
+type RoutedFeishuEvent = FeishuEvent & MessageRoute
+
+function packageVersion(): string {
+  const manifest: unknown = createRequire(import.meta.url)('../package.json')
+  const version = stringValue(record(manifest)?.version)
+  if (!version) throw new Error('插件清单缺少版本')
+  return version
+}
+
+const DEFAULT_STATE_PATH = join(homedir(), '.dsh', 'feishu-bridge', 'state.json')
+
+export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfig, extras: BridgeOptions = {}) {
+  if (extras.services) {
+    const services = extras.services
+    ctx = {
+      workspaceRegistry: services.workspaceRegistry,
+      sessionController: services.sessionController,
+      logger: services.logger,
+      get: (name) => services[name],
+    }
+  }
+  if (!ctx) throw new Error('桥接缺少 DSH 服务上下文')
+  const host = ctx
+  const version = extras.version ?? packageVersion()
+  const connect = extras.connectFeishu ?? connectFeishu
+  const statePath = extras.statePath ?? DEFAULT_STATE_PATH
+  const log = logger(host)
+  let connectedKey = ''
+  const chats = new Map<string, ChatBinding>()
+  const seen = new Set<string>()
+  const outbox = new Map<string, RetainedResult>()
+  const navigation = createNavigation()
+  const contaminated = new Set<string>()
+  const interrupted = new Map<string, Interrupted>()
+  let loaded = false
+  const diagnostic: Diagnostic = { version, lastInboundAt: null, lastOutboundAt: null, deliveryFailures: 0, progressFailures: 0, lastProgressErrorCode: null, lastProgressErrorAt: null }
+  let logWriting = Promise.resolve()
+  const pending = new Map<string, PendingItem>()
+  const live = new Map<string, OwnedItem>()
+  const activeOrigins = new Map<string, PendingItem>()
+  const generations = new Map<string, number>()
+  const knownRequests = new Map<string, string>()
+  const endedTurns = new Set<string>()
+  const turns = new Map<string, number>()
+  const tasks = new Set<Promise<unknown>>()
+  const reactionStates = createReactionStates({
+    add: async (messageId, emoji) => {
+      const client = connection?.client
+      if (stopped || !client) return
+      return { client, id: await addReaction(client, messageId, emoji) }
+    },
+    remove: (messageId, receipt) => deleteReaction(receipt.client, messageId, receipt.id),
+    report: ({ reason, attempt }) => log.info(`飞书回应状态: ${reason}${attempt ? ` retry=${attempt}` : ''}`),
+  })
+  const receiving = new Set<Promise<unknown>>()
+  const chatQueues = new Map<string, Promise<unknown>>()
+  let connection: FeishuConnection | undefined
+  let workspaceSnapshot: WorkspaceSnapshot[] = []
+  let sessionSnapshot: SessionSnapshot[] = []
+  let stopped = false
+  const footerLifecycle = new AbortController()
+  let writing = Promise.resolve()
+  let configuring = Promise.resolve()
+  const nativeSender = createNativeSender({
+    route: sessionId => {
+      const origin = activeOrigins.get(sessionId)
+      if (stopped || !connection || !origin || origin.muted || origin.generation !== (generations.get(sessionId) ?? 0)) return
+      if (!new Set(splitIds(liveConfig().allowOpenIds)).has(origin.openId)) return
+      return { requestId: origin.requestId, generation: origin.generation, messageId: origin.messageId }
+    },
+    client: () => connection?.client,
+    persist: saveState,
+  })
+
+  return {
+    nativeSend: nativeSender.send,
+    nativeSendStatus: nativeSender.status,
+    start,
+    stop,
+    reconfigure,
+    onStream,
+    onEvent,
+    onClaimed(agent: unknown, message: unknown, turn: unknown) {
+      if (stopped) return
+      const requestId = stringValue(record(record(message)?.source)?.rpcId)
+      const item = requestId === undefined ? undefined : pending.get(requestId)
+      if (item && item.sessionId === sessionIdOf(agent) && typeof turn === 'number' && Number.isInteger(turn)) claimOrigin(item, turn)
+    },
+    onAction: handleAction,
+    diagnostics: () => ({ ...diagnostic, configured: Boolean(liveConfig().appId && liveConfig().appSecret), credentialsVerified: false, connection: getConnectionStatus(connection).state || 'unknown', online: getConnectionStatus(connection).online === true, pending: pending.size, retainedResults: outbox.size }),
+    idle: async () => { while (tasks.size) await Promise.all([...tasks]); await nativeSender.idle(); await reactionStates.idle(); await writing; await logWriting },
+    receive: handleMessage,
+  }
+
+  async function start() {
+    if (!loaded) { await loadState(); loaded = true }
+    try { refreshWorkspaces() } catch (error) {
+      log.info(`启动时读取工作区失败: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    try { await refreshSessions() } catch (error) {
+      log.info(`启动时读取会话失败: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (!extras.connection) await writeProbe()
+    if (stopped) return
+    if (extras.connection) {
+      connection = extras.connection
+      for (const sessionId of new Set([...pending.values()].map(item => item.sessionId))) submitNext(sessionId)
+      return
+    }
+    const current = liveConfig()
+    if (!current.appId || !current.appSecret) {
+      log.info('飞书会话桥未连接：在插件配置里填写 App ID 和 App Secret')
+      return
+    }
+    try {
+      connection = await connect({
+        appId: current.appId,
+        appSecret: current.appSecret,
+        domain: current.domain,
+        onMessage: handleMessage,
+        onNotice: handleNotice,
+        onAction: handleAction,
+        log,
+      })
+      if (stopped) { await connection.stop(); connection = undefined; return }
+      connectedKey = credentialKey(current)
+      for (const sessionId of new Set([...pending.values()].map(item => item.sessionId))) submitNext(sessionId)
+      await writeFile(join(dirname(statePath), 'connection.json'), JSON.stringify({
+        at: new Date().toISOString(),
+        version,
+        connected: getConnectionStatus(connection).online === true,
+        status: getConnectionStatus(connection).state || 'unknown',
+        workspaces: workspaceSnapshot.length,
+      }))
+    } catch (error) {
+      connectedKey = ''
+      log.error(`飞书连接失败: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  function reconfigure() {
+    configuring = configuring.catch(() => {}).then(reconnect)
+    return configuring
+  }
+
+  async function reconnect() {
+    if (stopped || extras.connection) return
+    const next = credentialKey(liveConfig())
+    if (connection && next === connectedKey) return
+    if (connection) {
+      stopSending(connection.client)
+      for (const item of pending.values()) { if (item.card?.timer) clearTimeout(item.card.timer); item.card = undefined }
+      await connection.stop().catch(() => {})
+    }
+    navigation.clear()
+    connection = undefined
+    await start()
+  }
+
+  function liveConfig(): LiveConfig {
+    const raw = extras.readConfig ? extras.readConfig() : config
+    const value = (key: keyof BridgeConfig) => readValue(raw[key])
+    return {
+      appId: String(value('appId') ?? ''), appSecret: String(value('appSecret') ?? ''),
+      allowOpenIds: String(value('allowOpenIds') ?? ''), domain: value('domain') === 'lark' ? 'lark' : 'feishu',
+      ackEmoji: String(value('ackEmoji') ?? 'Get'), reactionEmoji: String(value('reactionEmoji') ?? 'OnIt'), doneEmoji: String(value('doneEmoji') ?? 'Done'),
+      enableFeishuCard: value('enableFeishuCard') !== false, groupReplyAll: value('groupReplyAll') !== false,
+      injectSender: value('injectSender') === true,
+      progressStyle: value('progressStyle') === 'none' ? 'none' : 'card',
+      progressVisibleLimit: progressVisibleLimit(value('progressVisibleLimit')),
+      compactTimeoutSeconds: compactTimeoutSeconds(value('compactTimeoutSeconds')),
+    }
+  }
+
+  async function stop() {
+    stopped = true
+    footerLifecycle.abort()
+    stopSending(connection?.client)
+    for (const item of pending.values()) if (item.card?.timer) clearTimeout(item.card.timer)
+    navigation.clear()
+    reactionStates.stop()
+    pending.clear()
+    live.clear()
+    activeOrigins.clear()
+    turns.clear()
+    if (connection) await connection.stop().catch(() => {})
+    await Promise.allSettled([configuring, ...receiving, ...tasks, nativeSender.idle()])
+    connection = undefined
+  }
+
+  async function handleNotice() { /* No unsolicited messages on chat entry. */ }
+
+  function queueChat<T>(chatId: string, run: () => Promise<T>): Promise<T> {
+    const previous = chatQueues.get(chatId) ?? Promise.resolve()
+    const work = previous.catch(() => {}).then(run)
+    chatQueues.set(chatId, work)
+    receiving.add(work)
+    work.finally(() => {
+      receiving.delete(work)
+      if (chatQueues.get(chatId) === work) chatQueues.delete(chatId)
+    }).catch(() => {})
+    return work
+  }
+
+  function handleMessage(incoming: FeishuEvent) {
+    const { messageId, chatId, openId = '' } = incoming
+    if (!messageId || !chatId) return Promise.resolve()
+    return queueChat(chatId, () => receiveMessage({ ...incoming, messageId, chatId, openId }))
+  }
+
+  async function receiveMessage(event: RoutedFeishuEvent) {
+    if (stopped) return
+    await recordActivity({ kind: 'inbound', type: event.messageType, messageId: event.messageId, stage: 'received' })
+    if (event.senderType === 'app') return
+    if (event.chatType === 'group' && !liveConfig().groupReplyAll && !mentioned(event)) return
+    if (seen.has(event.messageId)) return
+    seen.add(event.messageId)
+    if (seen.size > 1000) deleteOldest(seen)
+    await saveState()
+    if (!new Set(splitIds(liveConfig().allowOpenIds)).has(event.openId)) {
+      await recordUnauthorized(event)
+      await safeReply(event, `未授权。把这个 open_id 加到插件配置 allowOpenIds：\n${event.openId || '（没有 open_id）'}`)
+      return
+    }
+    const text = messageText(event)
+    if (stopped) return
+    try {
+      if (text.startsWith('/')) {
+        if (/^\/(workspace|workspaces|ws|sessions|list)(?:\s|$)/i.test(text) && liveConfig().enableFeishuCard) {
+          await showNavigation(event, /^\/(sessions|list)(?:\s|$)/i.test(text) ? 'sessions' : 'workspaces'); return
+        }
+        const reply = await command(event, text)
+        if (reply === undefined) return
+        await recordActivity({ kind: 'reply', openId: event.openId, chatId: event.chatId, text: String(reply).slice(0, 500) })
+        await safeReply(event, reply)
+        return
+      }
+      await deliver(event, text)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      await recordActivity({ kind: 'error', openId: event.openId, chatId: event.chatId, text: messageText(event).slice(0, 500), error: message })
+      await safeReply(event, `处理失败：${message}`)
+      await clearReaction(event.messageId)
+    }
+  }
+
+  async function command(event: RoutedFeishuEvent, text: string) {
+    const [raw, ...rest] = text.trim().split(/\s+/)
+    const name = raw.slice(1).toLowerCase()
+    const arg = rest.join(' ').trim()
+    if (name === 'help') return helpText()
+    if (name === 'workspaces' || name === 'workspace' || name === 'ws') return listWorkspaces(event.chatId)
+    if (name === 'resend') { await replay(event, arg); return undefined }
+    if (name === 'sessions' || name === 'list') return listSessions(event.chatId)
+    if (name === 'use') return useWorkspace(event.chatId, arg)
+    if (name === 'switch') return switchSession(event.chatId, arg)
+    if (name === 'status') return statusText(event.chatId)
+    if (name === 'unbind') return unbind(event.chatId)
+    if (name === 'new') return createSession(event.chatId)
+    if (name === 'compact') return runSessionCommand(event, text)
+    return '命令不可用。发送 /help 查看命令。'
+  }
+
+  async function createSession(chatId: string) {
+    const chat = ensureChat(chatId)
+    const request: { workspaceId?: string; cwd?: string } = {}
+    if (chat.workspaceId) request.workspaceId = chat.workspaceId
+    else if (chat.sessionId) {
+      const current = (await visibleSessions(chat.workspaceId)).find((item) => item.sessionId === chat.sessionId)
+      if (current?.cwd) request.cwd = current.cwd
+    }
+    if (request.workspaceId === undefined && request.cwd === undefined) return '先用 /workspaces 和 /use <序号> 选择工作区，再发送 /new。'
+    const created = await requiredHostService(host, 'sessionController', 'create').create(request)
+    const sessionId = String(created.sessionId ?? created.agent?.id ?? '')
+    if (!sessionId) throw new Error('没有得到新会话编号')
+    bindSession(chat, { id: sessionId, title: 'new session' })
+    await saveState()
+    return `已新建并绑定会话 ${sessionId}。`
+  }
+
+  async function runSessionCommand(event: RoutedFeishuEvent, text: string) {
+    const options = liveConfig()
+    reactionStates.set(event.messageId, 'ack', options.ackEmoji)
+    let succeeded = false
+    try {
+      const reply = await executeSessionCommand(event, text, options)
+      if (typeof reply !== 'object') return reply
+      succeeded = true
+      if (!stopped) markDone(event.messageId, options)
+      return reply.text
+    } finally {
+      if (!succeeded) reactionStates.clear(event.messageId)
+    }
+  }
+
+  async function executeSessionCommand(event: RoutedFeishuEvent, text: string, options: LiveConfig) {
+    const binding = chats.get(event.chatId)
+    if (!binding?.sessionId) return '还没有绑定会话。先发送 /workspaces，再用 /use <序号>。'
+    const commands = hostService(host, 'commands', 'execute')
+    if (!commands) return '当前 DSH 没有斜杠命令服务，不能执行这条指令。'
+    const agent = await agentFor(binding.sessionId)
+    if (agent.status === 'running') return '未执行：当前会话忙碌，不打断当前任务。'
+    let executed
+    reactionStates.set(event.messageId, 'processing', options.reactionEmoji)
+    try {
+      executed = await executeWithCommandTimeout(commands, agent, text, options.compactTimeoutSeconds, footerLifecycle.signal)
+    } catch (error) {
+      if (stopped) return undefined
+      if (error instanceof CompactWaitTimeout) return error.message
+      throw error
+    }
+    if (executed === undefined) return `${text.split(/\s+/)[0]} 在这个会话里不可用。`
+    await hostService(host, 'sessions', 'flush')?.flush(agent.session).catch(() => {})
+    const result = executed.result ?? {}
+    if (result.kind !== 'success') throw new Error(result.text || '命令执行失败')
+    return { succeeded: true, text: result.text || '已执行。' }
+  }
+
+  async function agentFor(sessionId: string) {
+    const live = hostService(host, 'agents', 'get')?.get(sessionId)
+    if (live) return live
+    const uploads = hostService(host, 'fileUploads', 'resolveAgent')
+    if (uploads) return uploads.resolveAgent(sessionId)
+    throw new Error('这个会话还没打开，命令无法执行。')
+  }
+
+  function appendRotated(name: string, entry: Record<string, unknown>) {
+    logWriting = logWriting.then(async () => {
+      const file = join(dirname(statePath), name)
+      await mkdir(dirname(file), { recursive: true })
+      if ((await stat(file).catch(() => ({ size: 0 }))).size > 256 * 1024) await rename(file, file + '.1').catch(() => {})
+      await appendFile(file, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n')
+    }).catch(() => {})
+    return logWriting
+  }
+
+  async function recordActivity(entry: Activity) {
+    if (entry.kind === 'inbound') diagnostic.lastInboundAt = new Date().toISOString()
+    if (entry.kind === 'delivered') diagnostic.lastOutboundAt = new Date().toISOString()
+    if (entry.kind === 'delivery-failed') diagnostic.deliveryFailures++
+    if (entry.kind === 'card-failed') {
+      diagnostic.progressFailures++
+      diagnostic.lastProgressErrorAt = new Date().toISOString()
+      diagnostic.lastProgressErrorCode = typeof entry.errorCode === 'number' ? entry.errorCode : 'TRANSPORT_ERROR'
+    }
+    const safeId = (value: unknown) => typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,160}$/.test(value) ? value : undefined
+    await appendRotated('activity.log', { kind: entry.kind, type: entry.type, failed: Boolean(entry.error), requestId: safeId(entry.requestId), cardId: safeId(entry.cardId), toolCallId: safeId(entry.toolCallId), messageId: safeId(entry.messageId), sessionId: safeId(entry.sessionId), stage: safeId(entry.stage), errorCode: typeof entry.errorCode === 'number' ? entry.errorCode : safeId(entry.errorCode) })
+    await mkdir(dirname(statePath), { recursive: true })
+    await writeFile(join(dirname(statePath), 'diagnostics.json'), JSON.stringify({ ...diagnostic, credentialsVerified: false, at: new Date().toISOString(), configured: Boolean(liveConfig().appId && liveConfig().appSecret), connected: getConnectionStatus(connection).online === true, pending: pending.size, retainedResults: outbox.size, lastEvent: entry.kind, failed: Boolean(entry.error) }))
+  }
+
+  async function recordUnauthorized(event: RoutedFeishuEvent) {
+    await appendRotated('unauthorized.log', { openId: event.openId, userId: event.userId || '', chatId: event.chatId, messageId: event.messageId, type: event.messageType || '', text: messageText(event).slice(0, 2000) })
+  }
+
+  function acknowledge(item: PendingItem) {
+    if (item.ackStarted || item.muted || item.generation !== (generations.get(item.sessionId) ?? 0)) return
+    item.ackStarted = true
+    // Receipt work is independent of admission and result delivery.
+    reactionStates.set(item.messageId, 'ack', item.config.ackEmoji)
+  }
+
+  function beginOwned(item: PendingItem) {
+    if (item.started || item.muted || item.generation !== (generations.get(item.sessionId) ?? 0)) return
+    item.started = true
+    item.progress.status = '处理中'
+    reactionStates.set(item.messageId, 'processing', item.config.reactionEmoji)
+    background(pushCard(item.card, item.progress))
+  }
+
+  function markDone(messageId: string, options: ReactionConfig) {
+    reactionStates.set(messageId, 'done', options.doneEmoji)
+  }
+
+  async function deliver(event: RoutedFeishuEvent, text: string) {
+    if (stopped || !connection) return
+    const binding = chats.get(event.chatId)
+    if (!binding?.sessionId) {
+      await safeReply(event, `还没有绑定会话。先发送 /workspaces，再用 /use <序号>。\n${await listWorkspaces(event.chatId)}`)
+      await clearReaction(event.messageId)
+      return
+    }
+    const sessionId = binding.sessionId
+    const requestId = randomUUID()
+    const options = liveConfig()
+    const item: PendingItem = { generation: generations.get(sessionId) ?? 0, requestId, sessionId, workspaceId: binding.workspaceId, chatId: event.chatId, messageId: event.messageId, openId: event.openId, config: options, text: '', outputs: [], progress: { ...targetMetadata(sessionId), status: '已排队', thinking: [], tools: [], updates: [] } }
+    try {
+      const content = await promptContent(event, sessionId, text, options)
+      if (stopped) return
+      item.content = content
+      pending.set(requestId, item)
+      knownRequests.set(requestId, sessionId)
+      await saveState()
+      if (![...pending.values()].some(other => other !== item && other.sessionId === sessionId && other.dispatched)) await submitOwned(item)
+      else acknowledge(item)
+      if (stopped) return
+      if (!item.finished && options.enableFeishuCard && options.progressStyle !== 'none' && connection) {
+        const client = connection.client
+        item.cardTask = (async () => {
+          try {
+            item.card = await openCard(client, item.messageId, progressPayload(item.progress), { isActive: () => !stopped && !item.muted && item.generation === (generations.get(item.sessionId) ?? 0) })
+            item.card.requestId = item.requestId
+            item.card.isMuted = () => item.muted === true || item.generation !== (generations.get(item.sessionId) ?? 0)
+            if (item.card.isMuted()) return
+            if (stopped) return
+            if (!item.finished) await pushCard(item.card, item.progress)
+          } catch (error) { log.info('进度卡不可用，仅保留最终结果'); await recordActivity({ kind: 'card-failed', ...item, stage: 'progress-create', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') }) }
+        })()
+        background(item.cardTask)
+      }
+    } catch (error) {
+      pending.delete(requestId)
+      item.finished = true
+      await clearReaction(item.messageId)
+      await safeReply(event, '没有进入会话：' + errorMessage(error))
+    }
+  }
+
+  async function submitOwned(item: PendingItem) {
+    if (stopped || item.dispatched) return
+    if (item.muted || item.generation !== (generations.get(item.sessionId) ?? 0)) { pending.delete(item.requestId); await saveState(); submitNext(item.sessionId); return }
+    if (!new Set(splitIds(liveConfig().allowOpenIds)).has(item.openId)) {
+      pending.delete(item.requestId)
+      interrupted.set(item.messageId, { messageId: item.messageId, chatId: item.chatId, openId: item.openId, reason: '发送者授权已撤销，排队请求未执行' })
+      while (interrupted.size > 100) deleteOldest(interrupted)
+      diagnostic.interruptedRequests = interrupted.size
+      await saveState()
+      submitNext(item.sessionId)
+      return
+    }
+    item.dispatched = true
+    try {
+      // Durable dispatched marker is written before invoking the model. A crash
+      // here is intentionally not auto-replayed because admission is ambiguous.
+      await saveState()
+      if (item.muted || item.generation !== (generations.get(item.sessionId) ?? 0) || pending.get(item.requestId) !== item) return
+      if (!item.content) throw new Error('排队请求缺少消息内容')
+      await prompt(item.sessionId, item.requestId, item.content)
+      await recordActivity({ kind: 'admitted', ...item, stage: 'prompt' })
+      delete item.content
+      acknowledge(item)
+    } catch (error) {
+      pending.delete(item.requestId)
+      item.finished = true
+      clearReaction(item.messageId)
+      await recordActivity({ kind: 'prompt-failed', ...item, stage: 'prompt', error: true, errorCode: errorCode(error, 'PROMPT_ERROR') })
+      await safeReply(item, '没有进入会话：' + errorMessage(error))
+      submitNext(item.sessionId)
+    }
+  }
+
+  function submitNext(sessionId: string) {
+    if (stopped || [...pending.values()].some(item => item.sessionId === sessionId && item.dispatched)) return
+    const next = [...pending.values()].find(item => item.sessionId === sessionId && !item.dispatched)
+    if (next) background(submitOwned(next))
+  }
+
+  async function promptContent(event: RoutedFeishuEvent, sessionId: string, text: string, options: LiveConfig) {
+    const parts: PromptPart[] = []
+    if (text) parts.push({ type: 'text', text })
+    const signal = AbortSignal.timeout(120000)
+    for (const key of imageKeys(event)) {
+      const bytes = await downloadInbound(event.messageId, key, 'image')
+      assertSize(bytes)
+      parts.push(imagePart(bytes))
+    }
+    const file = fileRef(event)
+    if (file) {
+      const bytes = await downloadInbound(event.messageId, file.fileKey, 'file')
+      assertSize(bytes)
+      const mediaType = sniffImageType(bytes)
+      parts.push(mediaType ? imagePart(bytes, file.fileName, mediaType) : await stageFile(sessionId, bytes, file.fileName, signal))
+    }
+    if (parts.length === 0) throw new Error('这条消息没有文本、图片或文件')
+    // Only original, allowlisted inbound prompts reach here. Freeze the
+    // prefix with content once; queue submission/recovery never transforms it.
+    const prefix = senderContext(event, options)
+    if (prefix) {
+      if (parts[0].type === 'text') parts[0] = { ...parts[0], text: prefix + parts[0].text }
+      else parts.unshift({ type: 'text', text: prefix })
+    }
+    return parts
+  }
+
+  function downloadInbound(messageId: string, key: string, type: AttachmentType) {
+    if (!connection) throw new Error('飞书连接已停止')
+    return downloadResource(connection.client, messageId, key, type)
+  }
+
+  function imagePart(bytes: Uint8Array, name = 'image', mediaType = sniffImageType(bytes)): PromptPart {
+    if (!mediaType) throw new Error('这张图片不是 PNG、JPEG、WebP 或 GIF，没有进入会话')
+    return {
+      type: 'image',
+      name,
+      mediaType,
+      data: Buffer.from(bytes).toString('base64'),
+    }
+  }
+
+  async function stageFile(sessionId: string, bytes: Uint8Array, name: string, signal: AbortSignal): Promise<PromptPart> {
+    const uploads = hostService(host, 'fileUploads', 'uploadStream')
+    if (!uploads) throw new Error('当前 DSH 没有文件上传服务，不能发送图片或文件')
+    const staged = await uploads.uploadStream({
+      sessionId,
+      data: oneChunk(bytes),
+      name,
+      signal,
+    })
+    return { type: 'file', receiptId: staged.receiptId }
+  }
+
+  async function prompt(sessionId: string, requestId: string, content: PromptPart[]) {
+    const request = {
+      sessionId,
+      requestId,
+      content,
+      mode: 'queue' as const,
+      clientTimeZone: 'Asia/Shanghai',
+    }
+    await requiredHostService(host, 'sessionController', 'prompt').prompt(request, AbortSignal.timeout(120000))
+    const agent = hostService(host, 'agents', 'get')?.get(sessionId)
+    if (agent) await hostService(host, 'sessions', 'flush')?.flush(agent.session).catch(() => {})
+  }
+
+  function background(work: Promise<unknown>) {
+    const task = Promise.resolve(work).catch(() => log.error('后台桥接操作失败: BRIDGE_BACKGROUND_ERROR'))
+    tasks.add(task)
+    task.finally(() => tasks.delete(task))
+  }
+
+  function revokeOrigin(sessionId: string) {
+    generations.set(sessionId, (generations.get(sessionId) ?? 0) + 1)
+    const origin = activeOrigins.get(sessionId)
+    if (origin) reactionStates.clear(origin.messageId, true)
+    activeOrigins.delete(sessionId)
+    const turn = turns.get(sessionId)
+    if (Number.isInteger(turn)) contaminated.add(`${sessionId}:${turn}`)
+    for (const item of [...pending.values(), ...live.values()]) if (item.sessionId === sessionId) {
+      item.muted = true
+      reactionStates.clear(item.messageId, true)
+      if (item.card?.timer) clearTimeout(item.card.timer)
+      pending.delete(item.requestId)
+    }
+    background(saveState())
+  }
+
+  function claimOrigin(item: PendingItem, turn: number | undefined) {
+    if (item.muted || item.generation !== (generations.get(item.sessionId) ?? 0)) return
+    activeOrigins.set(item.sessionId, item)
+    item.latestTurn = turn
+    if (turn === undefined || !Number.isInteger(turn)) return
+    const key = `${item.sessionId}:${turn}`
+    const previous = live.get(key)
+    if (previous && previous.originRequestId !== item.requestId) contaminated.add(key)
+    const owned = Object.assign(item, { originRequestId: item.requestId, turn })
+    live.set(key, owned)
+    beginOwned(owned)
+  }
+
+  function observeInput(sessionId: string, message: unknown, admitted = false) {
+    const source = record(record(message)?.source)
+    const requestId = stringValue(source?.rpcId)
+    const item = requestId === undefined ? undefined : pending.get(requestId)
+    const origin = activeOrigins.get(sessionId)
+    if (origin && source?.kind === 'goal') origin.goalId = stringValue(source.goalId)
+    if (item?.sessionId === sessionId) {
+      if (admitted) claimOrigin(item, turns.get(sessionId))
+    } else if ((source?.kind === 'user' || source?.kind === 'retry') &&
+      !(requestId && (requestId === origin?.requestId || knownRequests.get(requestId) === sessionId))) revokeOrigin(sessionId)
+  }
+
+  function ownedFor(sessionId: string, turn: number | undefined): OwnedItem[] {
+    const key = `${sessionId}:${turn}`
+    if (turn === undefined || !Number.isInteger(turn) || contaminated.has(key) || endedTurns.has(key)) return []
+    const origin = activeOrigins.get(sessionId)
+    if (!origin) return []
+    const existing = live.get(key)
+    if (existing) return existing.muted ? [] : [existing]
+    const item: OwnedItem = { ...origin, requestId: randomUUID(), originRequestId: origin.requestId, turn, text: '', outputs: [], latestReplyUsage: undefined, started: false, finished: false }
+    live.set(key, item)
+    origin.latestTurn = turn
+    item.progress.status = '处理中'
+    if (item.card) item.card.finalizing = false
+    if (origin.cardTask) {
+      item.cardTask = origin.cardTask.then(() => {
+        item.card = origin.card
+        if (item.card && !item.muted) {
+          item.card.finalizing = false
+          return pushCard(item.card, item.progress)
+        }
+      })
+      background(item.cardTask)
+    }
+    return [item]
+  }
+
+  function onStream(payload: unknown) {
+    // Raw reasoning never leaves the host. Public assistant messages supply summaries.
+    if (stopped || !connection) return
+    const stream = record(payload)
+    const frame = record(stream?.frame)
+    const sessionId = sessionIdOf(stream?.agent)
+    if (frame?.type !== 'start' || sessionId === undefined) return
+    for (const item of ownedFor(sessionId, numberValue(frame.turn))) beginOwned(item)
+  }
+
+  function onEvent(session: unknown, incoming: unknown) {
+    if (stopped || !connection) return
+    const sessionId = stringValue(record(session)?.id)
+    const event = record(incoming)
+    if (sessionId === undefined || !event) return
+    const data = record(event.data)
+    const turn = numberValue(data?.turn)
+    if (event.type === 'turn/start') {
+      if (turn !== undefined) turns.set(sessionId, turn)
+      return
+    }
+    if (event.type === 'goal/change') {
+      const origin = activeOrigins.get(sessionId)
+      const goalId = stringValue(record(data?.goal)?.id)
+      const operation = data?.operation
+      if (origin && (operation === 'create' || operation === 'resume')) origin.goalId = goalId
+      if (origin?.goalId && origin.goalId === goalId) {
+        origin.taskCompleted = operation === 'complete'
+        const current = live.get(`${sessionId}:${turns.get(sessionId)}`)
+        if (current) current.taskCompleted = origin.taskCompleted
+      }
+      return
+    }
+    if (event.type === 'agent/inbox/spliced') {
+      for (const message of arrayValues(data?.inserted)) observeInput(sessionId, message)
+      return
+    }
+    if (event.type === 'user/message') { observeInput(sessionId, event.data, true); return }
+    if (event.type === 'tool/call' || event.type === 'tool/result') {
+      const isCall = event.type === 'tool/call'
+      const message = record(data?.message)
+      for (const item of ownedFor(sessionId, turn)) {
+        if (isCall) item.text = ''
+        const id = stringValue(isCall ? data?.callId : message?.toolCallId)
+        if (!id) continue
+        const step = numberValue(data?.step)
+        if (isCall) {
+          rememberTool(item, id, { name: safeSummary(data?.name || '工具', 100), step, ...toolDetails(data?.arguments), status: '运行中' })
+        } else {
+          const result = textOf(message?.content)
+          const exit = result.match(/\[exit code:\s*(-?\d+)\]/i)
+          const failed = Boolean(data?.error || message?.isError || (exit && Number(exit[1]) !== 0))
+          rememberTool(item, id, { step, status: failed ? '失败' : '完成', result: safeSummary(result || (failed ? '工具报告错误' : '已报告结果')), ...(exit ? { exitCode: Number(exit[1]) } : {}) })
+          if (failed) background(recordActivity({ kind: 'tool-failed', ...item, toolCallId: id, stage: 'tool-result', error: true, errorCode: 'TOOL_ERROR' }))
+        }
+        background(pushCard(item.card, item.progress))
+      }
+      return
+    }
+    if (event.type === 'assistant/message') {
+      const owners = ownedFor(sessionId, turn)
+      const message = record(data?.message)
+      if (!message || !owners.length) return
+      // Accounting is public metadata even when the message's content is hidden.
+      for (const item of owners) item.latestReplyUsage = latestReplyUsage(data)
+      const channel = message.channel ?? data?.channel
+      if (channel === 'analysis' || channel === 'reasoning') return
+      const publicChannel = channel == null || channel === 'commentary' || channel === 'final'
+      const parts = arrayValues(message.content).map(record).filter(part => part !== undefined)
+      const tools = parts.filter(part => part.type === 'tool-call')
+      const text = parts.filter(part => part.type === 'text').map(part => stringValue(part.text) ?? '').join('')
+      for (const item of owners) {
+        const step = numberValue(data?.step)
+        if (publicChannel && text && channel !== 'final' && (channel === 'commentary' || tools.length)) rememberSummary(item, text, step)
+        for (const tool of tools) {
+          const id = stringValue(tool.id || tool.toolCallId || tool.callId)
+          if (id) rememberTool(item, id, { name: safeSummary(tool.name || '工具', 100), ...toolDetails(tool.arguments), step })
+        }
+        // Unchannelled text is a final candidate until a later tool or message;
+        // explicit commentary is public progress and never replaces the answer.
+        if (publicChannel && tools.length) item.text = ''
+        if (publicChannel && !tools.length && text && channel !== 'commentary') item.text = text
+        if (publicChannel) item.outputs.push({ content: attachmentParts(parts) })
+        background(pushCard(item.card, item.progress))
+      }
+      return
+    }
+    if (event.type !== 'turn/end') return
+    const key = `${sessionId}:${turn}`
+    if (endedTurns.has(key)) return
+    const owners = ownedFor(sessionId, turn)
+    const mixed = contaminated.delete(key)
+    endedTurns.add(key)
+    const held = live.get(key)
+    if (held && !owners.includes(held)) owners.push(held)
+    live.delete(key)
+    if (turns.get(sessionId) === turn) turns.delete(sessionId)
+    for (const item of owners) {
+      pending.delete(item.originRequestId)
+      item.finished = true
+      if (mixed || item.muted) { if (item.card?.timer) clearTimeout(item.card.timer); continue }
+      background(finishOwned(item, data?.reason))
+      const origin = activeOrigins.get(sessionId)
+      if (origin) origin.taskCompleted = false
+    }
+    submitNext(sessionId)
+  }
+
+  function clearReaction(messageId: string) {
+    reactionStates.clear(messageId)
+  }
+
+  async function finishOwned(owned: OwnedItem, reason: unknown) {
+    const kind = record(reason)?.kind
+    const failed = kind !== 'completed'
+    if (failed && activeOrigins.get(owned.sessionId)?.latestTurn === owned.turn) clearReaction(owned.messageId)
+    owned.progress.status = failed ? '处理未完成' : '结果待送达'
+    for (const tool of owned.progress.tools) if (tool.status === '运行中') tool.status = failed ? '取消 / 未报告结果' : '未报告结果'
+    // Result delivery must not wait for an in-flight progress card creation.
+    if (owned.card?.timer) { clearTimeout(owned.card.timer); owned.card.timer = undefined }
+    const summary = structuredClone(owned.progress)
+    const result: RetainedResult = { taskCompleted: owned.taskCompleted === true, originRequestId: owned.originRequestId, turn: owned.turn, requestId: owned.requestId, messageId: owned.messageId, chatId: owned.chatId, openId: owned.openId, sessionId: owned.sessionId, text: failed ? [owned.text, '处理未完成：' + safeSummary(kind || 'unknown', 80)].filter(Boolean).join('\n\n') : owned.text || '本轮结束，等待后续进展。', outputs: owned.outputs, sentAttachments: [], resultSent: false, config: owned.config, failed, summary, card: cardReference(owned.card) }
+    // Freeze the turn's answer/status before asynchronous metadata permits another turn.
+    result.footerData = await captureReplyFooter(host, { sessionId: owned.sessionId, latest: owned.latestReplyUsage, signal: footerLifecycle.signal })
+    if (stopped || !connection || owned.muted || owned.generation !== (generations.get(owned.sessionId) ?? 0)) return
+    // Keep the runtime card object for serialization with outstanding transport work.
+    if (owned.card) result.card = owned.card
+    const isCurrentTurn = () => activeOrigins.get(owned.sessionId)?.latestTurn === owned.turn
+    Object.defineProperty(result, 'isCurrentTurn', { value: isCurrentTurn, enumerable: false })
+    Object.defineProperty(result, 'isMuted', { value: () => owned.muted === true || owned.generation !== (generations.get(owned.sessionId) ?? 0), enumerable: false })
+    Object.defineProperty(result, 'cardTask', { value: owned.cardTask?.then(() => { if (owned.card) result.card = owned.card }), enumerable: false })
+    // Do not persist app credentials with results.
+    result.config = { ackEmoji: owned.config.ackEmoji, reactionEmoji: owned.config.reactionEmoji, doneEmoji: owned.config.doneEmoji, enableFeishuCard: owned.config.enableFeishuCard }
+    outbox.set(result.requestId, result)
+    while (outbox.size > 30 || (outbox.size > 1 && Buffer.byteLength(JSON.stringify([...outbox.values()].map(row => ({ ...row, card: cardReference(row.card) })))) > 2 * 1024 * 1024)) deleteOldest(outbox)
+    await saveState()
+    await sendResult(result)
+    if (isCurrentTurn()) owned.progress.status = summary.status
+  }
+
+  async function sendResult(record: RetainedResult) {
+    try {
+      if (stopped || !connection || record.isMuted?.()) return
+      if (!record.resultSent) {
+        await (record.config.enableFeishuCard ? replyResult : replyText)(connection.client, record.messageId, record.text, { deliveryKey: record.requestId, isActive: () => !stopped && !record.isMuted?.(), footerData: record.footerData })
+        record.resultSent = true
+        await saveState()
+      }
+      for (const output of record.outputs) { if (record.isMuted?.()) return; await sendGeneratedFiles(record, output) }
+      if (stopped || record.isMuted?.()) return
+      record.delivered = true
+      await saveState()
+      // Only an explicit goal completion verifies task completion; a turn alone does not.
+      if (!record.isMuted?.() && (!record.isCurrentTurn || record.isCurrentTurn()) && !record.failed && record.taskCompleted) markDone(record.messageId, record.config)
+      await recordActivity({ kind: 'delivered', ...record, stage: 'result-and-attachments' })
+    } catch (error) {
+      if (record.isMuted?.()) return
+      const failure = `结果发送未完成。发送 /resend ${record.requestId} 重发未送达内容，不重跑任务。`
+      if (record.config.enableFeishuCard && !stopped && connection) {
+        const menu = navigation.issue({ ...record }, 'replay', [])
+        menu.requestId = record.requestId
+        try {
+          const response = await replyNavigation(connection.client, record.messageId, { config: { wide_screen_mode: true }, elements: [{ tag: 'div', text: { tag: 'plain_text', content: failure } }, { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '重发结果' }, value: { token: menu.token, action: 'replay', id: record.requestId } }] }] })
+          navigation.bind(menu, response.data?.message_id)
+        } catch { await safeReply(record, failure) }
+      } else await safeReply(record, failure)
+      await recordActivity({ kind: 'delivery-failed', ...record, stage: record.resultSent ? 'attachments' : 'result', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') })
+    } finally {
+      if (record.summary && !record.isMuted?.()) {
+        await record.cardTask
+        record.summary.status = record.delivered ? (record.failed ? '处理未完成' : record.taskCompleted ? '已完成' : '本轮已回复') : '结果待重发'
+        if (record.isCurrentTurn && !record.isCurrentTurn()) { await saveState(); return }
+        if (record.delivered && !record.failed && !record.taskCompleted) {
+          if (record.card) record.card.finalizing = false
+          await pushCard(record.card, record.summary)
+        } else await finishCard(record.card, record.summary, record.summary.status)
+        await saveState()
+      }
+      if ((record.failed || !record.delivered) && (!record.isCurrentTurn || record.isCurrentTurn())) clearReaction(record.messageId)
+    }
+  }
+
+  async function replay(event: MessageRoute, id: string | undefined) {
+    const record = id ? (outbox.get(id) ?? [...outbox.values()].reverse().find(row => row.messageId === id)) : [...outbox.values()].reverse().find(row => row.chatId === event.chatId && row.openId === event.openId)
+    if (!record || record.chatId !== event.chatId || record.openId !== event.openId) { await safeReply(event, '没有可重发的结果。'); return }
+    if (record.delivered) {
+      // Explicit replay may repeat the result, but keeps attachment delivery receipts.
+      record.resultSent = false
+      record.delivered = false
+      record.requestId = randomUUID()
+      await saveState()
+    }
+    await sendResult(record)
+  }
+
+  function targetMetadata(sessionId: string) {
+    // Use only synchronous, already-visible host metadata. Admission must not
+    // resolve/load an agent or wait on another session query just for a title.
+    try { refreshWorkspaces() } catch {}
+    const session = sessionSnapshot.find(item => item.sessionId === sessionId)
+    const listed = [...chats.values()].flatMap(chat => chat.sessions).find(item => item.id === sessionId)
+    let liveCwd
+    try { liveCwd = hostService(host, 'agents', 'get')?.get(sessionId)?.session?.cwd } catch {}
+    const cwd = liveCwd || session?.cwd || listed?.cwd
+    const workspace = workspaceSnapshot.find(item => item.sessionIds.includes(sessionId))
+      ?? workspaceSnapshot.find(item => samePath(cwd, item.path))
+    return { hostname: hostName(), workspace: workspaceBasename(workspace?.path) || workspaceBasename(cwd) || workspace?.title || 'X' }
+  }
+
+  function progressPayload(progress: Progress) {
+    return { ...structuredClone(progress), visibleLimit: liveConfig().progressVisibleLimit }
+  }
+
+  async function pushCard(card: BridgeCard | undefined, markdown: Progress) {
+    if (stopped || !card || !connection || card.finalizing || card.isMuted?.()) return
+    const now = Date.now()
+    const payload = progressPayload(markdown)
+    const serialized = JSON.stringify(payload)
+    const queued = card.progressUpdate ??= { serialized: '', payload }
+    if (queued.serialized === serialized) return
+    queued.serialized = serialized
+    queued.payload = payload
+    if (card.timer) return
+    const wait = Math.max(0, 1500 - (now - (card.sentAt ?? 0)))
+    card.timer = setTimeout(() => {
+      card.timer = undefined
+      if (stopped || !connection || card.isMuted?.()) return
+      card.sentAt = Date.now()
+      const next = progressPayload(queued.payload)
+      background(updateCard(connection.client, card, next).catch(async (error) => {
+        log.info('卡片更新失败: TRANSPORT_ERROR')
+        await recordActivity({ kind: 'card-failed', requestId: card.requestId, cardId: card.cardId, messageId: card.sourceMessageId, stage: 'progress-update', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') })
+      }))
+    }, wait)
+  }
+
+  async function finishCard(card: BridgeCard | undefined, markdown: Progress, summary: string) {
+    if (stopped || !card || !connection || card.isMuted?.()) return
+    card.finalizing = true
+    if (card.timer) { clearTimeout(card.timer); card.timer = undefined }
+    try {
+      await closeCard(connection.client, card, progressPayload(markdown), summary)
+    } catch (error) {
+      log.info('卡片收尾失败: TRANSPORT_ERROR')
+      await recordActivity({ kind: 'card-failed', requestId: card.requestId, cardId: card.cardId, messageId: card.sourceMessageId, stage: 'progress-final', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') })
+    }
+  }
+
+  async function sendGeneratedFiles(owned: RetainedResult, message: RetainedResult['outputs'][number]) {
+    if (stopped || !connection) return
+    for (const type of ['image', 'file'] as const) {
+      for (const { attachment } of message.content.filter(part => part.type === type)) {
+        const key = `${type}:${JSON.stringify(attachment)}`
+        if (owned.sentAttachments.includes(key)) continue
+        const bytes = await readAttachment(attachment, type)
+        if (stopped || !connection || owned.isMuted?.()) return
+        await (type === 'image' ? sendImage : sendFile)(connection.client, owned.messageId, bytes, attachment.name, { deliveryKey: `${owned.requestId}:${key}`, isActive: () => !stopped && !owned.isMuted?.() })
+        owned.sentAttachments.push(key)
+        await saveState()
+      }
+    }
+  }
+
+  async function readAttachment(attachment: Attachment, type: AttachmentType) {
+    const signal = AbortSignal.timeout(120000)
+    if (type === 'file') {
+      const chunks = []
+      let size = 0
+      const store = requiredHostService(host, 'attachments', 'readFileStream')
+      for await (const chunk of store.readFileStream(attachment, signal)) {
+        size += chunk.length
+        if (size > MAX_BYTES) throw new Error('回复附件超过 20MB')
+        chunks.push(Buffer.from(chunk))
+      }
+      return Buffer.concat(chunks)
+    }
+    const store = requiredHostService(host, 'attachments', 'readImage')
+    const result = await store.readImage(attachment, signal)
+    const bytes = Buffer.from(result.data, 'base64')
+    assertSize(bytes)
+    return bytes
+  }
+
+  function refreshWorkspaces() {
+    const registry = hostService(host, 'workspaceRegistry', 'list')
+    if (!registry) return workspaceSnapshot
+    workspaceSnapshot = [...registry.list()].map((item) => ({
+      id: String(item.id),
+      title: item.title || item.path || String(item.id),
+      path: item.path || '',
+      sessionIds: [...(item.sessionIds ?? [])].map(String),
+    }))
+    return workspaceSnapshot
+  }
+
+  async function listWorkspaces(chatId: string) {
+    try { refreshWorkspaces() } catch (error) {
+      log.info(`刷新工作区失败，使用启动时的列表: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    const chat = ensureChat(chatId)
+    chat.workspaces = workspaceSnapshot.map((item) => ({ id: item.id, title: item.title, path: item.path, sessionCount: item.sessionIds.length }))
+    await saveState()
+    if (chat.workspaces.length === 0) return '当前 DSH 没有工作区。'
+    return ['工作区：', ...chat.workspaces.map((item, index) => `${index + 1}. ${item.title}\n${item.path}`), '', '发送 /use <序号> 进入工作区。'].join('\n')
+  }
+
+  async function listSessions(chatId: string) {
+    const chat = ensureChat(chatId)
+    const sessions = await visibleSessions(chat.workspaceId)
+    chat.sessions = sessions.map((item) => ({ id: item.sessionId, title: item.title, cwd: item.cwd, updatedAt: item.updatedAt }))
+    await saveState()
+    if (chat.sessions.length === 0) return '这个范围内没有可继续的会话。'
+    return ['会话：', ...chat.sessions.map((item, index) => `${index + 1}. ${item.title}\n${item.cwd || item.id} · ${formatUpdatedAt(item.updatedAt)}`), '', '发送 /switch <序号> 继续该会话。'].join('\n')
+  }
+
+  async function useWorkspace(chatId: string, arg: string) {
+    const chat = ensureChat(chatId)
+    if (!chat.workspaces.length) await listWorkspaces(chatId)
+    const found = pick(chat.workspaces, arg)
+    if (!found) return '没有这个工作区。先发送 /workspaces。'
+    chat.sessionId = undefined
+    chat.sessionTitle = undefined
+    chat.sessions = []
+    chat.workspaceId = found.id
+    chat.workspaceTitle = found.title
+    await saveState()
+    const sessions = await listSessions(chatId)
+    if (chat.sessions.length === 1) {
+      bindSession(chat, chat.sessions[0])
+      await saveState()
+      return `已使用工作区 ${found.title}，并绑定唯一会话。\n${statusText(chatId)}`
+    }
+    return `已使用工作区 ${found.title}。\n${sessions}`
+  }
+
+  async function switchSession(chatId: string, arg: string) {
+    const chat = ensureChat(chatId)
+    if (!chat.sessions.length) await listSessions(chatId)
+    const found = pick(chat.sessions, arg)
+    if (!found) return '没有这个会话。先发送 /sessions。'
+    bindSession(chat, found)
+    await saveState()
+    return statusText(chatId)
+  }
+
+  function bindSession(chat: ChatBinding, session: ChatBinding['sessions'][number]) {
+    chat.sessionId = session.id
+    chat.sessionTitle = session.title
+  }
+
+  function statusText(chatId: string) {
+    const chat = chats.get(chatId)
+    if (!chat?.sessionId) return '当前聊天还没有绑定会话。'
+    const agent = hostService(host, 'agents', 'get')?.get(chat.sessionId)
+    return [
+      `工作区：${chat.workspaceTitle || '未选择'}`,
+      `会话：${chat.sessionTitle || chat.sessionId}`,
+      `状态：${agent?.status === 'running' ? '正在回复，新消息会排队' : '空闲'}`,
+      `排队：${[...pending.values()].filter(item => item.chatId === chatId && !item.started).length} · 仅回传飞书请求`,
+      ...[...interrupted.values()].filter(item => item.chatId === chatId).map(item => `中断请求 ${item.messageId}：${item.reason}。检查原会话后可发送新消息。`),
+    ].join('\n')
+  }
+
+  async function unbind(chatId: string) {
+    const chat = ensureChat(chatId)
+    chat.sessionId = undefined
+    chat.sessionTitle = undefined
+    await saveState()
+    return '已解除当前聊天的会话绑定。工作区选择还在。'
+  }
+
+  async function refreshSessions() {
+    const signal = AbortSignal.timeout(20000)
+    let items: SessionListItem[] = []
+    try {
+      const listed = await requiredHostService(host, 'sessionController', 'list').list({}, signal)
+      items = Array.isArray(listed) ? listed : listed?.items ?? []
+    } catch (error) {
+      log.info(`会话列表走查询接口: ${error instanceof Error ? error.message : String(error)}`)
+      const records = await hostService(host, 'sessionQuery', 'listSessions')?.listSessions(signal)
+      items = (records ?? []).map((record) => ({
+        sessionId: record.header.id,
+        cwd: record.header.cwd,
+        origin: record.header.origin,
+        title: record.header.title,
+        updatedAt: record.updatedAt,
+      }))
+    }
+    sessionSnapshot = items
+      .filter((item) => item.origin !== 'subagent' && !item.parentSessionId)
+      .filter((item) => item.blank !== true)
+      .map((item) => ({
+        sessionId: String(item.sessionId),
+        cwd: item.cwd,
+        title: titleOf(item),
+        updatedAt: item.updatedAt,
+      }))
+    return sessionSnapshot
+  }
+
+  async function visibleSessions(workspaceId: string | undefined) {
+    try { await refreshSessions() } catch (error) {
+      log.info(`刷新会话失败，使用启动时的列表: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    const items = sessionSnapshot
+    const workspace = workspaceId ? workspaceSnapshot.find((item) => item.id === String(workspaceId)) : undefined
+    const allowed = workspace ? new Set(workspace.sessionIds) : undefined
+    return items
+      .filter((item) => !allowed || allowed.has(String(item.sessionId)) || samePath(item.cwd, workspace?.path))
+  }
+
+  function ensureChat(chatId: string) {
+    let chat = chats.get(chatId)
+    if (!chat) {
+      chat = { workspaces: [], sessions: [] }
+      chats.set(chatId, chat)
+    }
+    return chat
+  }
+
+  async function writeProbe() {
+    await recordActivity({ kind: 'started' })
+  }
+
+  async function showNavigation(event: MessageRoute, kind: NavigationKind, page = 0, previous?: NavigationMenu) {
+    if (stopped || !connection) return
+    if (kind === 'workspaces') await listWorkspaces(event.chatId)
+    else await listSessions(event.chatId)
+    const chat = ensureChat(event.chatId)
+    const items = kind === 'workspaces' ? chat.workspaces : chat.sessions.map(item => ({ ...item, status: hostService(host, 'agents', 'get')?.get(item.id)?.status === 'running' ? '运行中' : '空闲' }))
+    const menu = navigation.issue(event, kind, items, page, previous?.token)
+    menu.workspaceId = chat.workspaceId
+    const card = navigationCard(menu, kind === 'workspaces' ? chat.workspaceId : chat.sessionId)
+    try {
+      if (previous?.cardId) { navigation.bind(menu, previous.cardId); await refreshNavigation(connection.client, previous.cardId, card) }
+      else { const response = await replyNavigation(connection.client, event.messageId, card); navigation.bind(menu, response.data?.message_id) }
+    } catch (error) { await recordActivity({ kind: 'navigation-failed', messageId: event.messageId, stage: 'navigation-send', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') }); await safeReply(event, kind === 'workspaces' ? await listWorkspaces(event.chatId) : await listSessions(event.chatId)) }
+  }
+
+  function handleAction(event: FeishuAction) {
+    return queueChat(event.chatId, () => receiveAction(event))
+  }
+
+  async function receiveAction(event: FeishuAction) {
+    if (stopped || !connection) return
+    const menu = navigation.validate(event, new Set(splitIds(liveConfig().allowOpenIds)))
+    if (!menu || (menu.kind === 'sessions' && menu.workspaceId !== ensureChat(menu.chatId).workspaceId)) return { toast: { type: 'error', content: '菜单已过期或无权操作，请重新发送命令。' } }
+    const trigger = { openId: menu.owner, chatId: menu.chatId, messageId: menu.triggerId }
+    const action = event.value?.action
+    const id = stringValue(event.value?.id)
+    const page = numberValue(event.value?.page)
+    try {
+      if (action === 'replay' && menu.kind === 'replay' && (id === menu.requestId || id === menu.triggerId)) await replay(trigger, id)
+      else if (action === 'page' && page !== undefined && Number.isInteger(page)) await showNavigation(trigger, menu.kind, page, menu)
+      else if (action === 'refresh') await showNavigation(trigger, menu.kind, menu.page, menu)
+      else if (action === 'use' && menu.kind === 'workspaces' && id !== undefined && menu.items.some(item => item.id === id)) {
+        ensureChat(menu.chatId).workspaces = menu.items
+        await useWorkspace(menu.chatId, id)
+        await showNavigation(trigger, 'sessions', 0, menu)
+      } else if (action === 'switch' && menu.kind === 'sessions' && id !== undefined && menu.items.some(item => item.id === id)) {
+        ensureChat(menu.chatId).sessions = menu.items
+        await switchSession(menu.chatId, id)
+        await showNavigation(trigger, 'sessions', menu.page, menu)
+      } else if (action === 'new' && menu.kind === 'sessions') {
+        await createSession(menu.chatId)
+        await showNavigation(trigger, 'sessions', 0, menu)
+      } else return { toast: { type: 'error', content: '操作不可用。' } }
+      return { toast: { type: 'success', content: '已更新' } }
+    } catch (error) { await recordActivity({ kind: 'navigation-failed', messageId: menu.triggerId, stage: 'navigation-action', error: true, errorCode: errorCode(error, 'ACTION_ERROR') }); return { toast: { type: 'error', content: '操作失败，请重试。' } } }
+  }
+
+  async function loadState() {
+    try {
+      const parsed: unknown = JSON.parse(await readFile(statePath, 'utf8'))
+      const saved = restoreState(parsed)
+      for (const { id, binding } of saved.chats) chats.set(id, binding)
+      for (const id of saved.seen) seen.add(id)
+      for (const row of saved.outbox) outbox.set(row.requestId, row)
+      nativeSender.restore(saved.nativeDeliveries)
+      for (const row of saved.interrupted) interrupted.set(row.messageId, row)
+      for (const row of saved.pending) {
+        if (row.dispatched || row.content?.some(part => part.type === 'file' && part.receiptId)) {
+          interrupted.set(row.messageId, { messageId: row.messageId, chatId: row.chatId, openId: row.openId, reason: row.dispatched ? '提交状态不明确，未自动重跑' : '附件暂存凭据已过期，请重新上传' })
+          continue
+        }
+        pending.set(row.requestId, { ...row, generation: 0, text: '', outputs: [], progress: { hostname: typeof row.metadata?.hostname === 'string' ? row.metadata.hostname : hostName(), workspace: typeof row.metadata?.workspace === 'string' ? row.metadata.workspace : 'X', status: '已排队', thinking: [], tools: [], updates: ['已恢复尚未提交的排队请求'] } })
+      }
+      while (interrupted.size > 100) deleteOldest(interrupted)
+      diagnostic.interruptedRequests = interrupted.size
+    } catch (error) {
+      if (record(error)?.code !== 'ENOENT') throw new Error('桥接状态文件损坏或无法读取；已停止启动以保护现有数据。', { cause: error })
+    }
+  }
+
+  function saveState() {
+    const body = {
+      nativeDeliveries: nativeSender.snapshot(),
+      seen: [...seen], outbox: [...outbox.values()].map(record => ({ ...record, card: cardReference(record.card) })),
+      pending: [...pending.values()].map(item => ({ requestId: item.requestId, sessionId: item.sessionId, workspaceId: item.workspaceId, chatId: item.chatId, messageId: item.messageId, openId: item.openId, dispatched: item.dispatched === true, content: item.content, metadata: { hostname: item.progress.hostname, workspace: item.progress.workspace }, config: { ackEmoji: item.config.ackEmoji, reactionEmoji: item.config.reactionEmoji, doneEmoji: item.config.doneEmoji, enableFeishuCard: item.config.enableFeishuCard, progressStyle: item.config.progressStyle } })),
+      interrupted: [...interrupted.values()],
+      chats: Object.fromEntries([...chats].map(([chatId, value]) => [chatId, {
+        workspaceId: value.workspaceId,
+        workspaceTitle: value.workspaceTitle,
+        sessionId: value.sessionId,
+        sessionTitle: value.sessionTitle,
+        workspaces: value.workspaces,
+        sessions: value.sessions,
+      }])),
+    }
+    const serialized = JSON.stringify(body, null, 2)
+    writing = writing.catch(() => {}).then(async () => {
+      await mkdir(dirname(statePath), { recursive: true })
+      await writeFile(statePath + '.tmp', serialized)
+      await rename(statePath + '.tmp', statePath)
+    })
+    return writing
+  }
+
+  async function safeReply(event: Pick<MessageRoute, 'messageId'>, text: string) {
+    if (stopped || !connection) return
+    try {
+      await replyText(connection.client, event.messageId, text)
+    } catch (error) {
+      log.error(`飞书回复失败: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+}
+
+function helpText() {
+  return [
+    '/help  查看命令',
+    '/workspaces  列出工作区',
+    '/use <序号>  选择工作区',
+    '/sessions  列出可继续的会话',
+    '/switch <序号>  绑定会话',
+    '/status  查看绑定与排队状态',
+    '/unbind  解除绑定',
+    '/new  在当前工作区新建会话并绑定',
+    '/compact  压缩当前会话历史',
+    '/resend [消息ID]  重发未送达的结果，不重跑模型',
+    '普通文字、图片和文件会排队，不打断正在跑的回合。',
+  ].join('\n')
+}
+
+function credentialKey(current: LiveConfig) {
+  return `${current.domain}\n${current.appId}\n${current.appSecret}`
+}
+
+function splitIds(value: string) {
+  return value.split(/[\s,;]+/).map((item) => item.trim()).filter(Boolean)
+}
+
+function mentioned(event: FeishuEvent) {
+  return (event.mentions ?? []).length > 0
+}
+
+function pick<T extends { id: string; title: string }>(items: T[], arg: string) {
+  if (!arg) return undefined
+  const number = Number(arg)
+  if (Number.isInteger(number) && number >= 1 && number <= items.length) return items[number - 1]
+  return items.find((item) => item.id === arg || item.title === arg)
+}
+
+function titleOf(item: SessionListItem) {
+  const projected = item.projections?.values?.title ?? item.projections?.values?.sessionTitle
+  if (typeof projected === 'string' && projected.trim()) return projected.trim()
+  if (typeof item.title === 'string' && item.title.trim()) return item.title.trim()
+  if (item.cwd) return item.cwd.split(/[\\/]/).filter(Boolean).at(-1) || item.cwd
+  return String(item.sessionId).slice(0, 8)
+}
+
+function hostName() {
+  try { return hostname() || 'X' } catch { return 'X' }
+}
+
+function workspaceBasename(path: string | undefined) {
+  if (!path?.trim()) return ''
+  return path.trim().split(/[\\/]/).filter(Boolean).at(-1) || ''
+}
+
+function samePath(left: string | undefined, right: string | undefined) {
+  if (!left || !right) return false
+  return left.replace(/[\\/]+$/, '').toLowerCase() === right.replace(/[\\/]+$/, '').toLowerCase()
+}
+
+function assertSize(bytes: Uint8Array) {
+  if (bytes.length > MAX_BYTES) throw new Error('文件超过 20MB，这条消息没有进入会话')
+}
+
+async function* oneChunk(bytes: Uint8Array) {
+  yield new Uint8Array(bytes)
+}
+
+/** Extract displayable text while discarding hidden reasoning deltas. */
+export function textOf(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value.map(textOf).join('')
+  const fields = record(value)
+  if (!fields) return ''
+  if (fields.type === 'text-delta') return stringValue(fields.text) ?? ''
+  if (fields.type === 'reasoning-delta' || fields.type === 'tool-call-delta') return ''
+  if (fields.type === 'block-end') return textOf(fields.block)
+  if (typeof fields.text === 'string' && fields.type !== 'tool-call') return fields.text
+  if (typeof fields.delta === 'string') return fields.delta
+  return arrayValues(fields.content).map(textOf).join('')
+}
+
+function sessionIdOf(agent: unknown): string | undefined {
+  const data = record(agent)
+  return stringValue(record(data?.session)?.id ?? data?.id)
+}
+
+function deleteOldest(items: Set<string> | Map<string, unknown>): void {
+  // Callers apply capacity bounds before evicting, so a first key always exists.
+  const [first] = items.keys()
+  items.delete(first)
+}
+
+function logger(ctx: BridgeContext) {
+  return {
+    info: (message: string) => (hostService(ctx, 'logger', 'info') ?? console).info(`[feishu-bridge] ${message}`),
+    error: (message: string) => (hostService(ctx, 'logger', 'error') ?? console).error(`[feishu-bridge] ${message}`),
+  }
+}
+
+/** Decode a reasoning delta for callers of the legacy bridge utility. */
+export function reasoningOf(chunk: unknown): string {
+  const fields = record(chunk)
+  return fields?.type === 'reasoning-delta' ? stringValue(fields.text) || stringValue(fields.delta) || '' : ''
+}

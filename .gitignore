@@ -18,6 +18,7 @@
 # Code coverage profiles and other test artifacts
 *.out
 coverage.*
+/coverage/
 *.coverprofile
 profile.cov
 
@@ -190,7 +191,8 @@ docs/_build/
 .devcontainer/devcontainer.json
 .devcontainer/docker-compose.yml
 
-# 本地 Agent 入口
+# 本地 Agent 入口及临时脚本
 .claude
 .dsh
 /AGENTS.md
+/.agents/scripts/tmp/
