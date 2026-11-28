@@ -1,6 +1,6 @@
 # dsh-feishu-bridge
 
-面向飞书桥接的 DeepSeek Harness（DSH）插件。`0.0.1` 是初始化版本，可以安装到 DSH，目前尚未接入飞书。
+面向飞书桥接的 DeepSeek Harness（DSH）插件。`0.1.0` 是初始化版本，可以安装到 DSH，目前尚未接入飞书。
 
 ## 安装
 
