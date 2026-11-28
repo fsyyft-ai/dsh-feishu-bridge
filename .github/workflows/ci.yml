@@ -52,7 +52,7 @@ jobs:
     if: github.event_name == 'push' && !github.event.deleted && github.repository == 'fsyyft-ai/dsh-feishu-bridge'
     runs-on: ubuntu-latest
     concurrency:
-      # 将版本分配、上传和元数据确认串行执行，避免并发任务分配同一个预发布序号。
+      # 串行执行版本分配、上传及冲突重试。
       group: npm-publish
       queue: max
 
@@ -73,51 +73,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Prepare release package
-        id: package
-        shell: bash
-        run: |
-          # 版本脚本统一决定 npm 版本和 dist-tag。空输出表示已发布，无需生成归档。
-          release=$(node .github/scripts/npm-version.mjs)
-          if [[ -z "$release" ]]; then
-            echo 'This release is already published.'
-            exit 0
-          fi
-          read -r version tag <<< "$release"
-
-          # 仅更新 runner 工作区中的预发布版本。将运行 ID 写入包清单，供重跑时识别同一次发布。
-          if [[ "$tag" == pre ]]; then
-            npm version "$version" --no-git-tag-version --ignore-scripts
-            npm pkg set "githubActionsRunId=$GITHUB_RUN_ID"
-          fi
-          npm pack --pack-destination "$RUNNER_TEMP"
-          # npm 将 scoped 包名 @scope/name 转为归档文件名中的 scope-name。
-          package_name=$(node -p 'require("./package.json").name.replace(/^@/, "").replace("/", "-")')
-          {
-            echo "tarball=$RUNNER_TEMP/$package_name-$version.tgz"
-            echo "tag=$tag"
-            echo "version=$version"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Publish package
-        if: steps.package.outputs.tarball != ''
         env:
-          # 只在上传现成归档时注入发布凭据，并关闭 npm 生命周期脚本。
+          # 发布脚本只将凭据传给 npm publish，构建和打包子进程不接收凭据。
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          TARBALL: ${{ steps.package.outputs.tarball }}
-          DIST_TAG: ${{ steps.package.outputs.tag }}
-        shell: bash
-        run: |
-          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
-            echo '::error::Set the NPM_TOKEN repository secret before publishing.'
-            exit 1
-          fi
-          npm publish "$TARBALL" --access public --tag "$DIST_TAG" --ignore-scripts --registry https://registry.npmjs.org/
-
-      - name: Wait for published version metadata
-        # 上传成功后等待包级元数据可读，再释放发布队列，供下一次运行读取已分配的版本。
-        if: steps.package.outputs.version != ''
-        env:
-          PUBLISHED_VERSION: ${{ steps.package.outputs.version }}
-          DIST_TAG: ${{ steps.package.outputs.tag }}
-        run: node .github/scripts/npm-version.mjs --wait "$PUBLISHED_VERSION" "$DIST_TAG"
+        run: node .github/scripts/npm-version.mjs --publish

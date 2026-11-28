@@ -5,10 +5,12 @@
  */
 
 /**
- * 根据 Git 引用和 npm 已发布记录决定版本及 dist-tag，并等待新版本的元数据可见。
- * 版本分配可独立测试。仅直接运行脚本时读取 GitHub Actions 环境和远端 registry。
+ * 根据 Git 引用和 npm 已发布记录分配版本，并在发布时处理明确的版本冲突。
  */
+import { spawnSync } from 'node:child_process'
+import { randomInt } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import semver from 'semver'
 
@@ -67,54 +69,101 @@ export function releaseVersion(base, ref, published = {}, runId) {
  * @throws {Error} 请求失败、超时或返回其他 HTTP 错误时抛出异常。
  */
 async function publishedVersions(name) {
-  const response = await fetch(new URL(encodeURIComponent(name), registry), {
+  const packument = await registryManifest(encodeURIComponent(name))
+  if (!packument) return {}
+  if (!packument.versions || typeof packument.versions !== 'object' || Array.isArray(packument.versions)) {
+    throw new Error(`npm metadata for ${name} has no version map`)
+  }
+  return packument.versions
+}
+
+async function registryManifest(path) {
+  const response = await fetch(new URL(path, registry), {
     headers: { accept: 'application/json', 'cache-control': 'no-cache' },
     signal: AbortSignal.timeout(15_000),
   })
-  if (response.status === 404) return {}
-  if (!response.ok) throw new Error(`Reading published versions of ${name} failed: HTTP ${response.status}`)
-  return (await response.json()).versions
+  if (response.status === 404) return undefined
+  if (!response.ok) throw new Error(`Reading npm metadata for ${path} failed: HTTP ${response.status}`)
+  return response.json()
 }
 
-/**
- * 等待 npm 包级元数据包含本次发布，避免队列中的下一个任务读取旧记录并分配重复序号。
- * 预发布版还会核对运行 ID。此处只确认元数据，归档可能稍后才可下载。
- *
- * @param {string} name - 完整 npm 包名，包含 scope。
- * @param {string} version - 本次上传的确切版本。
- * @param {'pre' | 'latest'} tag - 本次发布时使用的 npm dist-tag。
- * @param {string} [runId] - 预发布版清单中应出现的运行 ID。
- * @returns {Promise<void>} 版本元数据可见后完成。
- * @throws {Error} 五分钟的轮询窗口内仍未确认时抛出异常。
- */
-async function waitForVersion(name, version, tag, runId) {
-  const deadline = Date.now() + 5 * 60_000
-  let lastError
-  while (Date.now() < deadline) {
-    try {
-      const versions = await publishedVersions(name)
-      if (Object.hasOwn(versions, version) && (tag === 'latest' || versions[version].githubActionsRunId === runId)) {
-        console.log(`${name}@${version} is visible in the npm package metadata`)
-        return
-      }
-      lastError = undefined
-    } catch (error) {
-      lastError = error
+export function isVersionConflict(output) {
+  return /^npm (?:error|ERR!) (?:code EPUBLISHCONFLICT\b|.*(?:you cannot publish over the previously published versions:|cannot publish over (?:an )?existing version\b))/im.test(output)
+}
+
+/** Publish returns an error for a version conflict, throws for other failures, and returns undefined on success. */
+export async function publishRelease({ base, ref, runId }, { listVersions, getVersion, publish, sleep = delay }) {
+  const occupied = {}
+  let retriesLeft = 2
+  for (;;) {
+    const release = releaseVersion(base, ref, { ...await listVersions(), ...occupied }, runId)
+    if (!release) return false
+    const conflict = await publish(release)
+    if (!conflict) return true
+
+    for (;;) {
+      if (retriesLeft === 0) throw conflict
+      retriesLeft -= 1
+      const seconds = randomInt(30, 121)
+      console.log(`npm rejected ${release.version} as already published. Checking again in ${seconds}s.`)
+      await sleep(seconds * 1000)
+      const manifest = await getVersion(release.version)
+      if (!manifest) continue
+      if (release.tag === 'latest' || manifest.githubActionsRunId === runId) return false
+      if (!isRunId(manifest.githubActionsRunId)) continue
+      occupied[release.version] = manifest
+      break
     }
-    if (Date.now() < deadline) await delay(10_000)
   }
-  throw new Error(`${name}@${version} did not become visible in the npm package metadata within five minutes`, { cause: lastError })
 }
 
-// 默认向工作流输出“版本号 dist-tag”。`--wait` 模式在上传结束后确认元数据。
+function publishPackage({ name, runId, tempDir, env }, { version, tag }) {
+  const { NODE_AUTH_TOKEN: token, ...buildEnv } = env
+  if (!token) throw new Error('Set the NPM_TOKEN repository secret before publishing.')
+  if (!tempDir) throw new Error('RUNNER_TEMP is required for packing the release.')
+
+  const runBuild = args => {
+    const result = spawnSync('npm', args, { env: buildEnv, stdio: 'inherit' })
+    if (result.error) throw result.error
+    if (result.status !== 0) throw new Error(`npm ${args[0]} failed (${result.signal ?? result.status})`)
+  }
+  if (tag === 'pre') {
+    runBuild(['version', version, '--no-git-tag-version', '--ignore-scripts'])
+    runBuild(['pkg', 'set', `githubActionsRunId=${runId}`])
+  }
+  runBuild(['pack', '--pack-destination', tempDir])
+
+  const tarball = join(tempDir, `${name.replace(/^@/, '').replace('/', '-')}-${version}.tgz`)
+  const result = spawnSync('npm', [
+    'publish', tarball, '--access', 'public', '--tag', tag, '--ignore-scripts', '--registry', registry,
+  ], { env: { ...buildEnv, NODE_AUTH_TOKEN: token }, encoding: 'utf8' })
+  if (result.error) throw result.error
+  process.stdout.write(result.stdout.replaceAll(token, '***'))
+  process.stderr.write(result.stderr.replaceAll(token, '***'))
+  if (result.status === 0) return
+  const error = new Error(`npm publish ${name}@${version} failed (${result.signal ?? result.status})`)
+  if (isVersionConflict(result.stderr)) return error
+  throw error
+}
+
 if (import.meta.main) {
   const { name, version: base } = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'))
-  const runId = process.env.GITHUB_RUN_ID
-  const [mode, version, tag] = process.argv.slice(2)
-  if (mode === '--wait') {
-    await waitForVersion(name, version, tag, runId)
-  } else {
-    const release = releaseVersion(base, process.env.GITHUB_REF, await publishedVersions(name), runId)
+  const { GITHUB_REF: ref, GITHUB_RUN_ID: runId, RUNNER_TEMP: tempDir } = process.env
+  const [mode] = process.argv.slice(2)
+  if (mode === '--publish') {
+    const uploaded = await publishRelease({ base, ref, runId }, {
+      listVersions: () => publishedVersions(name),
+      getVersion: async version => {
+        const manifest = await registryManifest(`${encodeURIComponent(name)}/${encodeURIComponent(version)}`)
+        if (manifest?.version === version) return manifest
+      },
+      publish: release => publishPackage({ name, runId, tempDir, env: process.env }, release),
+    })
+    if (!uploaded) console.log('This release is already published.')
+  } else if (mode === undefined) {
+    const release = releaseVersion(base, ref, await publishedVersions(name), runId)
     if (release) console.log(`${release.version} ${release.tag}`)
+  } else {
+    throw new Error(`Unknown release option: ${mode}`)
   }
 }
