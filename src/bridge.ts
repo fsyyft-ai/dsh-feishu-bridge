@@ -44,6 +44,7 @@ import type { NavigationKind, NavigationMenu } from './navigation.js'
 import { arrayValues, errorCode, errorMessage, hostService, numberValue, readValue, record, requiredHostService, stringValue } from './bridge/host.js'
 import type { Attachment, BridgeConfig, BridgeContext, PromptPart, SessionListItem } from './bridge/host.js'
 import { attachmentParts, restoreState } from './bridge/state.js'
+import { bridgeStoragePaths, migrateBridgeStorage } from './bridge/storage.js'
 import type { Activity, AttachmentType, BridgeCard, ChatBinding, Diagnostic, Interrupted, LiveConfig, MessageRoute, OwnedItem, PendingItem, Progress, ReactionConfig, RetainedResult, SessionSnapshot, ToolRow, WorkspaceSnapshot } from './bridge/types.js'
 
 export type { BridgeConfig, BridgeContext } from './bridge/host.js'
@@ -142,8 +143,6 @@ function packageVersion(): string {
   return version
 }
 
-const DEFAULT_STATE_PATH = join(homedir(), '.dsh', 'feishu-bridge', 'state.json')
-
 export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfig, extras: BridgeOptions = {}) {
   if (extras.services) {
     const services = extras.services
@@ -158,7 +157,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   const host = ctx
   const version = extras.version ?? packageVersion()
   const connect = extras.connectFeishu ?? connectFeishu
-  const statePath = extras.statePath ?? DEFAULT_STATE_PATH
+  const storage = bridgeStoragePaths(homedir())
+  const statePath = extras.statePath ?? storage.statePath
   const log = logger(host)
   let connectedKey = ''
   const chats = new Map<string, ChatBinding>()
@@ -228,7 +228,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   async function start() {
-    if (!loaded) { await loadState(); loaded = true }
+    if (!loaded) {
+      if (extras.statePath === undefined) await migrateBridgeStorage(statePath, storage.legacyDirectory)
+      await loadState()
+      loaded = true
+    }
     try { refreshWorkspaces() } catch (error) {
       log.info(`启动时读取工作区失败: ${error instanceof Error ? error.message : String(error)}`)
     }
