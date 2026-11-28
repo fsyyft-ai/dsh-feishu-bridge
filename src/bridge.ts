@@ -9,7 +9,7 @@ import { appendFile, mkdir, readFile, writeFile, rename, stat }  from 'node:fs/p
 import { createRequire } from 'node:module'
 import { homedir, hostname } from 'node:os'
 import { dirname, join } from 'node:path'
-import { setImmediate } from 'node:timers/promises'
+import { setImmediate, setTimeout as delay } from 'node:timers/promises'
 import {
   closeCard,
   stopSending,
@@ -27,6 +27,8 @@ import {
   replyResult,
   replyNavigation,
   refreshNavigation,
+  replyWorkspaceNavigation,
+  updateWorkspaceNavigation,
   getConnectionStatus,
   sendApprovalNotice,
   sendStartupPrivate,
@@ -37,7 +39,7 @@ import {
 } from './feishu.js'
 
 import { CompactWaitTimeout, compactTimeoutSeconds, executeWithCommandTimeout } from './command-timeout.js'
-import { createNavigation, navigationCard, formatUpdatedAt, orderNavigationItems, workspaceConfirmationCard } from './navigation.js'
+import { createNavigation, navigationCard, formatUpdatedAt, orderNavigationItems, workspaceConfirmationCard, workspaceListCard } from './navigation.js'
 import { helpCard, helpText, isHelpGroup } from './help-card.js'
 import type { HelpGroup } from './help-card.js'
 import { createNativeSender } from './native-send.js'
@@ -170,13 +172,14 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   const connect = extras.connectFeishu ?? connectFeishu
   const storage = bridgeStoragePaths(homedir())
   const statePath = extras.statePath ?? storage.statePath
-  const log = logger(host)
+  const log = logger(host, () => liveConfig().logLevel)
   let connectedKey = ''
   let questionAudience = ''
   const chats = new Map<string, ChatBinding>()
   const seen = new Set<string>()
   const outbox = new Map<string, RetainedResult>()
   const navigation = createNavigation()
+  const confirmationReplies = new WeakMap<NavigationMenu, Map<string, NavigationReply>>()
   const contaminated = new Set<string>()
   const interrupted = new Map<string, Interrupted>()
   let loaded = false
@@ -199,7 +202,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       return { client, id: await addReaction(client, messageId, emoji) }
     },
     remove: (messageId, receipt) => deleteReaction(receipt.client, messageId, receipt.id),
-    report: ({ reason, attempt }) => log.info(`飞书回应状态: ${reason}${attempt ? ` retry=${attempt}` : ''}`),
+    report: ({ reason, attempt }) => log.warn(`飞书回应状态: ${reason}${attempt ? ` retry=${attempt}` : ''}`),
   })
   const receiving = new Set<Promise<unknown>>()
   const chatQueues = new Map<string, Promise<unknown>>()
@@ -223,7 +226,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   const startupNotice = createStartupNotification({
     statePath: join(dirname(statePath), 'startup-notifications.json'), version, send: sendStartupPrivate,
-    report: code => log.info(code),
+    report: code => log.warn(code),
   })
   const scheduleStartupNotice = () => startupNotice.schedule(liveConfig, () => connection?.client)
   const questions = createQuestionHub({
@@ -238,9 +241,9 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       : sendQuestionPrivate(questionClient(), route.openId, card, uuid),
     patch: (messageId, card) => refreshNavigation(questionClient(), messageId, card),
     reply: (event, card) => replyNavigation(questionClient(), event.messageId, card),
-    switchSession: switchToQuestion,
+    switchSession: (chatId, sessionId) => queueChat(chatId, () => switchToQuestion(chatId, sessionId)),
     persist: saveState,
-    report: code => log.info(code),
+    report: code => log.warn(code),
   })
 
   function questionClient() {
@@ -260,7 +263,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     onQuestionProjection(session: unknown) {
       const id = stringValue(record(session)?.id)
       if (!loaded || !connection || !id) return
-      try { questions.sync(questionAgent(id)) } catch { log.info('QUESTION_PROJECTION_SYNC_FAILED') }
+      try { questions.sync(questionAgent(id)) } catch { log.warn('QUESTION_PROJECTION_SYNC_FAILED') }
     },
     nativeSend: nativeSender.send,
     nativeSendStatus: nativeSender.status,
@@ -303,10 +306,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       loaded = true
     }
     try { refreshWorkspaces() } catch (error) {
-      log.info(`启动时读取工作区失败: ${error instanceof Error ? error.message : String(error)}`)
+      log.warn(`启动时读取工作区失败: ${error instanceof Error ? error.message : String(error)}`)
     }
     try { await refreshSessions() } catch (error) {
-      log.info(`启动时读取会话失败: ${error instanceof Error ? error.message : String(error)}`)
+      log.warn(`启动时读取会话失败: ${error instanceof Error ? error.message : String(error)}`)
     }
     if (!extras.connection) await writeProbe()
     if (stopped) return
@@ -330,6 +333,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         onMessage: handleMessage,
         onNotice: handleNotice,
         onAction: handleAction,
+        traceMessage: messageTrace,
         log,
       })
       if (stopped) { await connection.stop(); connection = undefined; return }
@@ -381,7 +385,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     return {
       appId: String(value('appId') ?? ''), appSecret: String(value('appSecret') ?? ''),
       allowOpenIds: String(value('allowOpenIds') ?? ''), domain: value('domain') === 'lark' ? 'lark' : 'feishu',
-      logLevel: value('logLevel') === 'DEBUG' ? 'DEBUG' : 'INFO',
+      logLevel: readLogLevel(value('logLevel')),
       ackEmoji: String(value('ackEmoji') ?? 'Get'), reactionEmoji: String(value('reactionEmoji') ?? 'OnIt'), doneEmoji: String(value('doneEmoji') ?? 'Done'),
       enableFeishuCard: value('enableFeishuCard') !== false, groupReplyAll: value('groupReplyAll') !== false,
       injectSender: value('injectSender') === true,
@@ -406,6 +410,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (connection) await connection.stop().catch(() => {})
     await Promise.allSettled([configuring, ...receiving, ...tasks, nativeSender.idle(), questions.idle(), startupNotice.idle()])
     await writing.catch(() => {})
+    await logWriting
     pending.clear()
     live.clear()
     activeOrigins.clear()
@@ -447,7 +452,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     try {
       questions.watch({ ...route, sessionId, sessionTitle: chat.sessionTitle })
     } catch {
-      log.info('QUESTION_AUTO_WATCH_FAILED')
+      log.warn('QUESTION_AUTO_WATCH_FAILED')
     }
   }
 
@@ -603,14 +608,22 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     throw new Error('这个会话还没打开，命令无法执行。')
   }
 
-  function appendRotated(name: string, entry: Record<string, unknown>) {
+  function appendRotated(name: string, entry: Record<string, unknown>, maxBytes = 256 * 1024) {
+    const at = new Date().toISOString()
     logWriting = logWriting.then(async () => {
       const file = join(dirname(statePath), name)
       await mkdir(dirname(file), { recursive: true })
-      if ((await stat(file).catch(() => ({ size: 0 }))).size > 256 * 1024) await rename(file, file + '.1').catch(() => {})
-      await appendFile(file, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 })
+      if ((await stat(file).catch(() => ({ size: 0 }))).size > maxBytes) await rename(file, file + '.1').catch(() => {})
+      await appendFile(file, JSON.stringify({ at, ...entry }) + '\n', { mode: 0o600 })
     }).catch(() => {})
     return logWriting
+  }
+
+  function messageTrace() {
+    if (liveConfig().logLevel !== 'DEBUG') return
+    return (entry: Record<string, unknown>) => {
+      void appendRotated('feishu-messages.log', { level: 'DEBUG', ...entry }, 10 * 1024 * 1024)
+    }
   }
 
   function safeLogId(value: unknown) {
@@ -621,7 +634,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (liveConfig().logLevel !== 'DEBUG') return undefined
     const traceId = randomUUID()
     const started = performance.now()
-    const knownActions = ['help-tab', 'help-back', 'help-open', 'watch', 'unwatch', 'replay', 'refresh', 'page', 'use', 'switch', 'new', 'reselect']
+    const knownActions = ['help-tab', 'help-back', 'help-open', 'watch', 'unwatch', 'replay', 'refresh', 'page', 'use', 'switch', 'new', 'reselect', 'workspace-sessions']
     return (stage: string, details?: Record<string, string | number | boolean | undefined>) => {
       void appendRotated('debug.log', {
         at: new Date().toISOString(), level: 'DEBUG', traceId, source, stage,
@@ -640,13 +653,16 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       diagnostic.lastProgressErrorAt = new Date().toISOString()
       diagnostic.lastProgressErrorCode = typeof entry.errorCode === 'number' ? entry.errorCode : 'TRANSPORT_ERROR'
     }
-    await appendRotated('activity.log', { kind: entry.kind, type: entry.type, failed: Boolean(entry.error), requestId: safeLogId(entry.requestId), cardId: safeLogId(entry.cardId), toolCallId: safeLogId(entry.toolCallId), messageId: safeLogId(entry.messageId), sessionId: safeLogId(entry.sessionId), stage: safeLogId(entry.stage), errorCode: typeof entry.errorCode === 'number' ? entry.errorCode : safeLogId(entry.errorCode) })
+    const failed = Boolean(entry.error)
+    if (failed || liveConfig().logLevel !== 'WARN') {
+      await appendRotated('activity.log', { level: failed ? 'WARN' : 'INFO', kind: entry.kind, type: entry.type, failed, requestId: safeLogId(entry.requestId), cardId: safeLogId(entry.cardId), toolCallId: safeLogId(entry.toolCallId), messageId: safeLogId(entry.messageId), sessionId: safeLogId(entry.sessionId), stage: safeLogId(entry.stage), errorCode: typeof entry.errorCode === 'number' ? entry.errorCode : safeLogId(entry.errorCode) })
+    }
     await mkdir(dirname(statePath), { recursive: true })
     await writeFile(join(dirname(statePath), 'diagnostics.json'), JSON.stringify({ ...diagnostic, credentialsVerified: false, at: new Date().toISOString(), configured: Boolean(liveConfig().appId && liveConfig().appSecret), connected: getConnectionStatus(connection).online === true, pending: pending.size, retainedResults: outbox.size, lastEvent: entry.kind, failed: Boolean(entry.error) }))
   }
 
   async function recordUnauthorized(event: RoutedFeishuEvent) {
-    await appendRotated('unauthorized.log', { openId: event.openId, userId: event.userId || '', chatId: event.chatId, messageId: event.messageId, type: event.messageType || '', text: messageText(event).slice(0, 2000) })
+    await appendRotated('unauthorized.log', { level: 'WARN', openId: event.openId, userId: event.userId || '', chatId: event.chatId, messageId: event.messageId, type: event.messageType || '', text: messageText(event).slice(0, 2000) })
   }
 
   function acknowledge(item: PendingItem) {
@@ -700,7 +716,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
             if (item.card.isMuted()) return
             if (stopped) return
             if (!item.finished) await pushCard(item.card, item.progress)
-          } catch (error) { log.info('进度卡不可用，仅保留最终结果'); await recordActivity({ kind: 'card-failed', ...item, stage: 'progress-create', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') }) }
+          } catch (error) { log.warn('进度卡不可用，仅保留最终结果'); await recordActivity({ kind: 'card-failed', ...item, stage: 'progress-create', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') }) }
         })()
         background(item.cardTask)
       }
@@ -954,7 +970,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
           },
         })
       } catch {
-        log.info('飞书审批通知发送失败: APPROVAL_NOTIFICATION_FAILED')
+        log.warn('飞书审批通知发送失败: APPROVAL_NOTIFICATION_FAILED')
       }
     }))
   }
@@ -1189,7 +1205,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       card.sentAt = Date.now()
       const next = progressPayload(queued.payload)
       background(updateCard(connection.client, card, next).catch(async (error) => {
-        log.info('卡片更新失败: TRANSPORT_ERROR')
+        log.warn('卡片更新失败: TRANSPORT_ERROR')
         await recordActivity({ kind: 'card-failed', requestId: card.requestId, cardId: card.cardId, messageId: card.sourceMessageId, stage: 'progress-update', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') })
       }))
     }, wait)
@@ -1202,7 +1218,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     try {
       await closeCard(connection.client, card, progressPayload(markdown), summary)
     } catch (error) {
-      log.info('卡片收尾失败: TRANSPORT_ERROR')
+      log.warn('卡片收尾失败: TRANSPORT_ERROR')
       await recordActivity({ kind: 'card-failed', requestId: card.requestId, cardId: card.cardId, messageId: card.sourceMessageId, stage: 'progress-final', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') })
     }
   }
@@ -1256,7 +1272,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function listWorkspaces(chatId: string) {
     try { refreshWorkspaces() } catch (error) {
-      log.info(`刷新工作区失败，使用启动时的列表: ${error instanceof Error ? error.message : String(error)}`)
+      log.warn(`刷新工作区失败，使用启动时的列表: ${error instanceof Error ? error.message : String(error)}`)
     }
     const chat = ensureChat(chatId)
     chat.workspaces = orderNavigationItems('workspaces', workspaceSnapshot.map((item) => ({
@@ -1394,7 +1410,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function visibleSessions(workspaceId: string | undefined) {
     try { await refreshSessions() } catch (error) {
-      log.info(`刷新会话失败，使用启动时的列表: ${error instanceof Error ? error.message : String(error)}`)
+      log.warn(`刷新会话失败，使用启动时的列表: ${error instanceof Error ? error.message : String(error)}`)
     }
     const items = sessionSnapshot
     const workspace = workspaceId ? workspaceSnapshot.find((item) => item.id === String(workspaceId)) : undefined
@@ -1425,22 +1441,40 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   type NavigationTrace = ReturnType<typeof navigationTrace>
+  type NavigationReply = { uuid: string; cardId?: string; prepared?: { menu: NavigationMenu; card: unknown }; text?: string }
 
-  async function sendMenu(event: MenuTrigger, menu: NavigationMenu, card: unknown, fallback: string, trace = navigationTrace('command', event.messageId)) {
+  async function sendMenu(event: MenuTrigger, menu: NavigationMenu, card: unknown, fallback: string | undefined, trace = navigationTrace('command', event.messageId), acknowledge?: () => void, delivery?: NavigationReply) {
     if (stopped || !connection) {
       trace?.('card-send-skipped', { stopped, connected: Boolean(connection) })
-      return
+      return false
     }
     const started = trace ? performance.now() : 0
-    const operation = menu.cardId ? 'patch' : 'reply'
+    const operation = menu.workspaceCard ? 'cardkit-update' : menu.kind === 'workspaces' ? 'cardkit-reply' : menu.cardId ? 'patch' : 'reply'
     trace?.('card-send-start', { operation, cardId: safeLogId(menu.cardId), kind: menu.kind })
     try {
-      if (menu.cardId) await refreshNavigation(connection.client, menu.cardId, card)
+      if (menu.workspaceCard) {
+        const entity = menu.workspaceCard
+        const client = connection.client
+        try {
+          await updateWorkspaceNavigation(client, entity.id, card, ++entity.sequence)
+        } catch (error) {
+          const responseCode = record(record(record(error)?.response)?.data)?.code
+          if (String(responseCode ?? errorCode(error, 'TRANSPORT_ERROR')) !== '200810') throw error
+          acknowledge?.()
+          await delay(350)
+          await updateWorkspaceNavigation(client, entity.id, card, ++entity.sequence)
+        }
+      } else if (menu.kind === 'workspaces') {
+        const result = await replyWorkspaceNavigation(connection.client, event.messageId, card, delivery)
+        menu.workspaceCard = { id: result.cardId, sequence: 1 }
+        navigation.bind(menu, result.messageId)
+      } else if (menu.cardId) await refreshNavigation(connection.client, menu.cardId, card)
       else {
-        const response = await replyNavigation(connection.client, event.messageId, card)
+        const response = await replyNavigation(connection.client, event.messageId, card, delivery?.uuid)
         navigation.bind(menu, response.data?.message_id)
       }
       trace?.('card-send-result', { operation, cardId: safeLogId(menu.cardId), businessCode: 0, durationMs: Math.round(performance.now() - started) })
+      return true
     } catch (error) {
       if (trace) {
         const transport = record(record(error)?.response)
@@ -1451,10 +1485,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
           httpStatus: numberValue(transport?.status), requestId: safeLogId(headers?.['x-tt-logid'] ?? headers?.['x-request-id']),
           durationMs: Math.round(performance.now() - started),
         })
-        trace('card-send-fallback', { operation })
+        if (fallback !== undefined) trace('card-send-fallback', { operation })
       }
       await recordActivity({ kind: 'navigation-failed', messageId: event.messageId, stage: 'navigation-send', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') })
-      await safeReply(event, fallback)
+      if (fallback !== undefined) await safeReply(event, fallback)
+      return false
     }
   }
 
@@ -1463,12 +1498,16 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     await sendMenu(event, menu, helpCard(menu.token, group), helpText(), trace)
   }
 
-  async function showNavigation(event: MenuTrigger, kind: 'workspaces' | 'sessions', page = 0, previous?: NavigationMenu, trace?: NavigationTrace) {
+  async function showNavigation(event: MenuTrigger, kind: 'workspaces' | 'sessions', page = 0, previous?: NavigationMenu, trace?: NavigationTrace, acknowledge?: () => void, delivery?: NavigationReply) {
     if (stopped || !connection) return
+    if (delivery?.prepared) {
+      return sendMenu(event, delivery.prepared.menu, delivery.prepared.card, undefined, trace, acknowledge, delivery)
+    }
     const fallback = kind === 'workspaces' ? await listWorkspaces(event.chatId) : await listSessions(event.chatId)
     const chat = ensureChat(event.chatId)
     const items = kind === 'workspaces' ? chat.workspaces : chat.sessions
-    const menu = issueMenu(event, kind, items, page, previous)
+    // The help card uses Card 1.0. Start a new CardKit message when opening workspaces from it.
+    const menu = issueMenu(event, kind, items, page, kind === 'workspaces' && previous?.kind === 'help' ? undefined : previous)
     menu.workspaceId = chat.workspaceId
     menu.fromHelp = previous?.kind === 'help' || previous?.fromHelp === true
     const route = questionRoute({ ...event, chatType: menu.chatType })
@@ -1477,14 +1516,16 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         workspaceTitle: chat.workspaceTitle ?? workspaceSnapshot.find(item => item.id === chat.workspaceId)?.title,
         sessionTitle: chat.sessionTitle, fromHelp: menu.fromHelp,
       })
-    await sendMenu(event, menu, card, fallback, trace)
+    const rendered = kind === 'workspaces' ? workspaceListCard(card) : card
+    if (delivery) delivery.prepared = { menu, card: rendered }
+    return sendMenu(event, menu, rendered, delivery ? undefined : fallback, trace, acknowledge, delivery)
   }
 
   async function handleAction(event: FeishuAction) {
     const action = event.value?.action
     if (action === 'question-answer' || action === 'question-switch') {
       const work = questions.action(event).catch(() => {
-        log.info('QUESTION_ACTION_FAILED')
+        log.warn('QUESTION_ACTION_FAILED')
         return { toast: { type: 'error', content: '待答操作失败，请重试。' } }
       })
       receiving.add(work)
@@ -1494,22 +1535,21 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const trace = navigationTrace('callback', event.messageId, action)
     trace?.('callback-received')
     let deferred = false
-    const work = queueChat(event.chatId, () => receiveAction(event, () => deferred, trace))
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const waiting = new Promise<{ toast: { type: string; content: string } }>(resolve => {
-      timer = setTimeout(() => {
-        deferred = true
-        resolve({ toast: { type: 'info', content: '正在处理，请稍候。' } })
-      }, 2400)
-    })
+    const waiting = Promise.withResolvers<{ toast: { type: string; content: string } }>()
+    const acknowledge = () => {
+      deferred = true
+      waiting.resolve({ toast: { type: 'info', content: '正在处理，请稍候。' } })
+    }
+    const work = queueChat(event.chatId, () => receiveAction(event, acknowledge, trace))
+    const timer = setTimeout(acknowledge, 2400)
     try {
-      const response = await Promise.race([work, waiting])
-      trace?.('callback-response', { toast: response?.toast.type, deferred, card: Boolean(response && 'card' in response) })
+      const response = await Promise.race([work, waiting.promise])
+      trace?.('callback-response', { toast: response?.toast.type, deferred })
       return response
     } finally { clearTimeout(timer) }
   }
 
-  async function receiveAction(event: FeishuAction, isDeferred: () => boolean, trace?: NavigationTrace) {
+  async function receiveAction(event: FeishuAction, acknowledge: () => void, trace?: NavigationTrace) {
     if (stopped || !connection) return
     const menu = navigation.validate(event, new Set(splitIds(liveConfig().allowOpenIds)))
     if (!menu || (menu.kind === 'sessions' && menu.workspaceId !== ensureChat(menu.chatId).workspaceId)) {
@@ -1526,7 +1566,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       if (action === 'help-tab' && menu.kind === 'help' && isHelpGroup(id)) {
         await showHelp(trigger, id, menu, trace)
       } else if (action === 'help-back' && menu.fromHelp) {
-        await showHelp(trigger, 'sessions', menu, trace)
+        await showHelp(trigger, 'sessions', menu.workspaceCard ? undefined : menu, trace)
       } else if (action === 'help-open' && menu.kind === 'help') {
         if (id === 'workspaces' || id === 'sessions') await showNavigation(trigger, id, 0, menu, trace)
         else if (id === 'status') await safeReply(event, statusText(menu.chatId))
@@ -1544,27 +1584,48 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       else if ((menu.kind === 'workspaces' || menu.kind === 'sessions')
         && (action === 'refresh' || (action === 'page' && page !== undefined && Number.isInteger(page)))) {
         autoWatch(trigger)
-        await showNavigation(trigger, menu.kind, action === 'page' ? page : menu.page, menu, trace)
+        await showNavigation(trigger, menu.kind, action === 'page' ? page : menu.page, menu, trace, acknowledge)
       }
       else if (action === 'use' && menu.kind === 'workspaces') {
         const workspace = menu.items.find(item => item.id === id)
         if (!workspace) return { toast: { type: 'error', content: '操作不可用。' } }
         ensureChat(menu.chatId).workspaces = menu.items
         await useWorkspace(menu.chatId, workspace.id, true, trace)
-        // Stop and reconnect clear menus while the workspace selection can be awaiting Host data.
-        const confirmation = navigation.confirmWorkspace(menu)
-        if (!confirmation) return
+        // A reconnect invalidates menu tokens and may replace the connected bot.
+        if (!navigation.isCurrent(menu)) return
         autoWatch(trigger)
-        const text = `已切换到工作区 ${workspace.title.replace(/[\r\n]+/g, ' ')}`
-        const card = workspaceConfirmationCard(confirmation.token, text)
-        if (!isDeferred()) return { toast: { type: 'success', content: '已更新' }, card: { type: 'raw', data: card } }
-        await sendMenu(trigger, confirmation, card, text, trace)
-      } else if (menu.kind === 'workspace-confirmation' && (action === 'reselect' || action === 'refresh')) {
-        // An old list refresh can arrive late. Reply with a new list and keep the confirmation intact.
-        const reply = { ...trigger, messageId: event.messageId }
-        autoWatch(reply)
-        if (liveConfig().enableFeishuCard) await showNavigation(reply, 'workspaces', 0, undefined, trace)
-        else await safeReply(reply, await listWorkspaces(reply.chatId))
+        if (!await sendMenu(trigger, menu, workspaceConfirmationCard(menu.token, workspace.title), undefined, trace, acknowledge)) {
+          return { toast: { type: 'error', content: '工作区已切换，卡片更新失败，请重试。' } }
+        }
+        navigation.confirmWorkspace(menu, workspace)
+      } else if (menu.confirmation && (action === 'reselect' || action === 'workspace-sessions')) {
+        const confirmation = menu.confirmation
+        const sessions = action === 'workspace-sessions'
+        if (!confirmation.consumed) {
+          if (sessions && menu.workspaceId !== ensureChat(menu.chatId).workspaceId) {
+            return { toast: { type: 'error', content: '工作区已切换，请从最新确认卡进入会话管理。' } }
+          }
+          const reply = { ...trigger, messageId: event.messageId }
+          autoWatch(reply)
+          const cards = liveConfig().enableFeishuCard
+          let deliveries = confirmationReplies.get(menu)
+          if (!deliveries) confirmationReplies.set(menu, deliveries = new Map())
+          const key = `${action}:${cards}`
+          let delivery = deliveries.get(key)
+          if (!delivery) deliveries.set(key, delivery = { uuid: randomUUID() })
+          let sent
+          if (cards) sent = await showNavigation(reply, sessions ? 'sessions' : 'workspaces', 0, undefined, trace, acknowledge, delivery)
+          else {
+            delivery.text ??= await (sessions ? listSessions(reply.chatId) : listWorkspaces(reply.chatId))
+            sent = await safeReply(reply, delivery.text, (client, messageId, text) => replyText(client, messageId, text, delivery.uuid))
+          }
+          if (!sent) return { toast: { type: 'error', content: '列表发送失败，请重试。' } }
+          confirmation.consumed = true
+        }
+        if (!confirmation.buttonsDisabled) {
+          confirmation.buttonsDisabled = await sendMenu(trigger, menu, workspaceConfirmationCard(menu.token, confirmation.title, true), undefined, trace, acknowledge)
+          if (!confirmation.buttonsDisabled) return { toast: { type: 'info', content: '列表已发送，按钮状态更新失败。' } }
+        }
       } else if (action === 'switch' && menu.kind === 'sessions' && id !== undefined && menu.items.some(item => item.id === id)) {
         ensureChat(menu.chatId).sessions = menu.items
         await switchSession(menu.chatId, id, true)
@@ -1635,11 +1696,13 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   async function safeReply(event: Pick<MessageRoute, 'messageId'>, text: string, reply = replyText) {
-    if (stopped || !connection) return
+    if (stopped || !connection) return false
     try {
       await reply(connection.client, event.messageId, text)
+      return true
     } catch (error) {
       log.error(`飞书回复失败: ${error instanceof Error ? error.message : String(error)}`)
+      return false
     }
   }
 }
@@ -1719,10 +1782,27 @@ function deleteOldest(items: Set<string> | Map<string, unknown>): void {
   items.delete(first)
 }
 
-function logger(ctx: BridgeContext) {
+function readLogLevel(value: unknown): LiveConfig['logLevel'] {
+  return value === 'DEBUG' || value === 'WARN' ? value : 'INFO'
+}
+
+function logger(ctx: BridgeContext, level: () => LiveConfig['logLevel']) {
+  const warn = (message: string) => {
+    const text = `[feishu-bridge] ${message}`
+    const host = hostService(ctx, 'logger', 'warn')
+    if (host) host.warn(text)
+    else {
+      const legacy = hostService(ctx, 'logger', 'error')
+      if (legacy) legacy.error(text)
+      else console.warn(text)
+    }
+  }
   return {
-    info: (message: string) => (hostService(ctx, 'logger', 'info') ?? console).info(`[feishu-bridge] ${message}`),
-    error: (message: string) => (hostService(ctx, 'logger', 'error') ?? console).error(`[feishu-bridge] ${message}`),
+    info: (message: string) => {
+      if (level() !== 'WARN') (hostService(ctx, 'logger', 'info') ?? console).info(`[feishu-bridge] ${message}`)
+    },
+    warn,
+    error: warn,
   }
 }
 

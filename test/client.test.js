@@ -244,20 +244,20 @@ test('form defaults, Host overrides and field options are visible with the secre
   assert.doesNotMatch(JSON.stringify(updated), /never-render-this-secret/);
 });
 
-test('Host log level schema defaults legacy configs to INFO and exposes only INFO and DEBUG as volatile values', () => {
+test('Host log level schema defaults legacy configs to INFO and exposes all three levels as volatile values', () => {
   const legacy = Config({ appId: 'cli_existing', domain: 'lark' });
   assert.equal(legacy.appId.get(), 'cli_existing');
   assert.equal(legacy.domain.get(), 'lark');
   assert.equal(legacy.logLevel.get(), 'INFO');
-  for (const logLevel of ['INFO', 'DEBUG']) {
+  for (const logLevel of ['WARN', 'INFO', 'DEBUG']) {
     assert.equal(Config({ logLevel }).logLevel.get(), logLevel);
   }
-  for (const logLevel of ['debug', 'WARN']) {
+  for (const logLevel of ['debug', 'ERROR']) {
     assert.throws(() => Config({ logLevel }), /logLevel/);
   }
 });
 
-test('localized log level selection defaults to INFO and saves both levels with the current revision', async () => {
+test('localized log level selection defaults to INFO and saves all three levels with the current revision', async () => {
   const ui = setup();
   for (const locale of ['en', 'zh']) {
     ui.locale(locale);
@@ -266,26 +266,30 @@ test('localized log level selection defaults to INFO and saves both levels with 
     assert.equal(control.type, 'select');
     assert.equal(control.props.value, 'INFO');
     assert.deepEqual(control.children.map(option => [option.props.value, text(option)]), [
-      ['INFO', ui.translate('INFO')], ['DEBUG', ui.translate('DEBUG')],
+      ['WARN', ui.translate('WARN')], ['INFO', ui.translate('INFO')], ['DEBUG', ui.translate('DEBUG')],
     ]);
     const label = node(root, el => el.type === 'label' && el.children.includes(control));
+    const hint = text(label.children[2]);
     assert.equal(label.children[0], ui.translate('logLevel'));
-    assert.equal(text(label.children[2]), ui.translate('logLevelHint'));
-    assert.match(text(label.children[2]), /debug\.log/);
+    assert.equal(hint, ui.translate('logLevelHint'));
+    assert.match(hint, /debug\.log/);
+    assert.match(hint, /feishu-messages\.log/);
+    assert.match(hint, locale === 'en' ? /sensitive/ : /敏感信息/);
   }
 
   ui.form.mutator = async ([op], revision) => {
     ui.form.publish({ status: 'ready', writable: true, revision: revision + 1, value: { logLevel: op.value } });
     return true;
   };
-  for (const logLevel of ['DEBUG', 'INFO']) {
+  for (const logLevel of ['WARN', 'DEBUG', 'INFO']) {
     update(ui, 'logLevel', { value: logLevel });
     await submit(ui);
     assert.equal(field(assertFeedback(ui, 'saved'), 'logLevel').props.value, logLevel);
   }
   assert.deepEqual(ui.form.calls, [
-    { revision: 1, ops: [{ op: 'set', path: ['logLevel'], value: 'DEBUG' }] },
-    { revision: 2, ops: [{ op: 'set', path: ['logLevel'], value: 'INFO' }] },
+    { revision: 1, ops: [{ op: 'set', path: ['logLevel'], value: 'WARN' }] },
+    { revision: 2, ops: [{ op: 'set', path: ['logLevel'], value: 'DEBUG' }] },
+    { revision: 3, ops: [{ op: 'set', path: ['logLevel'], value: 'INFO' }] },
   ]);
   ui.dispose();
 });

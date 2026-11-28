@@ -39,9 +39,13 @@ SPDX-License-Identifier: MIT
 
 升级后首次启动时，如果新目录尚未创建，插件会从旧目录 `~/.dsh/feishu-bridge/` 复制已有的状态、日志和诊断文件。旧目录会保留，后续写入新目录。已有新目录时，插件直接使用其中的数据。Windows 上的 `~` 对应当前用户主目录。
 
-### DEBUG 诊断日志
+### 桥接日志级别
 
-在飞书会话桥设置中将「桥接日志级别」切换为 `DEBUG` 并保存，即可在 `activity.log` 同目录查看 `debug.log`。默认 `INFO`。DEBUG 按 `traceId` 串联导航卡片回调、工作区保存、卡片发送或 PATCH、回调答复。每条记录包含 UTC 时间和耗时。发送结果记录飞书业务码，HTTP 状态和请求 ID 仅在 SDK 暴露时记录。日志不写入密钥、按钮令牌、聊天正文或卡片载荷。单文件超过 256 KiB 时轮转，保留一个旧文件 `debug.log.1`。复现结束后可以切回 `INFO`。
+在设置中选择 `WARN`（警告）、`INFO`（默认，含警告）或 `DEBUG`（含 INFO 和 WARN），保存后即时生效。日志目录为 `~/.dsh/fsyyft-ai/dsh-feishu-bridge/`。
+
+- `activity.log` 记录处理摘要，条目标记为 `INFO` 或 `WARN`。未授权访问单独记入 `unauthorized.log`，运行诊断状态继续更新。
+- `debug.log` 在 DEBUG 下按 `traceId` 串联导航回调、工作区保存、卡片更新和应答，包含 UTC 时间、耗时及 SDK 提供的业务码、HTTP 状态和请求 ID。该文件只记录诊断字段，超过 256 KiB 时轮转，保留一份 `.1`。
+- `feishu-messages.log` 在 DEBUG 下逐条记录飞书入站事件、回调应答、出站 API 请求和结果。它包含消息正文、卡片内容及附件元数据，排除结构化凭据、回调令牌和附件二进制内容。文件以 `0600` 权限创建，超过 10 MiB 时轮转，保留一份 `.1`。切回 INFO 或 WARN 后停止写入，已有日志留在本机。
 
 ## 飞书导航与帮助
 

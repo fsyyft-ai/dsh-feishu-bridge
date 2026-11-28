@@ -52,7 +52,8 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
     ...args,
     '--userconfig', join(scratch, 'user.npmrc'),
     '--globalconfig', join(scratch, 'global.npmrc'),
-    '--offline',
+    '--registry', 'https://registry.npmjs.org/',
+    '--cache', join(scratch, 'npm-cache'),
   ], cwd);
 
   const project = JSON.parse(await readFile(join(workspace, 'package.json'), 'utf8'));
@@ -63,7 +64,7 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
   // Use the same staging and prepack steps as both release entry points.
   const release = join(scratch, 'release');
   await stageRelease(workspace, release, project, { version, tag: 'pre' }, { localId: localReleaseId });
-  const packs = JSON.parse(npm(['pack', release, '--json'], scratch));
+  const packs = JSON.parse(npm(['pack', release, '--json', '--offline'], scratch));
   assert.equal(packs.length, 1);
   const [packed] = packs;
   assert.equal(packed.name, packageName);
@@ -102,8 +103,11 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
   };
   await writeFile(join(consumer, 'package.json'), JSON.stringify(consumerManifest));
   await writeFile(join(consumer, 'package-lock.json'), JSON.stringify(consumerLock));
-  // npm ci primes the tarballs in the configured cache. The consumer uses them offline.
-  npm(['ci', '--ignore-scripts', '--no-audit', '--no-fund'], consumer);
+  const install = ['ci', '--ignore-scripts', '--no-audit', '--no-fund'];
+  // Prime the locked tarballs even when the invoking npm cache starts empty.
+  npm([...install, '--prefer-offline'], consumer);
+  // npm ci removes node_modules before reinstalling from the cache.
+  npm([...install, '--offline'], consumer);
 
   const installed = join(consumer, 'node_modules', packageName);
   for (const path of compiledFiles) {

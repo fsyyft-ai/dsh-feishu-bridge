@@ -4,7 +4,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createNavigation, formatUpdatedAt, navigationCard, orderNavigationItems } from '../../dist/navigation.js'
+import { createNavigation, formatUpdatedAt, navigationCard, orderNavigationItems, workspaceConfirmationCard, workspaceListCard } from '../../dist/navigation.js'
 
 const event = { openId: 'owner', chatId: 'chat', messageId: 'trigger' }
 const allowed = new Set(['owner', 'other'])
@@ -53,10 +53,13 @@ test('workspace confirmation keeps the card binding and starts a fresh menu life
   time = 109
   assert.equal(nav.validate(action, allowed), menu)
   time = 111
-  const confirmation = nav.confirmWorkspace(menu)
+  const [workspace] = menu.items
+  const confirmation = nav.confirmWorkspace(menu, workspace)
   assert.equal(confirmation.expires, 121)
+  assert.equal(confirmation.workspaceId, workspace.id)
+  assert.equal(confirmation.confirmation.title, workspace.title)
   assert.equal(nav.validate(action, allowed), confirmation)
-  assert.equal(nav.confirmWorkspace(menu), undefined)
+  assert.equal(nav.confirmWorkspace(menu, workspace), undefined)
   time = 121
   assert.equal(nav.validate(action, allowed), undefined)
 })
@@ -115,6 +118,28 @@ test('workspace card keeps the current workspace first and numbers the actions i
   assertButtons(right(last), workspace.token, [['进入', 'use', { id: ordered[2].id }]])
   assertButtons(footer(card), workspace.token, [['刷新', 'refresh']])
   assert.match(card.elements.at(-1).elements[0].content, /\/use <序号>/)
+  const converted = workspaceListCard(card)
+  assert.equal(converted.schema, '2.0')
+  assert.equal(converted.header.title.content, '选择工作区')
+  assert.match(converted.body.elements[1].columns[0].elements[1].content, /color="grey">\/data/)
+  const enter = converted.body.elements[2].columns[1].elements[0]
+  assert.deepEqual(enter.behaviors, [{ type: 'callback', value: { token: workspace.token, action: 'use', id: 'b' } }])
+  const empty = workspaceListCard(navigationCard(createNavigation().issue(event, 'workspaces', [])))
+  assert.equal(empty.body.elements[1].text.content, '暂无可用项目。')
+})
+
+test('workspace confirmation renders just the name as code and disables both actions together', () => {
+  for (const [title, code] of [['Repo', '`Repo`'], ['Repo\nName', '`Repo Name`'], ['`Repo`', '`` `Repo` ``'], [' Repo ', '`  Repo  `'], ['', '']]) {
+    assert.equal(workspaceConfirmationCard('token', title).body.elements[0].columns[0].elements[0].content, `已切换到工作区 ${code}`)
+  }
+  for (const disabled of [false, true]) {
+    const card = workspaceConfirmationCard('token', 'Repo', disabled)
+    const buttons = card.body.elements[0].columns.slice(1).map(column => column.elements[0])
+    assert.deepEqual(buttons.map(button => [button.text.content, button.disabled, button.behaviors[0].value]), [
+      ['重新选择', disabled, { token: 'token', action: 'reselect' }],
+      ['会话管理', disabled, { token: 'token', action: 'workspace-sessions' }],
+    ])
+  }
 })
 
 test('sessions prioritize current, then running and idle by latest update with stable ties', () => {

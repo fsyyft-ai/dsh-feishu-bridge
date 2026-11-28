@@ -78,7 +78,7 @@ interface HostServiceMethods {
     readFileStream(attachment: Attachment, signal: AbortSignal): AsyncIterable<Uint8Array>
     readImage(attachment: Attachment, signal: AbortSignal): Promise<{ data: string }>
   }
-  logger: { info(message: string): void; error(message: string): void }
+  logger: { info(message: string): void; warn(message: string): void; error(message: string): void }
 }
 
 export type Attachment = Record<string, unknown> & { name?: string }

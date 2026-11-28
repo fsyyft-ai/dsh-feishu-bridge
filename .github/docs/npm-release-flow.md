@@ -47,7 +47,7 @@ flowchart TD
 
 执行 `npm run release:pre`。脚本检查类型、运行测试，然后用当前工作区的源码打包，因此无需提交或推送。GitHub Actions 与本地共用基础版本、预发布序号、打包流程及版本冲突处理。本地归档记录本次发布的 `localReleaseId`，Actions 归档仍记录 `githubActionsRunId`。同一改动分别从本地和 CI 发布时，可以产生两个版本。两种入口都使用 `pre` 标签，正式版仍使用 `latest`。
 
-本地发布后，脚本先验证 npm 官方源的确切版本可下载，再主动同步 npmmirror。镜像出现确切版本且安装包可下载后，脚本输出可安装的版本号。如果发布成功但镜像未就绪，用 `npm run release:sync -- <版本号>` 对同一版本单独重试同步。
+`npm run release:pre` 上传成功后打印版本号并结束。需要等待官方源和镜像就绪时，执行 `npm run release:pre -- --sync`。脚本先验证 npm 官方源的确切版本可下载，再主动同步 npmmirror，等待镜像的 `pre` 标签指向该版本且安装包可下载。已上传的版本可用 `npm run release:sync -- <版本号>` 单独执行这两步。
 
 ## 正式版
 

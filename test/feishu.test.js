@@ -13,8 +13,8 @@ import {
   addReaction, closeCard, connectFeishu, deleteReaction, downloadResource, fileRef,
   getConnectionStatus, imageKeys, messageText, normalizeAction, normalizeEvent,
   normalizeNotice, openCard, refreshNavigation, replyNavigation, replyResult,
-  replyText, sendFile, sendImage, sendTextToChat, sniffImageType, stopSending,
-  updateCard, uploadKey, validateElementIds,
+  replyText, replyWorkspaceNavigation, sendApprovalNotice, sendFile, sendImage, sendTextToChat, sniffImageType,
+  stopSending, updateCard, updateWorkspaceNavigation, uploadKey, validateElementIds,
 } from '../dist/feishu.js'
 import { createProgress } from '../dist/transport/cards.js'
 
@@ -142,6 +142,201 @@ test('connect dispatches normalized callbacks, exposes SDK status, and filters r
     await first.stop()
   }
   assert.deepEqual(getConnectionStatus(), stopped)
+})
+
+test('transport tracing follows live enablement and snapshots raw events and card acknowledgements', async () => {
+  const fixture = fakeSdk()
+  const entries = []
+  const secret = 'fixture-app-' + 'secret'
+  let sink
+  const ack = { toast: { content: '完成' }, card: { data: JSON.stringify({ token: 'ack-trace-token', config: { wide_screen_mode: true } }) } }
+  const connection = await connectFeishu(connectionOptions(fixture.sdk, {
+    appSecret: secret,
+    traceMessage: () => sink,
+    onAction: event => { if (!event.openId) throw new Error('handler error'); return ack },
+  }))
+  try {
+    const events = fixture.dispatchers[0]
+    const message = { header: { authorization: 'hidden-header', event_id: 'event' }, event: {
+      message: { content: JSON.stringify({ text: `用户正文 ${secret}`, data: JSON.stringify([{ client_secret: 'embedded-secret', input_tokens: 17 }]) }) },
+    } }
+    await events[eventNames.message](message)
+    await replyText(connection.client, 'message', 'disabled')
+    assert.deepEqual(entries, [])
+
+    sink = entry => entries.push(entry)
+    await events[eventNames.message](message)
+    const inbound = entries[0]
+    assert.equal(inbound.operation, eventNames.message)
+    assert.deepEqual(inbound.event.header, { authorization: '[redacted]', event_id: 'event' })
+    const content = JSON.parse(inbound.event.event.message.content)
+    assert.equal(content.text, '用户正文 [redacted]')
+    assert.deepEqual(JSON.parse(content.data), [{ client_secret: '[redacted]', input_tokens: 17 }])
+    assert.match(message.event.message.content, new RegExp(secret))
+    message.header.event_id = 'mutated after event'
+    assert.equal(inbound.event.header.event_id, 'event')
+
+    assert.strictEqual(await events[eventNames.action]({ token: 'callback-in', operator: { open_id: 'user' } }), ack)
+    assert.deepEqual(await events[eventNames.action]({ token: 'callback-in' }), {})
+    await events[eventNames.added]({ event: { chat_id: 'group' } })
+    await events[eventNames.entered]({ event: { chat_id: 'private' } })
+    assert.deepEqual(entries.slice(1).map(entry => [entry.direction, entry.operation]), [
+      ['inbound', eventNames.action], ['outbound', eventNames.action],
+      ['inbound', eventNames.action], ['outbound', eventNames.action],
+      ['inbound', eventNames.added], ['inbound', eventNames.entered],
+    ])
+    assert.equal(entries[1].event.token, '[redacted]')
+    assert.equal(entries[2].response.toast.content, '完成')
+    assert.deepEqual(JSON.parse(entries[2].response.card.data), { token: '[redacted]', config: { wide_screen_mode: true } })
+    assert.deepEqual(entries[4].response, {})
+    assert.doesNotMatch(JSON.stringify(entries), /callback-in|ack-trace-token|hidden-header|embedded-secret/)
+
+    sink = undefined
+    await replyText(connection.client, 'message', 'disabled again')
+    assert.equal(entries.length, 7)
+  } finally { await connection.stop() }
+})
+
+test('transport snapshots safely handle unsupported values, cycles and deeply nested structures', async () => {
+  const fixture = fakeSdk()
+  const entries = []
+  const connection = await connectFeishu(connectionOptions(fixture.sdk, { appSecret: '', traceMessage: () => entry => entries.push(entry) }))
+  try {
+    const circular = { label: 'business' }
+    circular.left = circular.right = circular
+    let deep = 'end'
+    for (let index = 0; index < 70; index++) deep = [deep]
+    const extension = {
+      malformed: '{plain text', circular, deep, count: 12n, ignored: Symbol('opaque'),
+      serializedBuffer: { type: 'Buffer', data: [65, 66, 67] },
+      get unread() { assert.fail('tracing must not evaluate arbitrary getters') },
+    }
+    await fixture.dispatchers[0][eventNames.message]({ extension })
+    const snapshot = entries[0].event.extension
+    assert.equal(snapshot.malformed, '{plain text')
+    assert.deepEqual(snapshot.circular, { label: 'business', left: '[circular]', right: '[circular]' })
+    assert.match(JSON.stringify(snapshot.deep), /\[depth limit\]/)
+    assert.equal(snapshot.count, '12')
+    assert.equal(snapshot.ignored, undefined)
+    assert.equal(snapshot.serializedBuffer, '[binary]')
+    assert.equal(Object.hasOwn(snapshot, 'unread'), false)
+  } finally { await connection.stop() }
+})
+
+test('transport tracing observes each outgoing Feishu call and preserves SDK identity, receiver and binary delivery', async () => {
+  const fixture = fakeSdk()
+  const { client, im, calls } = fakeClient({ flat: true })
+  fixture.sdk.Client = class { constructor() { return client } }
+  const messageCreate = im.message.create
+  im.message.create = function (request) {
+    assert.equal(this, im.message)
+    request.data.sdkNote = 'SDK mutation'
+    return messageCreate(request)
+  }
+  const signal = new AbortController().signal
+  client.request = function (request) {
+    assert.equal(this, client)
+    assert.equal(request.signal, signal)
+    if (request.url.startsWith('https://')) return Promise.resolve({
+      status: 201, config: { private: 'axios-config' }, request: { private: 'axios-request' },
+      data: ok({ card_id: 'raw-progress', meta: { refresh_token: 'response-credential' } }),
+    })
+    return Promise.resolve(ok({ message_id: 'raw1' }))
+  }
+  im.messageResource.get = async () => ({
+    headers: { authorization: 'resource-header' },
+    async *getReadableStream() { yield Buffer.from('raw-download-bytes') },
+  })
+  const entries = []
+  const connection = await connectFeishu(connectionOptions(fixture.sdk, { traceMessage: () => entry => entries.push(entry) }))
+  try {
+    assert.equal(connection.client, client)
+    fixture.sockets[0].state = 'connected'
+    assert.equal(getConnectionStatus(client).online, true)
+    await sendTextToChat(client, 'chat', '用户正文')
+    await sendApprovalNotice(client, 'ou_recipient', '审批通知', { signal, uuid: 'approval' })
+    await client.request({
+      method: 'PATCH', url: 'https://open.feishu.cn/open-apis/cardkit/v1/cards/progress?token=query-hidden',
+      data: { card: { data: JSON.stringify({ text: '更新进度', ['pass' + 'word']: 'value-to-remove' }) } },
+      headers: { authorization: 'request-header' }, signal,
+    })
+    await replyText(client, 'original', '回复')
+    await refreshNavigation(client, 'original', { config: { wide_screen_mode: true } })
+    const workspace = await replyWorkspaceNavigation(client, 'original', {})
+    await updateWorkspaceNavigation(client, workspace.cardId, {}, 1)
+    const progress = await openCard(client, 'original')
+    await updateCard(client, progress, '进度')
+    await addReaction(client, 'original', 'DONE')
+    await deleteReaction(client, 'original', 'r1')
+    await sendImage(client, 'original', Buffer.from('raw-upload-bytes'))
+    await sendFile(client, 'original', Buffer.from('raw-upload-bytes'), '业务文件.txt')
+    assert.deepEqual(await downloadResource(client, 'original', 'file', 'file'), Buffer.from('raw-download-bytes'))
+    stopSending(client)
+    await assert.rejects(replyText(client, 'original', 'ignored'), /连接已停止/)
+
+    const attempts = entries.filter(entry => entry.phase === 'attempt')
+    assert.deepEqual(attempts.map(entry => entry.operation), [
+      'im.message.create', 'client.request', 'client.request', 'im.message.reply', 'im.message.patch',
+      'cardkit.card.create', 'im.message.reply', 'cardkit.card.update',
+      'cardkit.card.create', 'im.message.reply', 'cardkit.card.batchUpdate',
+      'im.messageReaction.create', 'im.messageReaction.delete', 'im.image.create', 'im.message.reply',
+      'im.file.create', 'im.message.reply', 'im.messageResource.get',
+    ])
+    const results = entries.filter(entry => entry.phase === 'result')
+    assert.deepEqual(results.map(entry => [entry.requestId, entry.operation]), attempts.map(entry => [entry.requestId, entry.operation]))
+    assert.ok(results.every(entry => entry.outcome === 'resolved'))
+    assert.equal(results[0].code, 0)
+    assert.equal(results[0].response.data.message_id, 'send1')
+    assert.equal(JSON.parse(attempts[0].request.data.content).text, '用户正文')
+    assert.equal(attempts[0].request.data.sdkNote, undefined)
+    assert.equal(calls[0].request.data.sdkNote, 'SDK mutation')
+    assert.equal(attempts[1].request.url, 'open-apis/im/v1/messages')
+    assert.equal(attempts[1].request.signal, undefined)
+    assert.equal(attempts[2].request.url, '/open-apis/cardkit/v1/cards/progress')
+    assert.deepEqual(JSON.parse(attempts[2].request.data.card.data), { text: '更新进度', ['pass' + 'word']: '[redacted]' })
+    assert.equal(results[2].httpStatus, 201)
+    assert.equal(results[2].response.data.card_id, 'raw-progress')
+    assert.equal(results[2].response.data.meta.refresh_token, '[redacted]')
+    assert.equal(results.at(-1).response, '[binary]')
+    assert.equal(attempts.find(entry => entry.operation === 'im.image.create').request.data.image, '[binary]')
+    const upload = attempts.find(entry => entry.operation === 'im.file.create')
+    assert.deepEqual(upload.request.data, { file_type: 'stream', file_name: '业务文件.txt', file: '[binary]' })
+    assert.doesNotMatch(JSON.stringify(entries), /raw-upload-bytes|raw-download-bytes|resource-header|feishu-bridge-|query-hidden|value-to-remove|request-header|axios-config|axios-request/)
+  } finally { await connection.stop() }
+})
+
+test('transport traces SDK errors safely and isolates failing getters and callbacks', async () => {
+  const fixture = fakeSdk()
+  const { client, im } = fakeClient()
+  fixture.sdk.Client = class { constructor() { return client } }
+  const entries = []
+  const sdkError = Object.assign(new Error('sdk stack message'), {
+    code: 'ERR_BAD_REQUEST', config: { headers: { authorization: 'axios-header' } }, request: { private: 'axios-request' },
+    response: { status: 400, data: { code: 123, msg: 'Bad Feishu request', token: 'error-body-' + 'token' } },
+  })
+  im.message.patch = function () { throw sdkError }
+  im.message.reply = async () => { throw sdkError }
+  im.messageReaction.create = async () => ({ code: 42, msg: 'application rejection' })
+  let getSink = () => entry => entries.push(entry)
+  const connection = await connectFeishu(connectionOptions(fixture.sdk, { traceMessage: () => getSink() }))
+  try {
+    assert.equal(client.request, undefined)
+    await assert.rejects(refreshNavigation(client, 'original', {}), error => error === sdkError)
+    await assert.rejects(replyText(client, 'original', 'body'), error => error === sdkError)
+    await assert.rejects(addReaction(client, 'original', 'DONE'), /42 application rejection/)
+    const results = entries.filter(entry => entry.phase === 'result')
+    assert.deepEqual(results.map(({ outcome, httpStatus, code }) => [outcome, httpStatus, code]), [
+      ['rejected', 400, 123], ['rejected', 400, 123], ['resolved', undefined, 42],
+    ])
+    assert.deepEqual(results[0].response, { code: 123, msg: 'Bad Feishu request', token: '[redacted]' })
+    assert.doesNotMatch(JSON.stringify(entries), /axios-header|axios-request|sdk stack message|error-body-token/)
+    getSink = () => { throw new Error('debug getter failed') }
+    await sendTextToChat(client, 'chat', 'sent despite getter')
+    getSink = () => () => { throw new Error('debug callback failed') }
+    await sendTextToChat(client, 'chat', 'sent despite callback')
+    getSink = () => async () => { throw new Error('async debug callback failed') }
+    await sendApprovalNotice(client, 'ou_recipient', 'sent despite async callback')
+  } finally { await connection.stop() }
 })
 
 test('concurrent starts release the previous socket and reject superseded connections', async () => {
@@ -290,6 +485,68 @@ test('navigation and rich results retain target, footer placement and retry UUID
   assert.deepEqual(await replyResult(client, 'origin', ''), [])
   im.message.reply = async () => ({ code: 42, msg: 'rejected' })
   await assert.rejects(replyResult(client, 'origin', 'body'), /42 rejected/)
+})
+
+test('workspace navigation sends a CardKit reference and uses caller sequences for full updates', async () => {
+  const { client, card: api, calls } = fakeClient({ flat: true })
+  const card = { schema: '2.0', body: { elements: [{ tag: 'markdown', content: '工作区', element_id: 'workspaces' }] } }
+  const next = { ...card, body: { elements: [{ tag: 'markdown', content: '会话', element_id: 'sessions' }] } }
+  const reference = await replyWorkspaceNavigation(client, 'origin', card)
+  assert.deepEqual(reference, { cardId: 'card1', messageId: 'reply1' })
+
+  const update = api.update
+  api.update = async request => {
+    await update(request)
+    if (request.data.sequence === 7) throw new Error('ambiguous timeout')
+    return ok()
+  }
+  await assert.rejects(updateWorkspaceNavigation(client, reference.cardId, next, 7), /ambiguous timeout/)
+  await updateWorkspaceNavigation(client, reference.cardId, card, 8)
+
+  assert.deepEqual(calls.map(({ method }) => method), ['card.create', 'reply', 'card.update', 'card.update'])
+  assert.deepEqual(calls[0].request, { data: { type: 'card_json', data: JSON.stringify(card) } })
+  const { uuid: replyUuid, ...replyData } = calls[1].request.data
+  assert.equal(replyUuid.length, 36)
+  assert.deepEqual(calls[1].request.path, { message_id: 'origin' })
+  assert.deepEqual(replyData, { msg_type: 'interactive', content: JSON.stringify({ type: 'card', data: { card_id: 'card1' } }) })
+  for (const [index, expected] of [next, card].entries()) {
+    const { path, data: { uuid, ...data } } = calls[index + 2].request
+    assert.equal(uuid.length, 36)
+    assert.deepEqual(path, { card_id: 'card1' })
+    assert.deepEqual(data, { sequence: 7 + index, card: { type: 'card_json', data: JSON.stringify(expected) } })
+  }
+  assert.notEqual(calls[2].request.data.uuid, calls[3].request.data.uuid)
+})
+
+test('workspace navigation rejects invalid inputs, missing IDs and CardKit errors', async () => {
+  const { client, card: api, calls, im } = fakeClient()
+  const invalid = { body: { elements: [{ element_id: '_invalid' }] } }
+  await assert.rejects(replyWorkspaceNavigation(client, 'origin', invalid), { code: 'INVALID_ELEMENT_ID' })
+  await assert.rejects(updateWorkspaceNavigation(client, 'card1', invalid, 1), { code: 'INVALID_ELEMENT_ID' })
+  for (const sequence of [undefined, 0, 1.5]) {
+    await assert.rejects(updateWorkspaceNavigation(client, 'card1', {}, sequence), RangeError)
+  }
+  assert.deepEqual(calls, [])
+
+  const create = api.create
+  api.create = async () => ok()
+  await assert.rejects(replyWorkspaceNavigation(client, 'origin', {}), /没有返回卡片 ID/)
+  assert.deepEqual(calls, [])
+  api.create = create
+  im.message.reply = async () => ok()
+  await assert.rejects(replyWorkspaceNavigation(client, 'origin', {}), /没有返回导航消息 ID/)
+  api.update = async () => ({ code: 300313 })
+  await assert.rejects(updateWorkspaceNavigation(client, 'card1', {}, 1), { code: 300313 })
+
+  api.create = async request => {
+    const created = await create(request)
+    stopSending(client)
+    return created
+  }
+  im.message.reply = () => assert.fail('stopped client must not send the card reference')
+  await assert.rejects(replyWorkspaceNavigation(client, 'origin', {}), /连接已停止/)
+  await assert.rejects(replyWorkspaceNavigation(client, 'origin', {}), /连接已停止/)
+  await assert.rejects(updateWorkspaceNavigation(client, 'card1', {}, 2), /连接已停止/)
 })
 
 test('reaction lifecycle and stopped clients reject outgoing messages', async () => {

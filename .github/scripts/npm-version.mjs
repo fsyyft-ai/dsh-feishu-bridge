@@ -190,9 +190,11 @@ if (import.meta.main) {
   const manifest = JSON.parse(await readFile(join(projectRoot, 'package.json'), 'utf8'))
   const { name, version: base } = manifest
   const { GITHUB_REF: ref, GITHUB_RUN_ID: runId, NODE_AUTH_TOKEN, NPM_TOKEN, ...buildEnv } = process.env
-  const [mode] = process.argv.slice(2)
+  const [mode, ...args] = process.argv.slice(2)
   if (mode === '--publish' || mode === '--local-pre') {
     const local = mode === '--local-pre'
+    const sync = local && args.length === 1 && args[0] === '--sync'
+    if (args.length && !sync) throw new Error(local ? 'Usage: npm run release:pre -- [--sync]' : 'Usage: node .github/scripts/npm-version.mjs --publish')
     const token = local ? await localToken() : NODE_AUTH_TOKEN
     if (!token) throw new Error(local ? 'Fill in NPM_TOKEN in the project .env before publishing.' : 'Set the NPM_TOKEN repository secret before publishing.')
     const localId = local ? randomUUID() : undefined
@@ -215,12 +217,14 @@ if (import.meta.main) {
     if (!uploaded) console.log('This release is already published.')
     if (local && publishedVersion) {
       console.log(`npm release: ${name}@${publishedVersion}`)
-      try {
-        const { syncNpmMirror } = await import('./npm-mirror.mjs')
-        await syncNpmMirror({ packageName: name, version: publishedVersion })
-        console.log(`Ready to install from npmmirror: ${name}@${publishedVersion}`)
-      } catch (error) {
-        throw new Error(`npm release exists. Retry synchronization with npm run release:sync -- ${publishedVersion}. ${error.message}`)
+      if (sync) {
+        try {
+          const { syncNpmMirror } = await import('./npm-mirror.mjs')
+          await syncNpmMirror({ packageName: name, version: publishedVersion })
+          console.log(`Ready to install from npmmirror: ${name}@${publishedVersion}`)
+        } catch (error) {
+          throw new Error(`npm release exists. Retry synchronization with npm run release:sync -- ${publishedVersion}. ${error.message}`)
+        }
       }
     }
   } else if (mode === '--sync') {

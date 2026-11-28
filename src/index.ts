@@ -36,7 +36,7 @@ export const Config = Schema.object({
   appSecret: Schema.string().role('secret').default(''),
   allowOpenIds: Schema.string().default('').volatile(),
   domain: Schema.union([Schema.const('feishu'), Schema.const('lark')]).default('feishu').volatile(),
-  logLevel: Schema.union([Schema.const('INFO'), Schema.const('DEBUG')]).default('INFO').volatile(),
+  logLevel: Schema.union([Schema.const('WARN'), Schema.const('INFO'), Schema.const('DEBUG')]).default('INFO').volatile(),
   ackEmoji: Schema.string().default('Get').volatile(),
   reactionEmoji: Schema.string().default('OnIt').volatile(),
   doneEmoji: Schema.string().default('Done').volatile(),

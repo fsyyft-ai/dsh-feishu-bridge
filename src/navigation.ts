@@ -34,6 +34,8 @@ export interface NavigationMenu<Item extends NavigationItem = NavigationItem> {
   page: number
   expires: number
   cardId?: string
+  workspaceCard?: { id: string; sequence: number }
+  confirmation?: { title: string; consumed: boolean; buttonsDisabled: boolean }
   workspaceId?: string
   chatType?: 'p2p' | 'group'
   requestId?: string
@@ -53,7 +55,7 @@ export function createNavigation<Item extends NavigationItem = NavigationItem>({
       const menu: NavigationMenu<Item> = {
         token, owner: event.openId, chatId: event.chatId, triggerId: event.messageId,
         kind, items, page: Math.max(0, Math.min(page, lastPage)),
-        expires: previous?.expires ?? now() + ttl, cardId: previous?.cardId,
+        expires: previous?.expires ?? now() + ttl, cardId: previous?.cardId, workspaceCard: previous?.workspaceCard,
       }
       menus.set(token, menu)
       for (const key of menus.keys()) {
@@ -62,9 +64,15 @@ export function createNavigation<Item extends NavigationItem = NavigationItem>({
       }
       return menu
     },
-    confirmWorkspace(menu: NavigationMenu<Item>) {
-      if (menus.get(menu.token) !== menu) return undefined
-      const replacement: NavigationMenu<Item> = { ...menu, kind: 'workspace-confirmation', items: [], expires: now() + ttl }
+    isCurrent(menu: NavigationMenu<Item>) {
+      return menus.get(menu.token) === menu
+    },
+    confirmWorkspace(menu: NavigationMenu<Item>, workspace: NavigationItem) {
+      if (menus.get(menu.token) !== menu) return
+      const replacement: NavigationMenu<Item> = {
+        ...menu, kind: 'workspace-confirmation', items: [], expires: now() + ttl, workspaceId: workspace.id, fromHelp: false,
+        confirmation: { title: workspace.title, consumed: false, buttonsDisabled: false },
+      }
       menus.set(menu.token, replacement)
       return replacement
     },
@@ -150,7 +158,7 @@ type CardColumn = {
 type CardElement = CardTextBlock | { tag: 'action'; actions: CardButton[] } | { tag: 'note'; elements: CardText[] }
   | { tag: 'column_set'; flex_mode: 'none'; columns: CardColumn[]; background_style?: 'grey' }
 
-const plain = (content: string): CardText => ({ tag: 'plain_text', content })
+const plain = (content: string) => ({ tag: 'plain_text' as const, content })
 const div = (content: string, tag: CardText['tag'] = 'plain_text'): CardTextBlock => ({ tag: 'div', text: { tag, content } })
 const sessionStatus = (item: NavigationItem): string => item.status || '空闲'
 
@@ -159,16 +167,43 @@ function workspaceDisplayPath(path: string): string {
   return path === prefix || path.startsWith(`${prefix}/`) ? `/data${path.slice(prefix.length)}` : path
 }
 
-export function workspaceConfirmationCard(token: string, text: string) {
-  const columns: CardColumn[] = [{
-    tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
-    elements: [div(text)],
-  }, {
-    tag: 'column', width: 'auto', vertical_align: 'center',
-    elements: [{ tag: 'button', text: plain('重新选择'), value: { token, action: 'reselect' } }],
-  }]
-  const elements: CardElement[] = [{ tag: 'column_set', flex_mode: 'none', columns }]
-  return { config: { enable_text_copy: true, update_multi: true }, elements }
+function card2Button(text: string, value: CardButton['value'], type: 'default' | 'primary' = 'default', disabled = false) {
+  return {
+    tag: 'button' as const, text: plain(text), type, disabled,
+    behaviors: [{ type: 'callback' as const, value }],
+  }
+}
+
+function buttonColumn(button: ReturnType<typeof card2Button>) {
+  return { tag: 'column' as const, width: 'auto' as const, vertical_align: 'center' as const, elements: [button] }
+}
+
+function workspaceNameCode(title: string): string {
+  const name = title.replace(/[\r\n\u2028\u2029]+/g, ' ')
+  if (!name) return ''
+  let fenceLength = 1
+  for (const run of name.matchAll(/`+/g)) fenceLength = Math.max(fenceLength, run[0].length + 1)
+  const fence = '`'.repeat(fenceLength)
+  // The Markdown parser strips one outer space from each side of a padded code span.
+  const pad = name.startsWith('`') || name.endsWith('`') || (name.startsWith(' ') && name.endsWith(' ') && name.trim().length > 0)
+  return pad ? `${fence} ${name} ${fence}` : `${fence}${name}${fence}`
+}
+
+export function workspaceConfirmationCard(token: string, title: string, disabled = false) {
+  const text = `已切换到工作区 ${workspaceNameCode(title)}`
+  const reselect = card2Button('重新选择', { token, action: 'reselect' }, 'default', disabled)
+  const sessions = card2Button('会话管理', { token, action: 'workspace-sessions' }, 'primary', disabled)
+  return {
+    schema: '2.0' as const,
+    config: { update_multi: true, summary: { content: '已切换到工作区' } },
+    body: { elements: [{
+      tag: 'column_set' as const, flex_mode: 'none' as const,
+      columns: [{
+        tag: 'column' as const, width: 'weighted' as const, weight: 1, vertical_align: 'center' as const,
+        elements: [{ tag: 'markdown' as const, content: text }],
+      }, buttonColumn(reselect), buttonColumn(sessions)],
+    }] },
+  }
 }
 
 export function navigationCard(menu: NavigationMenu, current?: string | null, isWatching?: (id: string) => boolean, context: NavigationCardContext = {}) {
@@ -252,5 +287,35 @@ export function navigationCard(menu: NavigationMenu, current?: string | null, is
     config: { wide_screen_mode: true, update_multi: true },
     header: { title: plain(workspaces ? '选择工作区' : '选择会话'), template: 'blue' },
     elements,
+  }
+}
+
+export function workspaceListCard(card: ReturnType<typeof navigationCard>) {
+  const textBlock = (element: CardTextBlock) => element.text.tag === 'lark_md'
+    ? { tag: 'markdown' as const, content: element.text.content }
+    : element
+  const button = (element: CardButton) => card2Button(element.text.content, element.value, element.type)
+  const elements = card.elements.map(element => {
+    switch (element.tag) {
+      case 'div':
+        return textBlock(element)
+      case 'column_set':
+        return { ...element, columns: element.columns.map(column => ({
+          ...column, elements: column.elements.map(item => item.tag === 'button' ? button(item) : textBlock(item)),
+        })) }
+      case 'action':
+        return { tag: 'column_set' as const, flex_mode: 'none' as const, columns: element.actions.map(item => buttonColumn(button(item))) }
+      case 'note':
+        return { tag: 'div' as const, text: {
+          tag: 'plain_text' as const, content: element.elements.map(text => text.content).join('\n'),
+          text_color: 'grey', text_size: 'notation',
+        } }
+    }
+  })
+  return {
+    schema: '2.0' as const,
+    config: { width_mode: 'fill', update_multi: true, summary: { content: card.header.title.content } },
+    header: card.header,
+    body: { elements },
   }
 }
