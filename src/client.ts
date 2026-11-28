@@ -122,7 +122,7 @@
     if (typeof raw !== 'number' && typeof raw !== 'string') return null
     if (!raw) return null
     const date = new Date(raw)
-    return Number.isFinite(date.getTime()) ? date.toISOString() : null
+    return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, -5).replace('T', ' ') : null
   }
 
   function isRecord(value: unknown): value is Record<string, unknown> {

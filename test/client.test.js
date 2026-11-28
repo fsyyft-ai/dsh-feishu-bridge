@@ -432,13 +432,13 @@ test('manual diagnostics use a single same-origin request and display only typed
   await refresh(ui);
   assert.equal(fetches, 1);
   request.resolve({ ok: true, json: async () => ({ ok: true, value: {
-    configured: true, online: false, lastInboundAt: '2026-11-11T08:04:00+08:00', lastOutboundAt: 1000,
+    configured: true, online: false, lastInboundAt: '2026-11-11T07:04:03+08:00', lastOutboundAt: 1999,
     secret: 'do not display remote secret',
   } }) });
   await first;
   const loaded = assertFeedback(ui, 'diagnosticUpdated', 'status');
   assert.deepEqual(diagnostics(loaded), [ui.translate('configured'), ui.translate('offline'),
-    '2026-11-11T00:04:00.000Z', '1970-01-01T00:00:01.000Z']);
+    '2026-11-10 23:04:03', '1970-01-01 00:00:01']);
   assert.ok(!text(loaded).includes('do not display remote secret'));
 
   const check = async (value, expected) => {

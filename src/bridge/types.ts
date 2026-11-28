@@ -24,7 +24,7 @@ export interface ChatTarget {
 export interface ChatBinding extends ChatTarget {
   questionPrevious?: ChatTarget
   workspaces: Array<{ id: string; title: string; path?: string; sessionCount?: number }>
-  sessions: Array<{ id: string; title: string; cwd?: string; updatedAt?: unknown }>
+  sessions: Array<{ id: string; title: string; cwd?: string; updatedAt?: unknown; status?: string }>
 }
 
 export interface WorkspaceSnapshot {

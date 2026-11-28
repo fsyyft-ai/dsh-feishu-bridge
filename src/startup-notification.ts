@@ -9,6 +9,7 @@ import { mkdir, readFile, readlink, rename, rm, writeFile } from 'node:fs/promis
 import { hostname, uptime } from 'node:os'
 import { basename, dirname, resolve, win32 } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { formatDisplayDateTime } from './display-time.js'
 
 /** 同一收件人的发送冷却期。 */
 export const STARTUP_COOLDOWN_MS = 300_000
@@ -25,10 +26,6 @@ const UUID = /^[a-f\d]{32}$/i
 const DESKTOP_NAME = /^(?:DSH(?: NEXT)?|DeepSeek Harness)(?:\.exe|\.appimage)?$/i
 const ELECTRON_ROLE = /(?:^|\s)--type(?:[=\s]|$)/
 const HOST_ENTRY = /(?:^|[\/\\\s"'])app\.asar(?=$|[\/\\\s"'])|(?:^|\s)--expose-internals(?=$|\s)/
-const formatter = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-})
 
 /** 启动通知依赖的实时配置。 */
 export interface StartupNotificationConfig {
@@ -267,7 +264,7 @@ export async function startupFacts(now = Date.now(), {
 
 /** 生成按上海时区显示的双列启动通知。 */
 export function startupCard(facts: StartupFacts, pluginStartedAt: number, version: string): StartupCard {
-  const time = (value: number | undefined) => validTime(value) ? `${formatter.format(value)} (Asia/Shanghai)` : UNKNOWN
+  const time = (value: number | undefined) => validTime(value) ? formatDisplayDateTime(value, 'Asia/Shanghai') : UNKNOWN
   const text = (content: string): PlainText => ({ tag: 'plain_text', content })
   const cell = (content: string): StartupCard['elements'][number]['columns'][number] => ({
     tag: 'column', width: 'weighted', weight: 1, elements: [{ tag: 'div', text: text(content) }],

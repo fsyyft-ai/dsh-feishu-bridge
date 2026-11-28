@@ -68,7 +68,7 @@ test('uses actual package version and pure text, preserving independent process 
   assert.equal(data['插件版本'], '2.3.4-pre.r005')
   assert.equal(data['主机'], '未确认')
   assert.equal(data['DSH 桌面 PID'], '42')
-  assert.match(data['DSH 桌面启动时间'], /1970.*08:00:00.*Asia\/Shanghai/)
+  assert.equal(data['DSH 桌面启动时间'], '1970-01-01 08:00:00')
   assert.equal(data['插件宿主 / 插件 PID'], '15')
   assert.equal(data['插件实例启动时间'], '未确认')
   const unknown = rows(startupCard(fixtureFacts, currentTime, '2.3.4'))

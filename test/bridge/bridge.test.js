@@ -227,14 +227,14 @@ test('group question controls require live opt-in and send only to the subscribe
   await f.bridge.receive(group('disabled', '/watch'));
   assert.match(f.texts('disabled')[0], /当前聊天未启用/);
   await f.bridge.receive(group('nav-off', '/sessions'));
-  assert.doesNotMatch(f.replies('nav-off', 'interactive')[0].request.data.content, /取消关注|"关注"/);
+  assert.doesNotMatch(f.replies('nav-off', 'interactive')[0].request.data.content, /"取关"|"关注"/);
   assert.deepEqual((await f.readState()).questionState.subscriptions, []);
   f.config.groupQuestionNotifications = true;
   await f.bridge.reconfigure();
   await f.bridge.receive(group('nav-on', '/sessions'));
   const { request } = f.replies('nav-on', 'interactive')[0];
   const card = JSON.parse(request.data.content);
-  const buttons = card.elements.flatMap(item => item.actions ?? []).map(item => item.value);
+  const buttons = cardButtons(card);
   const unwatch = buttons.find(item => item.action === 'unwatch' && item.id === 's');
   const menuId = `reply-${f.calls.findIndex(call => call.request === request) + 1}`;
   const click = value => f.bridge.onAction({ openId: 'owner', chatId: 'chat', messageId: menuId, value });
@@ -524,7 +524,11 @@ test('serializes one chat through a failed dispatch and admits the next chat ind
 });
 
 function cardButtons(card) {
-  return card.elements.flatMap(element => element.actions ?? []).map(action => action.value);
+  function values(element) {
+    if (element.tag === 'button') return [element.value];
+    return [...(element.elements ?? []), ...(element.actions ?? []), ...(element.columns ?? [])].flatMap(values);
+  }
+  return values(card);
 }
 
 function menuEvent(fixture, trigger) {
@@ -547,6 +551,10 @@ test('navigation paginates, refreshes in place, and enforces owner, card, chat, 
   const f = await setup(t, { config: { enableFeishuCard: true } });
   f.agent.status = 'running';
   for (let index = 0; index < 7; ++index) f.workspaces.push({ id: `w${index}`, title: `Repo ${index}` });
+  f.workspaces[0].id = '1';
+  await f.bridge.receive(message('other-workspace', '/use empty'));
+  f.workspaces[0].sessionIds.push('1');
+  f.sessions.push({ sessionId: '1', title: 'Numeric session ID', cwd: f.sessions[0].cwd });
   await f.bridge.receive(message('menu', '/workspace'));
   const { buttons, ...event } = menuEvent(f, 'menu');
   const next = buttons.find(button => button.action === 'page');
@@ -563,14 +571,16 @@ test('navigation paginates, refreshes in place, and enforces owner, card, chat, 
   assert.equal((await f.bridge.onAction({ ...event, value: previous })).toast.type, 'success');
   const refreshed = patchedButtons(f);
   assert.equal((await f.bridge.onAction({ ...event, value: refreshed.find(button => button.action === 'refresh') })).toast.type, 'success');
-  assert.equal((await f.bridge.onAction({ ...event, value: refreshed.find(button => button.id === 'w') })).toast.type, 'success');
+  assert.equal((await f.bridge.onAction({ ...event, value: refreshed.find(button => button.id === '1') })).toast.type, 'success');
   const sessionButtons = patchedButtons(f);
-  assert.match(f.calls.findLast(call => call.kind === 'patch').request.data.content, /执行状态：运行中/);
-  const switchButton = sessionButtons.find(button => button.action === 'switch');
+  assert.match(f.calls.findLast(call => call.kind === 'patch').request.data.content, /运行中/);
+  const switchButton = sessionButtons.find(button => button.action === 'switch' && button.id === '1');
+  assert.equal((await f.bridge.onAction({ ...event, value: { ...switchButton, id: 'missing-session' } })).toast.type, 'error');
   assert.equal((await f.bridge.onAction({ ...event, value: switchButton })).toast.type, 'success');
+  assert.equal((await f.readState()).chats.chat.sessionId, '1');
   const newButton = sessionButtons.find(button => button.action === 'new');
   assert.equal((await f.bridge.onAction({ ...event, value: newButton })).toast.type, 'success');
-  assert.deepEqual(f.creations, [{ workspaceId: 'w' }]);
+  assert.deepEqual(f.creations, [{ workspaceId: '1' }]);
   await f.bridge.receive(message('change', '/use empty'));
   assert.equal((await f.bridge.onAction({ ...event, value: switchButton })).toast.content, '菜单已过期或无权操作，请重新发送命令。');
   assert.ok(f.calls.filter(call => call.kind === 'patch').every(call => call.request.path.message_id === event.messageId));
@@ -578,14 +588,108 @@ test('navigation paginates, refreshes in place, and enforces owner, card, chat, 
   assert.equal(await f.bridge.onAction({ ...event, value: switchButton }), undefined);
 });
 
+test('list card positions match the numbered commands after ordering', async t => {
+  const f = await setup(t, {
+    state: { chats: { chat: { workspaceId: 'w', sessionId: 's' } } },
+    config: { enableFeishuCard: true },
+  });
+  f.workspaces.reverse();
+  f.workspaces[1].sessionIds.push('older', 'latest', 'running');
+  f.sessions.push(
+    { sessionId: 'older', title: 'Older item', cwd: f.sessions[0].cwd, updatedAt: 1 },
+    { sessionId: 'latest', title: 'Latest idle', cwd: f.sessions[0].cwd, updatedAt: 200 },
+    { sessionId: 'running', title: 'Running item', cwd: f.sessions[0].cwd, updatedAt: 10 },
+  );
+  const current = f.services.agents.get;
+  f.services.agents.get = id => id === 'running' ? { status: 'running' } : current(id);
+  await f.bridge.receive(message('workspace-order', '/workspaces'));
+  assert.deepEqual((await f.readState()).chats.chat.workspaces.map(item => item.id), ['w', 'empty']);
+  const dm = (id, text) => message(id, text, { chatType: 'p2p' });
+  await f.bridge.receive(dm('session-order', '/sessions'));
+  const card = f.replies('session-order', 'interactive')[0].request.data.content;
+  assert.match(card, /当前工作区.*当前会话.*1\. Session.*2\. Running item.*3\. Latest idle.*4\. Older item/);
+  assert.deepEqual((await f.readState()).chats.chat.sessions.map(item => item.id), ['s', 'running', 'latest', 'older']);
+  await f.bridge.receive(dm('watch-number', '/watch 2'));
+  assert.match(f.texts('watch-number')[0], /已关注：Running item/);
+  await f.bridge.receive(dm('switch-number', '/switch 3'));
+  assert.equal((await f.readState()).chats.chat.sessionId, 'latest');
+  await f.bridge.receive(dm('use-number', '/use 2'));
+  assert.equal((await f.readState()).chats.chat.workspaceId, 'empty');
+});
+
+test('help tabs and read-only shortcuts keep navigation tied to the original caller', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true, groupQuestionNotifications: false } });
+  await f.bridge.receive(message('help-card', '/help', { chatType: 'p2p' }));
+  const { buttons, ...event } = menuEvent(f, 'help-card');
+  const click = value => f.bridge.onAction({ ...event, value });
+  const select = (items, id) => items.find(button => button.id === id);
+  assert.equal((await f.bridge.onAction({ ...event, openId: 'other', value: select(buttons, 'questions') })).toast.type, 'error');
+  assert.equal((await click({ ...select(buttons, 'questions'), id: 'unknown' })).toast.type, 'error');
+  assert.equal((await click({ ...select(buttons, 'workspaces'), id: 'new' })).toast.type, 'error');
+  assert.ok(!buttons.some(button => button.id === 'new'));
+  assert.equal((await click(select(buttons, 'workspaces'))).toast.type, 'success');
+  assert.equal((await click(patchedButtons(f).find(button => button.action === 'help-back'))).toast.type, 'success');
+  assert.equal((await click(patchedButtons(f).find(button => button.action === 'help-open' && button.id === 'sessions'))).toast.type, 'success');
+  assert.equal((await click(patchedButtons(f).find(button => button.action === 'help-back'))).toast.type, 'success');
+  await click(select(patchedButtons(f), 'questions'));
+  const questions = patchedButtons(f);
+  await click(select(questions, 'watching'));
+  assert.match(f.texts(event.messageId).at(-1), /关注的会话/);
+  await click(select(questions, 'pending'));
+  assert.match(f.texts(event.messageId).at(-1), /没有待回答/);
+  await click(select(questions, 'maintenance'));
+  await click(select(patchedButtons(f), 'status'));
+  assert.match(f.texts(event.messageId).at(-1), /排队/);
+  await f.bridge.receive(message('group-help', '/help', { chatType: 'group' }));
+  const { buttons: groupButtons, ...group } = menuEvent(f, 'group-help');
+  await f.bridge.onAction({ ...group, value: select(groupButtons, 'questions') });
+  await f.bridge.onAction({ ...group, value: select(patchedButtons(f), 'pending') });
+  assert.match(f.texts(group.messageId).at(-1), /当前聊天未启用/);
+});
+
+test('a slow help list callback acknowledges the click before updating the card', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('slow-help', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'slow-help');
+  const query = f.gate();
+  f.services.sessionController.list = async () => { await query.wait(); return { items: f.sessions }; };
+  const patch = f.gate();
+  f.hooks.patch = () => patch.wait();
+  const result = f.bridge.onAction({ ...event, value: buttons.find(button => button.action === 'help-open' && button.id === 'sessions') });
+  await query.entered;
+  t.mock.timers.tick(2400);
+  assert.match((await result).toast.content, /正在处理/);
+  query.release();
+  await patch.entered;
+  patch.release();
+});
+
+test('stopping the bridge while a help shortcut loads prevents a late card update', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('help-before-stop', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'help-before-stop');
+  const query = f.gate();
+  f.services.sessionController.list = async () => { await query.wait(); return { items: f.sessions }; };
+  const value = buttons.find(button => button.action === 'help-open' && button.id === 'sessions');
+  const result = f.bridge.onAction({ ...event, value });
+  await query.entered;
+  const stop = f.bridge.stop();
+  query.release();
+  await Promise.all([stop, result]);
+  assert.ok(!f.calls.some(call => call.kind === 'patch'));
+});
+
 test('reports failed navigation or card action and falls back to text', async t => {
   const f = await setup(t, { config: { enableFeishuCard: true } });
   f.hooks.reply = request => {
-    if (request.path.message_id === 'bad-menu' && request.data.msg_type === 'interactive') return { code: 722 };
+    if (request.path.message_id.startsWith('bad-menu') && request.data.msg_type === 'interactive') return { code: 722 };
     return ok({ message_id: `reply-${f.calls.length}` });
   };
   await f.bridge.receive(message('bad-menu', '/workspaces'));
   assert.match(f.texts('bad-menu')[0], /Workspace/);
+  await f.bridge.receive(message('bad-menu-help', '/help'));
+  assert.match(f.texts('bad-menu-help')[0], /\/resend/);
   await f.bridge.receive(message('menu', '/list'));
   const { buttons, ...event } = menuEvent(f, 'menu');
   f.services.sessionController.create = async () => { throw Object.assign(new Error('secret'), { code: 723 }); };
@@ -1047,7 +1151,7 @@ test('uses cached workspace and session query metadata when Host lookups fail', 
   assert.match(f.texts('workspaces')[0], /\/repo\/Cached/);
   assert.match(f.texts('workspaces')[0], /unknown/);
   await f.bridge.receive(message('sessions', '/sessions'));
-  assert.match(f.texts('sessions')[0], /Recovered title.*\n.*260101080000/);
+  assert.match(f.texts('sessions')[0], /Recovered title.*\n.*2026-01-01 08:00:00/);
   queryFailure = true;
   workspaceFailure = true;
   await f.bridge.receive(message('cached', '/list'));
