@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "dsh-feishu-bridge",
+    "description": "用于后续接入飞书的 DeepSeek Harness Host 插件骨架。当前版本尚未实现飞书接入。"
+  }
+}

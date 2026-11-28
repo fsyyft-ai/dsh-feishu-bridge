@@ -100,6 +100,10 @@ out/
 **/*.pb.gw.go
 **/*_mock_test.go
 
+# Node.js 依赖与 npm 打包产物。
+node_modules/
+*.tgz
+
 # Python 相关
 # 虚拟环境
 .venv/

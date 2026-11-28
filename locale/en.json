@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "dsh-feishu-bridge",
+    "description": "Initial DeepSeek Harness Host plugin scaffold for a Feishu bridge. No Feishu integration is available in this release."
+  }
+}
