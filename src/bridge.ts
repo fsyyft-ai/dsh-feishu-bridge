@@ -41,7 +41,6 @@ import {
 import { CompactWaitTimeout, compactTimeoutSeconds, executeWithCommandTimeout } from './command-timeout.js'
 import { createNavigation, navigationCard, formatUpdatedAt, orderNavigationItems, sessionConfirmationCard, workspaceConfirmationCard, workspaceListCard } from './navigation.js'
 import { helpCard, helpText, isHelpGroup } from './help-card.js'
-import type { HelpGroup } from './help-card.js'
 import { createNativeSender } from './native-send.js'
 import { senderContext } from './sender-context.js'
 import { createReactionStates } from './reaction-state.js'
@@ -1465,8 +1464,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
     const client = connection.client
     const generation = navigation.generation
-    // A PUT during the callback can return success while Feishu keeps the old card.
-    if (menu.workspaceCard && acknowledge) {
+    // Feishu can keep the old card if an independent update starts before callback acknowledgement.
+    if (menu.cardId && acknowledge) {
       acknowledge()
       await delay(500)
       if (generation !== navigation.generation) return false
@@ -1522,9 +1521,9 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     return sent
   }
 
-  async function showHelp(event: MenuTrigger, group: HelpGroup = 'sessions', previous?: NavigationMenu, trace?: NavigationTrace) {
-    const menu = issueMenu(event, 'help', [], 0, previous)
-    await sendMenu(event, menu, helpCard(menu.token, group), helpText(), trace)
+  async function showHelp(event: MenuTrigger, trace?: NavigationTrace) {
+    const menu = issueMenu(event, 'help', [], 0)
+    await sendMenu(event, menu, helpCard(menu.token, 'sessions'), helpText(), trace)
   }
 
   async function showNavigation(event: MenuTrigger, kind: 'workspaces' | 'sessions', page = 0, previous?: NavigationMenu, trace?: NavigationTrace, acknowledge?: () => void, delivery?: NavigationReply) {
@@ -1573,12 +1572,15 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       deferred = true
       waiting.resolve({ toast: { type: 'info', content: '正在处理，请稍候。' } })
     }
-    const work = queueChat(event.chatId, () => receiveAction(event, acknowledge, trace))
+    const generation = navigation.generation
+    const work = queueChat(event.chatId, async () => {
+      if (generation === navigation.generation) return receiveAction(event, acknowledge, trace)
+    })
     const timer = setTimeout(acknowledge, 2400)
     try {
       const response = await Promise.race([work, waiting.promise])
       if (deferred) background(work.then(async result => {
-        if (result?.toast.type === 'error') await safeReply(event, result.toast.content)
+        if (result?.toast.type === 'error' && generation === navigation.generation) await safeReply(event, result.toast.content)
       }))
       trace?.('callback-response', { toast: response?.toast.type, deferred })
       return response
@@ -1600,9 +1602,12 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     try {
       const route = questionRoute(trigger)
       if (action === 'help-tab' && menu.kind === 'help' && isHelpGroup(id)) {
-        await showHelp(trigger, id, menu, trace)
+        const sent = await sendMenu(trigger, menu, helpCard(menu.token, id), undefined, trace, acknowledge)
+        if (!sent) {
+          return { toast: { type: 'error', content: '帮助卡切换失败，请重试。' } }
+        }
       } else if (action === 'help-back' && menu.fromHelp) {
-        await showHelp(trigger, 'sessions', undefined, trace)
+        await showHelp(trigger, trace)
       } else if (action === 'help-open' && menu.kind === 'help') {
         if (id === 'workspaces' || id === 'sessions') await showNavigation(trigger, id, 0, menu, trace)
         else if (id === 'status') await safeReply(event, statusText(menu.chatId))

@@ -1181,6 +1181,29 @@ test('help tabs and read-only shortcuts keep navigation tied to the original cal
   const { buttons, ...event } = menuEvent(f, 'help-card');
   const click = value => f.bridge.onAction({ ...event, value });
   const select = (items, id) => items.find(button => button.id === id);
+  const switchTab = async (target, value) => {
+    assert.equal(value.action, 'help-tab');
+    const prior = f.calls.length;
+    const response = await f.bridge.onAction({ ...target, value });
+    assert.deepEqual({ toast: response.toast.type, calls: f.calls.slice(prior).map(call => call.kind) },
+      { toast: 'info', calls: [] }, 'the callback returns an info ACK before the IM PATCH');
+    assert.equal(response.card, undefined);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.calls.length, prior, 'the IM PATCH is delayed after the ACK');
+    await f.bridge.idle();
+    const updates = f.calls.slice(prior);
+    assert.deepEqual(updates.map(call => call.kind), ['patch']);
+    const [{ request }] = updates;
+    assert.equal(request.path.message_id, target.messageId);
+    const card = JSON.parse(request.data.content);
+    assert.equal(card.schema, undefined);
+    assert.equal(card.header.template, 'blue');
+    assert.equal(card.config.update_multi, true);
+    const tabs = cardButtonElements(card).filter(button => button.value.action === 'help-tab');
+    assert.deepEqual(tabs.map(button => button.value.id), ['sessions', 'questions', 'maintenance']);
+    assert.deepEqual(tabs.filter(button => button.type === 'primary').map(button => button.value.id), [value.id]);
+    return cardButtons(card);
+  };
   assert.equal((await f.bridge.onAction({ ...event, openId: 'other', value: select(buttons, 'questions') })).toast.type, 'error');
   assert.equal((await click({ ...select(buttons, 'questions'), id: 'unknown' })).toast.type, 'error');
   assert.equal((await click({ ...select(buttons, 'workspaces'), id: 'new' })).toast.type, 'error');
@@ -1199,9 +1222,7 @@ test('help tabs and read-only shortcuts keep navigation tied to the original cal
   const { buttons: newButtons, ...newHelp } = menuEvent(f, 'help-card', 2);
   assert.notEqual(newButtons[0].token, buttons[0].token);
   const clickNew = value => f.bridge.onAction({ ...newHelp, value });
-  const newPatched = () => patchedButtons(f, newHelp.messageId);
-  assert.equal((await click(select(buttons, 'questions'))).toast.type, 'success');
-  assert.ok(select(patchedButtons(f, event.messageId), 'pending'));
+  assert.ok(select(await switchTab(event, select(buttons, 'questions')), 'pending'));
   assert.equal((await clickNew(newButtons.find(button => button.action === 'help-open' && button.id === 'sessions'))).toast.type, 'success');
   assert.equal(f.replies('help-card', 'interactive').length, 4);
   const sessionList = cardKitMenu(f, 'help-card', 3);
@@ -1215,20 +1236,94 @@ test('help tabs and read-only shortcuts keep navigation tied to the original cal
   assert.deepEqual(cardKitUpdates(f, sessionList.entityId), []);
   const returnedHelp = menuEvent(f, 'help-card', 4);
   assert.notEqual(returnedHelp.buttons[0].token, newButtons[0].token);
-  assert.equal((await clickNew(select(newButtons, 'questions'))).toast.type, 'success');
-  const questions = newPatched();
+  const questions = await switchTab(newHelp, select(newButtons, 'questions'));
   await clickNew(select(questions, 'watching'));
   assert.match(f.texts(newHelp.messageId).at(-1), /关注的会话/);
   await clickNew(select(questions, 'pending'));
   assert.match(f.texts(newHelp.messageId).at(-1), /没有待回答/);
-  await clickNew(select(questions, 'maintenance'));
-  await clickNew(select(newPatched(), 'status'));
+  const maintenance = await switchTab(newHelp, select(questions, 'maintenance'));
+  await clickNew(select(maintenance, 'status'));
   assert.match(f.texts(newHelp.messageId).at(-1), /排队/);
+  const sessions = await switchTab(newHelp, select(maintenance, 'sessions'));
+  assert.ok(sessions.some(button => button.action === 'help-open' && button.id === 'sessions'));
   await f.bridge.receive(message('group-help', '/help', { chatType: 'group' }));
   const { buttons: groupButtons, ...group } = menuEvent(f, 'group-help');
-  await f.bridge.onAction({ ...group, value: select(groupButtons, 'questions') });
-  await f.bridge.onAction({ ...group, value: select(patchedButtons(f, group.messageId), 'pending') });
+  const groupQuestions = await switchTab(group, select(groupButtons, 'questions'));
+  await f.bridge.onAction({ ...group, value: select(groupQuestions, 'pending') });
   assert.match(f.texts(group.messageId).at(-1), /当前聊天未启用/);
+});
+
+test('a failed help tab PATCH replies to the help card and the same button can retry', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('help-tab-retry', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'help-tab-retry');
+  const value = buttons.find(button => button.action === 'help-tab' && button.id === 'questions');
+  const click = () => f.bridge.onAction({ ...event, value });
+  const patches = () => f.calls.filter(call => call.kind === 'patch');
+
+  f.hooks.patch = () => ({ code: 722 });
+  assert.equal((await click()).toast.type, 'info');
+  assert.deepEqual(f.texts(event.messageId), []);
+  await f.bridge.idle();
+  assert.equal(patches().length, 1);
+  assert.deepEqual(f.texts(event.messageId), ['帮助卡切换失败，请重试。']);
+  assert.deepEqual(f.texts('help-tab-retry'), []);
+
+  delete f.hooks.patch;
+  assert.equal((await click()).toast.type, 'info');
+  await f.bridge.idle();
+  assert.deepEqual(patches().map(({ request }) => request.path.message_id), [event.messageId, event.messageId]);
+  assert.ok(patchedButtons(f, event.messageId).some(button => button.action === 'help-open' && button.id === 'pending'));
+  assert.deepEqual(f.texts(event.messageId), ['帮助卡切换失败，请重试。']);
+  assert.equal(f.replies('help-tab-retry', 'interactive').length, 1);
+});
+
+test('stopping after a help tab ACK skips the delayed IM PATCH', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('help-tab-stop', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'help-tab-stop');
+  const value = buttons.find(button => button.action === 'help-tab' && button.id === 'questions');
+  assert.equal((await f.bridge.onAction({ ...event, value })).toast.type, 'info');
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  await f.bridge.stop();
+  await f.bridge.idle();
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  assert.deepEqual(f.texts(event.messageId), []);
+});
+
+test('reconnecting drops queued help clicks and late failure replies from the old connection', async t => {
+  const config = { appId: 'test-app', appSecret: 'first-secret', allowOpenIds: 'owner', enableFeishuCard: true };
+  let connections = 0;
+  const f = await setup(t, {
+    start: false,
+    makeExtras: ({ connection: _unused, ...extras }) => ({
+      ...extras,
+      readConfig: () => config,
+      async connectFeishu() { connections++; return f.newConnection(); },
+    }),
+  });
+  await f.bridge.start();
+  await f.bridge.receive(message('help-reconnect', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'help-reconnect');
+  const click = id => f.bridge.onAction({ ...event, value: buttons.find(button => button.id === id) });
+  const pendingPatch = f.gate();
+  f.hooks.patch = async () => {
+    await pendingPatch.wait();
+    return { code: 722 };
+  };
+  assert.equal((await click('questions')).toast.type, 'info');
+  await pendingPatch.entered;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const queued = click('maintenance');
+  t.mock.timers.tick(2400);
+  assert.equal((await queued).toast.type, 'info');
+  config.appSecret = 'second-secret';
+  await f.bridge.reconfigure();
+  assert.equal(connections, 2);
+  pendingPatch.release();
+  await f.bridge.idle();
+  assert.deepEqual(f.calls.filter(call => call.kind === 'patch').map(call => call.request.path.message_id), [event.messageId]);
+  assert.deepEqual(f.texts(event.messageId), []);
 });
 
 test('skips an interactive workspace list while the transport is unavailable', async t => {
