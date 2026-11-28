@@ -84,12 +84,15 @@ function connectionOptions(sdk, more = {}) {
 test('connect dispatches normalized callbacks, exposes SDK status, and filters replaced connections', async () => {
   const fixture = fakeSdk()
   const actions = [], messages = [], notices = [], logs = []
-  const toast = { toast: { type: 'success', content: '已更新' } }
+  const response = {
+    toast: { type: 'success', content: '已更新' },
+    card: { type: 'raw', data: { elements: [{ tag: 'div', text: { tag: 'plain_text', content: '已切换到工作区 Example' } }] } },
+  }
   const first = await connectFeishu(connectionOptions(fixture.sdk, {
     domain: 'lark', log: { info: text => logs.push(text), error: text => logs.push(text) },
     onMessage: event => { if (event.messageId === 'fail') throw new Error('message error'); messages.push(event) },
     onNotice: event => { if (event.chatId === 'fail') throw 'notice error'; notices.push(event) },
-    onAction: event => { if (event.openId === 'fail') throw new Error('action error'); actions.push(event); return toast },
+    onAction: event => { if (event.openId === 'fail') throw new Error('action error'); actions.push(event); return response },
   }))
   const socket = fixture.sockets[0]
   try {
@@ -105,7 +108,7 @@ test('connect dispatches normalized callbacks, exposes SDK status, and filters r
     await events[eventNames.message]({ event: { message: { message_id: 'message', content: '{"text":"body"}' } } })
     await events[eventNames.added]({ operator_id: { open_id: 'operator' } })
     await events[eventNames.entered]({ chat_id: 'chat' })
-    assert.deepEqual(await events[eventNames.action]({ operator: { open_id: 'real' } }), toast)
+    assert.deepEqual(await events[eventNames.action]({ operator: { open_id: 'real' } }), response)
     assert.equal(messages[0].content.text, 'body')
     assert.deepEqual(notices.map(notice => notice.kind), ['bot-added', 'p2p-entered'])
     assert.equal(actions[0].openId, 'real')

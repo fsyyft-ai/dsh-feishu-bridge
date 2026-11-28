@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto'
 import { formatDisplayDateTime } from './display-time.js'
 
-export type NavigationKind = 'workspaces' | 'sessions' | 'replay' | 'help'
+export type NavigationKind = 'workspaces' | 'workspace-confirmation' | 'sessions' | 'replay' | 'help'
 
 export interface NavigationItem {
   id: string
@@ -61,6 +61,12 @@ export function createNavigation<Item extends NavigationItem = NavigationItem>({
         menus.delete(key)
       }
       return menu
+    },
+    confirmWorkspace(menu: NavigationMenu<Item>) {
+      if (menus.get(menu.token) !== menu) return undefined
+      const replacement: NavigationMenu<Item> = { ...menu, kind: 'workspace-confirmation', items: [], expires: now() + ttl }
+      menus.set(menu.token, replacement)
+      return replacement
     },
     bind(menu: NavigationMenu<Item>, cardId: string | undefined) {
       menu.cardId = cardId
@@ -148,6 +154,23 @@ const plain = (content: string): CardText => ({ tag: 'plain_text', content })
 const div = (content: string, tag: CardText['tag'] = 'plain_text'): CardTextBlock => ({ tag: 'div', text: { tag, content } })
 const sessionStatus = (item: NavigationItem): string => item.status || '空闲'
 
+function workspaceDisplayPath(path: string): string {
+  const prefix = '/System/Volumes/Data/data'
+  return path === prefix || path.startsWith(`${prefix}/`) ? `/data${path.slice(prefix.length)}` : path
+}
+
+export function workspaceConfirmationCard(token: string, text: string) {
+  const columns: CardColumn[] = [{
+    tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
+    elements: [div(text)],
+  }, {
+    tag: 'column', width: 'auto', vertical_align: 'center',
+    elements: [{ tag: 'button', text: plain('重新选择'), value: { token, action: 'reselect' } }],
+  }]
+  const elements: CardElement[] = [{ tag: 'column_set', flex_mode: 'none', columns }]
+  return { config: { enable_text_copy: true, update_multi: true }, elements }
+}
+
 export function navigationCard(menu: NavigationMenu, current?: string | null, isWatching?: (id: string) => boolean, context: NavigationCardContext = {}) {
   const button = (text: string, action: string, extra: { id?: string; page?: number } = {}): CardButton => ({
     tag: 'button', text: plain(text), value: { token: menu.token, action, ...extra },
@@ -173,14 +196,19 @@ export function navigationCard(menu: NavigationMenu, current?: string | null, is
       if (item.status) details.push(`执行状态：${item.status}`)
     }
     const location = item.path || item.cwd
-    if (location) details.push(location)
+    if (location) details.push(workspaces ? workspaceDisplayPath(location) : location)
     let title = `**${index + 1}. ${escapeMarkdown(item.title)}**`
     if (selected) title = sessions ? `<font color="blue">当前会话</font>：${title}` : `${title} · <font color="blue">当前</font>`
     const columns: CardColumn[] = [{
       tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
       elements: [div(title, 'lark_md')],
     }]
-    if (details.length) columns[0].elements.push(div(details.join('\n')))
+    if (details.length) {
+      const text = details.join('\n')
+      columns[0].elements.push(workspaces
+        ? div(text.split(/\r\n|[\r\n]/).map(line => `<font color="grey">${escapeMarkdown(line)}</font>`).join('\n'), 'lark_md')
+        : div(text))
+    }
     const actions: CardButton[] = []
     if (!selected) actions.push({ ...button(workspaces ? '进入' : '切换', workspaces ? 'use' : 'switch', { id: item.id }), type: 'primary' })
     if (sessions && isWatching) {

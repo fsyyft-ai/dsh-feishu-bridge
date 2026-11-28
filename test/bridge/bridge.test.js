@@ -776,32 +776,52 @@ test('navigation paginates, refreshes in place, and enforces owner, card, chat, 
   assert.equal((await f.bridge.onAction({ ...event, value: previous })).toast.type, 'success');
   const refreshed = patchedButtons(f);
   assert.equal((await f.bridge.onAction({ ...event, value: refreshed.find(button => button.action === 'refresh') })).toast.type, 'success');
-  assert.equal((await f.bridge.onAction({ ...event, value: refreshed.find(button => button.id === '1') })).toast.type, 'success');
-  const sessionButtons = patchedButtons(f);
-  assert.match(f.calls.findLast(call => call.kind === 'patch').request.data.content, /运行中/);
+  const enter = refreshed.find(button => button.id === '1');
+  assert.equal((await f.bridge.onAction({ ...event, value: { ...enter, id: 'missing' } })).toast.type, 'error');
+  const selection = await f.bridge.onAction({ ...event, value: enter });
+  assert.equal(selection.toast.type, 'success');
+  assert.equal(selection.card.type, 'raw');
+  assert.equal(selection.card.data.header, undefined);
+  assert.equal(selection.card.data.config.enable_text_copy, true);
+  const [result, controls] = selection.card.data.elements[0].columns;
+  assert.equal(result.elements[0].text.content, '已切换到工作区 Workspace');
+  assert.equal(controls.elements[0].text.content, '重新选择');
+  const [reselect] = cardButtons(selection.card.data);
+  assert.equal((await f.readState()).chats.chat.workspaceId, '1');
+  assert.equal((await f.bridge.onAction({ ...event, value: enter })).toast.type, 'error');
+  assert.equal((await f.bridge.onAction({ ...event, openId: 'other', value: reselect })).toast.type, 'error');
+  assert.equal(f.calls.filter(call => call.kind === 'patch').length, 3);
+  for (let index = 0; index < 2; index++) {
+    assert.equal((await f.bridge.onAction({ ...event, value: reselect })).toast.type, 'success');
+  }
+  const lists = f.replies(event.messageId, 'interactive');
+  assert.equal(lists.length, 2);
+  assert.match(lists[1].request.data.content, /当前工作区.*Workspace.*当前/);
+  assert.notEqual(cardButtons(JSON.parse(lists[0].request.data.content))[0].token, cardButtons(JSON.parse(lists[1].request.data.content))[0].token);
+  assert.equal(f.calls.filter(call => call.kind === 'patch').length, 3);
+  await f.bridge.receive(message('sessions-menu', '/sessions'));
+  const { buttons: sessionButtons, ...sessionEvent } = menuEvent(f, 'sessions-menu');
+  assert.match(f.replies('sessions-menu', 'interactive')[0].request.data.content, /运行中/);
   const switchButton = sessionButtons.find(button => button.action === 'switch' && button.id === '1');
-  assert.equal((await f.bridge.onAction({ ...event, value: { ...switchButton, id: 'missing-session' } })).toast.type, 'error');
-  assert.equal((await f.bridge.onAction({ ...event, value: switchButton })).toast.type, 'success');
+  assert.equal((await f.bridge.onAction({ ...sessionEvent, value: { ...switchButton, id: 'missing-session' } })).toast.type, 'error');
+  assert.equal((await f.bridge.onAction({ ...sessionEvent, value: switchButton })).toast.type, 'success');
   assert.equal((await f.readState()).chats.chat.sessionId, '1');
   const newButton = sessionButtons.find(button => button.action === 'new');
-  assert.equal((await f.bridge.onAction({ ...event, value: newButton })).toast.type, 'success');
+  assert.equal((await f.bridge.onAction({ ...sessionEvent, value: newButton })).toast.type, 'success');
   assert.deepEqual(f.creations, [{ workspaceId: '1' }]);
   await f.bridge.receive(message('change', '/use empty'));
-  assert.equal((await f.bridge.onAction({ ...event, value: switchButton })).toast.content, '菜单已过期或无权操作，请重新发送命令。');
-  assert.ok(f.calls.filter(call => call.kind === 'patch').every(call => call.request.path.message_id === event.messageId));
+  assert.equal((await f.bridge.onAction({ ...sessionEvent, value: switchButton })).toast.content, '菜单已过期或无权操作，请重新发送命令。');
+  assert.equal(f.calls.findLast(call => call.kind === 'patch').request.path.message_id, sessionEvent.messageId);
   await f.bridge.idle();
   const debug = await readFile(join(f.dir, 'debug.log'), 'utf8');
   assert.ok(!debug.includes(refreshed.find(button => button.id === '1').token));
   const entries = debug.trim().split('\n').map(JSON.parse);
-  const received = entries.find(row => row.stage === 'callback-received' && row.action === 'use');
-  const trace = entries.filter(row => row.traceId === received.traceId);
-  assert.deepEqual(trace.map(row => row.stage), ['callback-received', 'callback-accepted', 'workspace-save-start', 'workspace-saved', 'card-send-start', 'card-send-result', 'callback-response']);
+  const saved = entries.find(row => row.stage === 'workspace-saved' && row.action === 'use');
+  const trace = entries.filter(row => row.traceId === saved.traceId);
+  assert.deepEqual(trace.map(row => row.stage), ['callback-received', 'callback-accepted', 'workspace-save-start', 'workspace-saved', 'callback-response']);
   assert.equal(trace[3].workspaceId, '1');
-  assert.equal(trace[4].kind, 'sessions');
-  assert.equal(trace[5].operation, 'patch');
-  assert.equal(trace[5].cardId, event.messageId);
-  assert.equal(trace[5].businessCode, 0);
-  assert.equal(trace[6].toast, 'success');
+  assert.equal(trace[4].toast, 'success');
+  assert.equal(trace[4].card, true);
   await f.bridge.stop();
   assert.equal(await f.bridge.onAction({ ...event, value: switchButton }), undefined);
 });
@@ -864,6 +884,12 @@ test('help tabs and read-only shortcuts keep navigation tied to the original cal
   await f.bridge.onAction({ ...group, value: select(groupButtons, 'questions') });
   await f.bridge.onAction({ ...group, value: select(patchedButtons(f), 'pending') });
   assert.match(f.texts(group.messageId).at(-1), /当前聊天未启用/);
+});
+
+test('skips an interactive workspace list while the transport is unavailable', async t => {
+  const f = await setup(t, { start: false, config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('offline-workspaces', '/workspaces'));
+  assert.equal(f.replies('offline-workspaces', 'interactive').length, 0);
 });
 
 test('a slow help list callback acknowledges the click before updating the card', async t => {
@@ -2276,6 +2302,57 @@ test('shutdown between outbox commit and result delivery preserves a replayable 
   await f.bridge.receive(message('replay', '/resend source'));
   assert.match(f.texts('source')[0], /answer waits for replay/);
   assert.equal(f.prompts.length, 1);
+});
+
+test('updates the original workspace card after a slow selection has acknowledged the click', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
+  await f.bridge.receive(message('workspace-slow', '/workspaces'));
+  const { buttons, ...event } = menuEvent(f, 'workspace-slow');
+  const listing = f.gate();
+  const list = f.services.sessionController.list;
+  f.services.sessionController.list = async () => {
+    await listing.wait();
+    return list();
+  };
+  const enter = buttons.find(button => button.action === 'use' && button.id === 'empty');
+  assert.ok(enter);
+  const result = f.bridge.onAction({ ...event, value: enter });
+  await listing.entered;
+  t.mock.timers.tick(2400);
+  assert.deepEqual((await result).toast, { type: 'info', content: '正在处理，请稍候。' });
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  listing.release();
+  await f.bridge.idle();
+  const patch = f.calls.find(call => call.kind === 'patch');
+  assert.equal(patch.request.path.message_id, event.messageId);
+  assert.match(patch.request.data.content, /已切换到工作区 Empty/);
+  const [button] = patchedButtons(f);
+  assert.equal(button.action, 'reselect');
+  assert.equal((await f.bridge.onAction({ ...event, value: button })).toast.type, 'success');
+  assert.equal(f.replies(event.messageId, 'interactive').length, 1);
+});
+
+test('late workspace refresh preserves the confirmation and reselect honors the card setting', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('workspace-recovery', '/workspaces'));
+  const { buttons, ...event } = menuEvent(f, 'workspace-recovery');
+  const select = buttons.find(button => button.action === 'use' && button.id === 'empty');
+  const selection = await f.bridge.onAction({ ...event, value: select });
+  assert.equal(selection.card.type, 'raw');
+  const [reselect] = cardButtons(selection.card.data);
+  const refresh = buttons.find(button => button.action === 'refresh');
+  assert.equal((await f.bridge.onAction({ ...event, value: refresh })).toast.type, 'success');
+  const [list] = f.replies(event.messageId, 'interactive');
+  assert.match(list.request.data.content, /选择工作区.*当前工作区.*Empty.*当前/);
+  assert.equal((await f.bridge.onAction({ ...event, value: reselect })).toast.type, 'success');
+  f.config.enableFeishuCard = false;
+  assert.equal((await f.bridge.onAction({ ...event, value: reselect })).toast.type, 'success');
+  await f.bridge.receive(message('workspace-text', '/workspaces'));
+  assert.deepEqual(f.texts(event.messageId), f.texts('workspace-text'));
+  assert.equal(f.replies(event.messageId, 'interactive').length, 2);
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  assert.equal((await f.readState()).chats.chat.workspaceId, 'empty');
 });
 
 test('does not refresh navigation after shutdown interrupts workspace selection', async t => {

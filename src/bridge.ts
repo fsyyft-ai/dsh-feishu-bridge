@@ -37,7 +37,7 @@ import {
 } from './feishu.js'
 
 import { CompactWaitTimeout, compactTimeoutSeconds, executeWithCommandTimeout } from './command-timeout.js'
-import { createNavigation, navigationCard, formatUpdatedAt, orderNavigationItems } from './navigation.js'
+import { createNavigation, navigationCard, formatUpdatedAt, orderNavigationItems, workspaceConfirmationCard } from './navigation.js'
 import { helpCard, helpText, isHelpGroup } from './help-card.js'
 import type { HelpGroup } from './help-card.js'
 import { createNativeSender } from './native-send.js'
@@ -621,7 +621,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (liveConfig().logLevel !== 'DEBUG') return undefined
     const traceId = randomUUID()
     const started = performance.now()
-    const knownActions = ['help-tab', 'help-back', 'help-open', 'watch', 'unwatch', 'replay', 'refresh', 'page', 'use', 'switch', 'new']
+    const knownActions = ['help-tab', 'help-back', 'help-open', 'watch', 'unwatch', 'replay', 'refresh', 'page', 'use', 'switch', 'new', 'reselect']
     return (stage: string, details?: Record<string, string | number | boolean | undefined>) => {
       void appendRotated('debug.log', {
         at: new Date().toISOString(), level: 'DEBUG', traceId, source, stage,
@@ -1493,19 +1493,23 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
     const trace = navigationTrace('callback', event.messageId, action)
     trace?.('callback-received')
-    const work = queueChat(event.chatId, () => receiveAction(event, trace))
+    let deferred = false
+    const work = queueChat(event.chatId, () => receiveAction(event, () => deferred, trace))
     let timer: ReturnType<typeof setTimeout> | undefined
     const waiting = new Promise<{ toast: { type: string; content: string } }>(resolve => {
-      timer = setTimeout(() => resolve({ toast: { type: 'info', content: '正在处理，请稍候。' } }), 2400)
+      timer = setTimeout(() => {
+        deferred = true
+        resolve({ toast: { type: 'info', content: '正在处理，请稍候。' } })
+      }, 2400)
     })
     try {
       const response = await Promise.race([work, waiting])
-      trace?.('callback-response', { toast: response?.toast.type, deferred: response?.toast.type === 'info' })
+      trace?.('callback-response', { toast: response?.toast.type, deferred, card: Boolean(response && 'card' in response) })
       return response
     } finally { clearTimeout(timer) }
   }
 
-  async function receiveAction(event: FeishuAction, trace?: NavigationTrace) {
+  async function receiveAction(event: FeishuAction, isDeferred: () => boolean, trace?: NavigationTrace) {
     if (stopped || !connection) return
     const menu = navigation.validate(event, new Set(splitIds(liveConfig().allowOpenIds)))
     if (!menu || (menu.kind === 'sessions' && menu.workspaceId !== ensureChat(menu.chatId).workspaceId)) {
@@ -1542,11 +1546,25 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         autoWatch(trigger)
         await showNavigation(trigger, menu.kind, action === 'page' ? page : menu.page, menu, trace)
       }
-      else if (action === 'use' && menu.kind === 'workspaces' && id !== undefined && menu.items.some(item => item.id === id)) {
+      else if (action === 'use' && menu.kind === 'workspaces') {
+        const workspace = menu.items.find(item => item.id === id)
+        if (!workspace) return { toast: { type: 'error', content: '操作不可用。' } }
         ensureChat(menu.chatId).workspaces = menu.items
-        await useWorkspace(menu.chatId, id, true, trace)
+        await useWorkspace(menu.chatId, workspace.id, true, trace)
+        // Stop and reconnect clear menus while the workspace selection can be awaiting Host data.
+        const confirmation = navigation.confirmWorkspace(menu)
+        if (!confirmation) return
         autoWatch(trigger)
-        await showNavigation(trigger, 'sessions', 0, menu, trace)
+        const text = `已切换到工作区 ${workspace.title.replace(/[\r\n]+/g, ' ')}`
+        const card = workspaceConfirmationCard(confirmation.token, text)
+        if (!isDeferred()) return { toast: { type: 'success', content: '已更新' }, card: { type: 'raw', data: card } }
+        await sendMenu(trigger, confirmation, card, text, trace)
+      } else if (menu.kind === 'workspace-confirmation' && (action === 'reselect' || action === 'refresh')) {
+        // An old list refresh can arrive late. Reply with a new list and keep the confirmation intact.
+        const reply = { ...trigger, messageId: event.messageId }
+        autoWatch(reply)
+        if (liveConfig().enableFeishuCard) await showNavigation(reply, 'workspaces', 0, undefined, trace)
+        else await safeReply(reply, await listWorkspaces(reply.chatId))
       } else if (action === 'switch' && menu.kind === 'sessions' && id !== undefined && menu.items.some(item => item.id === id)) {
         ensureChat(menu.chatId).sessions = menu.items
         await switchSession(menu.chatId, id, true)

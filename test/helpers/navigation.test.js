@@ -44,6 +44,23 @@ test('navigation tokens bind to requester, chat and card, preserve expiry, and e
   assert.ok(createNavigation().issue(event, 'workspaces', []).expires > Date.now())
 })
 
+test('workspace confirmation keeps the card binding and starts a fresh menu lifetime', () => {
+  let time = 100
+  const nav = createNavigation({ now: () => time, ttl: 10 })
+  const menu = nav.issue(event, 'workspaces', [{ id: 'workspace', title: 'Workspace' }])
+  nav.bind(menu, 'card')
+  const action = { ...event, messageId: 'card', value: { token: menu.token } }
+  time = 109
+  assert.equal(nav.validate(action, allowed), menu)
+  time = 111
+  const confirmation = nav.confirmWorkspace(menu)
+  assert.equal(confirmation.expires, 121)
+  assert.equal(nav.validate(action, allowed), confirmation)
+  assert.equal(nav.confirmWorkspace(menu), undefined)
+  time = 121
+  assert.equal(nav.validate(action, allowed), undefined)
+})
+
 test('formatUpdatedAt accepts ISO, Shanghai dates and seconds or milliseconds', () => {
   const ms = Date.parse('2026-12-01T05:06:07Z')
   for (const value of [ms, ms / 1000, String(ms), ` +${ms / 1000}.1 `, '2026-12-01T05:06:07Z', '2026-12-01T13:06:07+08:00']) {
@@ -69,24 +86,27 @@ function assertButtons(buttons, token, expected) {
 
 test('workspace card keeps the current workspace first and numbers the actions in command order', () => {
   const items = [
-    { id: 'b', title: 'B', cwd: '/fallback', status: '空闲' },
-    { id: 'a', title: 'A <&>_*\nnext', path: '/work', sessionCount: 0 },
+    { id: 'b', title: 'B', cwd: '/System/Volumes/Data/data/project', status: '空闲' },
+    { id: 'a', title: 'A <&>_*\nnext', path: '/System/Volumes/Data/data', sessionCount: 0 },
     { id: 'c', title: 'C' },
+    { id: 'd', title: 'D', path: '/System/Volumes/Data/database/<repo>' },
   ]
   const ordered = orderNavigationItems('workspaces', items, 'a')
-  assert.deepEqual(items.map(item => item.id), ['b', 'a', 'c'])
-  assert.deepEqual(ordered.map(item => item.id), ['a', 'b', 'c'])
+  assert.deepEqual(items.map(item => item.id), ['b', 'a', 'c', 'd'])
+  assert.deepEqual(ordered.map(item => item.id), ['a', 'b', 'c', 'd'])
   const workspace = createNavigation().issue(event, 'workspaces', ordered)
   const card = navigationCard(workspace, 'a')
   assert.equal(card.header.title.content, '选择工作区')
   assert.equal(card.config.update_multi, true)
   assert.match(card.elements[0].text.content, /当前工作区.*A &lt;&amp;&gt;\\_\\\* next/)
-  const [current, other, last] = rows(card)
+  const [current, other, last, similarPrefix] = rows(card)
   assert.equal(current.background_style, 'grey')
   assert.match(left(current)[0], /1\. A &lt;&amp;&gt;\\_\\\* next.*当前/)
-  assert.equal(left(current)[1], '0 个会话\n/work')
+  assert.equal(left(current)[1], '<font color="grey">0 个会话</font>\n<font color="grey">/data</font>')
   assert.deepEqual(right(current), [])
-  assert.deepEqual(left(other), ['**2. B**', '执行状态：空闲\n/fallback'])
+  assert.deepEqual(left(other), ['**2. B**', '<font color="grey">执行状态：空闲</font>\n<font color="grey">/data/project</font>'])
+  assert.equal(left(similarPrefix)[1], '<font color="grey">/System/Volumes/Data/database/&lt;repo&gt;</font>')
+  assert.equal(ordered[1].cwd, '/System/Volumes/Data/data/project')
   assert.equal(other.flex_mode, 'none')
   assert.equal(other.columns[0].width, 'weighted')
   assert.equal(other.columns[1].width, 'auto')
