@@ -1,27 +1,17 @@
 # dsh-feishu-bridge
 
-面向飞书桥接的 DeepSeek Harness（DSH）Host 插件。
+面向飞书桥接的 DeepSeek Harness（DSH）插件。`0.0.1` 是初始化版本，可以安装到 DSH，目前尚未接入飞书。
 
-`0.0.1` 是初始化版本，提供 DSH bundle、Host 入口及中英文插件元数据。入口加载时不注册服务或事件，也不连接飞书。
+## 安装
 
-## 本地开发
+需要 DSH `>=0.2.2-rc.5 <0.3.0`。在 DSH 中打开 **插件 → 添加插件**，按需输入以下 npm 安装标识。
 
-使用 Node.js 24 或更新版本和 npm。在仓库根目录执行以下命令。
+| 版本 | 安装标识 |
+| --- | --- |
+| 稳定版 | `@fsyyft-ai/dsh-feishu-bridge` |
+| 预发布版 | `@fsyyft-ai/dsh-feishu-bridge@pre` |
 
-```sh
-npm ci
-npm run typecheck
-npm test
-npm pack
-```
-
-TypeScript 源码位于 `src/`，构建会在 `dist/` 生成 ESM 和类型声明。`npm pack` 会先构建，再生成可分发的 `dsh-feishu-bridge-0.0.1.tgz`。测试会实际打包，并在临时目录离线安装包，检查入口、DSH patch 和导出的资源。
-
-## DSH 兼容性与分发
-
-包清单将 DSH 版本范围声明为 `>=0.2.2-rc.5 <0.3.0`，脚手架依据 `0.2.2-rc.5` 随附的官方插件文档编写。
-
-公共 npm registry 已有同名包。请从 `fsyyft-ai/dsh-feishu-bridge` 仓库获取打包文件，或检出仓库并构建后，在 DSH 插件管理器中选择本地仓库目录。
+安装后，可在已安装插件列表中查看 `dsh-feishu-bridge`。当前版本无需填写飞书凭据。
 
 ## 许可证
 

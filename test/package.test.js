@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 
 const workspace = fileURLToPath(new URL('../', import.meta.url));
-const packageName = 'dsh-feishu-bridge';
+const packageName = '@fsyyft-ai/dsh-feishu-bridge';
+const pluginName = 'dsh-feishu-bridge';
 const publishedFiles = [
   'LICENSE',
   'README.md',
@@ -49,13 +50,15 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
     '--ignore-scripts',
   ], cwd);
 
+  const { version } = JSON.parse(await readFile(join(workspace, 'package.json'), 'utf8'));
+
   // npm test builds before invoking this suite. Pack from outside the workspace
   // so npm writes the tarball to scratch, not into the project.
   const packs = JSON.parse(npm(['pack', workspace, '--json'], scratch));
   assert.equal(packs.length, 1);
   const [packed] = packs;
   assert.equal(packed.name, packageName);
-  assert.equal(packed.version, '0.0.1');
+  assert.equal(packed.version, version);
   assert.deepEqual(packed.files.map(({ path }) => path).sort(), publishedFiles);
 
   const consumer = join(scratch, 'consumer');
@@ -66,22 +69,22 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
   const installed = join(consumer, 'node_modules', packageName);
   const manifest = JSON.parse(await readFile(join(installed, 'package.json'), 'utf8'));
   assert.equal(manifest.name, packageName);
-  assert.equal(manifest.version, '0.0.1');
+  assert.equal(manifest.version, version);
   assert.equal(manifest.license, 'MIT');
   assert.equal(manifest.type, 'module');
   assert.equal(manifest.exports['.'].types, './dist/index.d.ts');
   assert.equal(manifest.exports['.'].default, './dist/index.js');
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml');
   const patch = parse(await readFile(join(installed, manifest.dsh.bundle.patch), 'utf8'));
-  assert.deepEqual(patch, [{ insert: [{ id: packageName, name: packageName, config: {} }] }]);
+  assert.deepEqual(patch, [{ insert: [{ id: pluginName, name: packageName, config: {} }] }]);
 
   const probe = join(consumer, 'probe.mjs');
   await writeFile(probe, String.raw`
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { name, apply } from 'dsh-feishu-bridge';
+import { name, apply } from ${JSON.stringify(packageName)};
 
-assert.equal(name, 'dsh-feishu-bridge');
+assert.equal(name, ${JSON.stringify(pluginName)});
 assert.equal(typeof apply, 'function');
 const untouched = new Proxy({}, {
   get() { assert.fail('The placeholder apply accessed its context'); },
@@ -90,8 +93,8 @@ const untouched = new Proxy({}, {
 assert.equal(apply(untouched), undefined);
 
 function exportedFile(subpath, expectedPath) {
-  const resolved = import.meta.resolve('dsh-feishu-bridge/' + subpath);
-  assert.equal(resolved, new URL('./node_modules/dsh-feishu-bridge/' + expectedPath, import.meta.url).href);
+  const resolved = import.meta.resolve(${JSON.stringify(`${packageName}/`)} + subpath);
+  assert.equal(resolved, new URL(${JSON.stringify(`./node_modules/${packageName}/`)} + expectedPath, import.meta.url).href);
   return readFileSync(new URL(resolved), 'utf8');
 }
 
@@ -107,8 +110,8 @@ assert.match(exportedFile('icon', 'icon.svg'), /<svg(?:\s|>)/i);
 
   const typesProbe = join(consumer, 'probe.mts');
   await writeFile(typesProbe, `
-import { name, apply } from 'dsh-feishu-bridge';
-const pluginName: 'dsh-feishu-bridge' = name;
+import { name, apply } from ${JSON.stringify(packageName)};
+const pluginName: ${JSON.stringify(pluginName)} = name;
 const activate: () => void = apply;
 activate();
 `);

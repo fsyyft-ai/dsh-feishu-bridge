@@ -13,3 +13,7 @@
 ## Python 脚本与依赖
 
 需要编写或执行脚本、管理 Python 环境或依赖时，先阅读 `.agents/rules/python-environment.md`。
+
+## 插件开发、验收与发布
+
+开发、构建、打包、验收 DSH 插件，或处理 CI、npm 发布及发布凭据时，先阅读 `.agents/rules/plugin-development.md`。

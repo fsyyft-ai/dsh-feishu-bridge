@@ -1,5 +1,5 @@
 {
-  "name": "dsh-feishu-bridge",
+  "name": "@fsyyft-ai/dsh-feishu-bridge",
   "version": "0.0.1",
   "description": "A DeepSeek Harness Host plugin scaffold for a Feishu bridge.",
   "license": "MIT",
@@ -38,6 +38,7 @@
     }
   },
   "devDependencies": {
+    "semver": "7.8.6",
     "typescript": "5.9.3",
     "yaml": "2.9.1"
   }

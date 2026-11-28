@@ -1,4 +1,4 @@
 - insert:
     - id: dsh-feishu-bridge
-      name: dsh-feishu-bridge
+      name: '@fsyyft-ai/dsh-feishu-bridge'
       config: {}
