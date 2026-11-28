@@ -43,4 +43,4 @@ Windows 提示缺少创建软链接的权限时，启用 **开发者模式**，�
 
 脚本保留目标正确的软链接。旧工作区中，内容恰好是 `.agents/AGENTS.md` 的 Git 占位文件会转换为软链接。遇到其他普通文件、实体目录、错误链接或不可用的 `.venv` 时，脚本会报告冲突路径并停止。检查该路径，保留所需内容后再重试。
 
-插件的 Node.js 依赖、构建和验收参见 [插件开发规则](../../rules/plugin-development.md)。
+本地 Agent 入口和 `.venv/` 的布局见 [目录规则](../../rules/directory-structure-detail.md)。初始化脚本只准备 Agent 入口和 Python 环境。获取 Git LFS 资源、安装 Node.js 依赖以及构建插件，见 [插件开发规则](../../rules/plugin-development.md)。
