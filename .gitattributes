@@ -1,3 +1,7 @@
+# Copyright (c) 2027 fsyyft-ai
+# Licensed under the MIT License. See the LICENSE file in the project root.
+# SPDX-License-Identifier: MIT
+
 # 配置 Git LFS。
 # git lfs install
 **/*.[pP][dD][fF] filter=lfs diff=lfs merge=lfs -text

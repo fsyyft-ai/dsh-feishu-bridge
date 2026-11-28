@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Copyright (c) 2027 fsyyft-ai
+# Licensed under the MIT License. See the LICENSE file in the project root.
+# SPDX-License-Identifier: MIT
+
 # macOS 和 Linux 共用 Python 初始化实现，入口可以从任意工作目录调用。
 set -euo pipefail
 

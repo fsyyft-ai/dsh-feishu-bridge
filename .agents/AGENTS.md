@@ -1,3 +1,9 @@
+<!--
+Copyright (c) 2027 fsyyft-ai
+Licensed under the MIT License. See the LICENSE file in the project root.
+SPDX-License-Identifier: MIT
+-->
+
 ## 用户偏好
 
 与用户沟通时，先阅读 `.agents/rules/user-preferences.md`。

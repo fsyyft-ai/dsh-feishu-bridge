@@ -1,3 +1,7 @@
+# Copyright (c) 2027 fsyyft-ai
+# Licensed under the MIT License. See the LICENSE file in the project root.
+# SPDX-License-Identifier: MIT
+
 """初始化当前仓库的 Agent 软链接和 Python 虚拟环境。"""
 
 import os

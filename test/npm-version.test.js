@@ -1,3 +1,9 @@
+/*
+ * Copyright (c) 2027 fsyyft-ai
+ * Licensed under the MIT License. See the LICENSE file in the project root.
+ * SPDX-License-Identifier: MIT
+ */
+
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { releaseVersion } from '../.github/scripts/npm-version.mjs'

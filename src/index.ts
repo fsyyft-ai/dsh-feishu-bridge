@@ -1,3 +1,9 @@
+/*
+ * Copyright (c) 2027 fsyyft-ai
+ * Licensed under the MIT License. See the LICENSE file in the project root.
+ * SPDX-License-Identifier: MIT
+ */
+
 /** DSH 飞书桥接插件的 Host 入口。 */
 
 /** DSH 插件标识，与 GitHub 仓库的短名称一致。 */

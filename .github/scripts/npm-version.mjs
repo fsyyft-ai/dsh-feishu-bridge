@@ -1,3 +1,9 @@
+/*
+ * Copyright (c) 2027 fsyyft-ai
+ * Licensed under the MIT License. See the LICENSE file in the project root.
+ * SPDX-License-Identifier: MIT
+ */
+
 /**
  * 根据 Git 引用和 npm 已发布记录决定版本及 dist-tag，并等待新版本的元数据可见。
  * 版本分配可独立测试。仅直接运行脚本时读取 GitHub Actions 环境和远端 registry。

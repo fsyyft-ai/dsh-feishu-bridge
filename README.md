@@ -1,3 +1,9 @@
+<!--
+Copyright (c) 2027 fsyyft-ai
+Licensed under the MIT License. See the LICENSE file in the project root.
+SPDX-License-Identifier: MIT
+-->
+
 # dsh-feishu-bridge
 
 面向飞书桥接的 DeepSeek Harness（DSH）插件。当前版本可以安装到 DSH，目前尚未接入飞书。

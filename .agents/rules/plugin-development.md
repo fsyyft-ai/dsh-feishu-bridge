@@ -1,3 +1,9 @@
+<!--
+Copyright (c) 2027 fsyyft-ai
+Licensed under the MIT License. See the LICENSE file in the project root.
+SPDX-License-Identifier: MIT
+-->
+
 # 插件开发、验收与发布
 
 ## 开发与验收
