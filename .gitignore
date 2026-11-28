@@ -186,5 +186,7 @@ docs/_build/
 .devcontainer/devcontainer.json
 .devcontainer/docker-compose.yml
 
+# 本地 Agent 入口
 .claude
 .dsh
+/AGENTS.md
