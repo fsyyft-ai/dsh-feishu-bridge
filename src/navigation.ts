@@ -34,6 +34,7 @@ export interface NavigationMenu<Item extends NavigationItem = NavigationItem> {
   expires: number
   cardId?: string
   workspaceId?: string
+  chatType?: 'p2p' | 'group'
   requestId?: string
 }
 
@@ -114,7 +115,7 @@ interface NavigationCardElement {
   elements?: { tag: string; content: string }[]
 }
 
-export function navigationCard(menu: NavigationMenu, current?: string | null) {
+export function navigationCard(menu: NavigationMenu, current?: string | null, isWatching?: (id: string) => boolean) {
   const button = (text: string, action: string, extra: { id?: string; page?: number } = {}) => ({
     tag: 'button', text: { tag: 'plain_text', content: text }, value: { token: menu.token, action, ...extra },
   })
@@ -132,10 +133,15 @@ export function navigationCard(menu: NavigationMenu, current?: string | null) {
     const count = item.sessionCount !== undefined ? ` · ${item.sessionCount} 个会话` : ''
     const updated = menu.kind === 'sessions' ? ` · ${formatUpdatedAt(item.updatedAt)}` : ''
     elements.push({ tag: 'div', text: { tag: 'plain_text', content: `${selected ? '▶ ' : ''}${item.title}\n${location}${status}${count}${updated}` } })
-    elements.push({ tag: 'action', actions: [{
+    const actions = [{
       ...button(selected ? '当前选择' : workspaces ? '进入' : '继续', workspaces ? 'use' : 'switch', { id: item.id }),
       type: selected ? 'primary' : 'default',
-    }] })
+    }]
+    if (menu.kind === 'sessions' && isWatching) {
+      const watching = isWatching(item.id)
+      actions.push({ ...button(watching ? '取消关注' : '关注', watching ? 'unwatch' : 'watch', { id: item.id }), type: 'default' })
+    }
+    elements.push({ tag: 'action', actions })
   }
   if (!menu.items.length) elements.push({ tag: 'div', text: { tag: 'plain_text', content: '暂无可用项目。' } })
   const actions = []

@@ -27,6 +27,9 @@ import {
   replyNavigation,
   refreshNavigation,
   getConnectionStatus,
+  sendStartupPrivate,
+  sendQuestionCard,
+  sendQuestionPrivate,
   sniffImageType,
   updateCard,
 } from './feishu.js'
@@ -38,6 +41,9 @@ import { senderContext } from './sender-context.js'
 import { createReactionStates } from './reaction-state.js'
 import { progressVisibleLimit } from './transport/cards.js'
 import { captureReplyFooter, latestReplyUsage } from './reply-footer.js'
+import { createStartupNotification } from './startup-notification.js'
+import { createQuestionHub } from './questions/question-hub.js'
+import type { QuestionAgent, QuestionAnswer, QuestionRequest, QuestionRoute } from './questions/types.js'
 
 import type { FeishuAction, FeishuConnection, FeishuEvent } from './feishu.js'
 import type { NavigationKind, NavigationMenu } from './navigation.js'
@@ -161,6 +167,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   const statePath = extras.statePath ?? storage.statePath
   const log = logger(host)
   let connectedKey = ''
+  let questionAudience = ''
   const chats = new Map<string, ChatBinding>()
   const seen = new Set<string>()
   const outbox = new Map<string, RetainedResult>()
@@ -207,7 +214,47 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     persist: saveState,
   })
 
+  const startupNotice = createStartupNotification({
+    statePath: join(dirname(statePath), 'startup-notifications.json'), version, send: sendStartupPrivate,
+    report: code => log.info(code),
+  })
+  const scheduleStartupNotice = () => startupNotice.schedule(liveConfig, () => connection?.client)
+  const questions = createQuestionHub({
+    allowed: () => new Set(splitIds(liveConfig().allowOpenIds)),
+    groupEnabled: () => liveConfig().groupQuestionNotifications,
+    getAgent: questionAgent,
+    projection: agent => hostService(host, 'sessionProjections', 'snapshot')?.snapshot(agent.session, ['userQuestions'])?.values?.userQuestions,
+    answer: (agent, callId, answer) => hostService(host, 'userQuestions', 'answer')?.answer(agent, callId, answer) === true,
+    metadata: targetMetadata,
+    send: (route, card, uuid) => route.chatType === 'group'
+      ? sendQuestionCard(questionClient(), route.chatId, card, uuid)
+      : sendQuestionPrivate(questionClient(), route.openId, card, uuid),
+    patch: (messageId, card) => refreshNavigation(questionClient(), messageId, card),
+    reply: (event, card) => replyNavigation(questionClient(), event.messageId, card),
+    switchSession: switchToQuestion,
+    persist: saveState,
+    report: code => log.info(code),
+  })
+
+  function questionClient() {
+    if (!connection || stopped) throw new Error('飞书桥接未连接')
+    return connection.client
+  }
+
+  function questionAgent(sessionId: string): QuestionAgent | undefined {
+    const agent = hostService(host, 'agents', 'get')?.get(sessionId)
+    if (agent?.session?.id === sessionId) return agent as QuestionAgent
+  }
+
   return {
+    onQuestion(request: QuestionRequest, next: () => Promise<QuestionAnswer | undefined>) {
+      return connection ? questions.onQuestion(request, next) : next()
+    },
+    onQuestionProjection(session: unknown) {
+      const id = stringValue(record(session)?.id)
+      if (!loaded || !connection || !id) return
+      try { questions.sync(questionAgent(id)) } catch { log.info('QUESTION_PROJECTION_SYNC_FAILED') }
+    },
     nativeSend: nativeSender.send,
     nativeSendStatus: nativeSender.status,
     start,
@@ -223,8 +270,17 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     },
     onAction: handleAction,
     diagnostics: () => ({ ...diagnostic, configured: Boolean(liveConfig().appId && liveConfig().appSecret), credentialsVerified: false, connection: getConnectionStatus(connection).state || 'unknown', online: getConnectionStatus(connection).online === true, pending: pending.size, retainedResults: outbox.size }),
-    idle: async () => { while (tasks.size) await Promise.all([...tasks]); await nativeSender.idle(); await reactionStates.idle(); await writing; await logWriting },
+    idle: async () => { while (tasks.size) await Promise.all([...tasks]); await nativeSender.idle(); await reactionStates.idle(); await questions.idle(); await startupNotice.idle(); await writing; await logWriting },
     receive: handleMessage,
+  }
+
+  function questionAudienceKey(current: LiveConfig) {
+    return JSON.stringify([current.groupQuestionNotifications, splitIds(current.allowOpenIds)])
+  }
+
+  function resumeQuestions(current: LiveConfig) {
+    questionAudience = questionAudienceKey(current)
+    return questions.resume()
   }
 
   async function start() {
@@ -241,12 +297,14 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
     if (!extras.connection) await writeProbe()
     if (stopped) return
+    const current = liveConfig()
     if (extras.connection) {
       connection = extras.connection
+      scheduleStartupNotice()
+      await resumeQuestions(current)
       for (const sessionId of new Set([...pending.values()].map(item => item.sessionId))) submitNext(sessionId)
       return
     }
-    const current = liveConfig()
     if (!current.appId || !current.appSecret) {
       log.info('飞书会话桥未连接：在插件配置里填写 App ID 和 App Secret')
       return
@@ -263,6 +321,9 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       })
       if (stopped) { await connection.stop(); connection = undefined; return }
       connectedKey = credentialKey(current)
+      scheduleStartupNotice()
+      await resumeQuestions(liveConfig())
+      if (stopped) return
       for (const sessionId of new Set([...pending.values()].map(item => item.sessionId))) submitNext(sessionId)
       await writeFile(join(dirname(statePath), 'connection.json'), JSON.stringify({
         at: new Date().toISOString(),
@@ -283,9 +344,13 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   async function reconnect() {
-    if (stopped || extras.connection) return
-    const next = credentialKey(liveConfig())
-    if (connection && next === connectedKey) return
+    if (stopped) return
+    const current = liveConfig()
+    const next = credentialKey(current)
+    if (extras.connection || (connection && next === connectedKey)) {
+      if (questionAudience !== questionAudienceKey(current)) await resumeQuestions(current)
+      return
+    }
     if (connection) {
       stopSending(connection.client)
       for (const item of pending.values()) { if (item.card?.timer) clearTimeout(item.card.timer); item.card = undefined }
@@ -305,6 +370,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       ackEmoji: String(value('ackEmoji') ?? 'Get'), reactionEmoji: String(value('reactionEmoji') ?? 'OnIt'), doneEmoji: String(value('doneEmoji') ?? 'Done'),
       enableFeishuCard: value('enableFeishuCard') !== false, groupReplyAll: value('groupReplyAll') !== false,
       injectSender: value('injectSender') === true,
+      startupNotification: value('startupNotification') !== false,
+      groupQuestionNotifications: value('groupQuestionNotifications') === true,
       progressStyle: value('progressStyle') === 'none' ? 'none' : 'card',
       progressVisibleLimit: progressVisibleLimit(value('progressVisibleLimit')),
       compactTimeoutSeconds: compactTimeoutSeconds(value('compactTimeoutSeconds')),
@@ -313,17 +380,20 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function stop() {
     stopped = true
+    startupNotice.stop()
+    questions.stop()
     footerLifecycle.abort()
     stopSending(connection?.client)
     for (const item of pending.values()) if (item.card?.timer) clearTimeout(item.card.timer)
     navigation.clear()
     reactionStates.stop()
+    if (connection) await connection.stop().catch(() => {})
+    await Promise.allSettled([configuring, ...receiving, ...tasks, nativeSender.idle(), questions.idle(), startupNotice.idle()])
+    await writing.catch(() => {})
     pending.clear()
     live.clear()
     activeOrigins.clear()
     turns.clear()
-    if (connection) await connection.stop().catch(() => {})
-    await Promise.allSettled([configuring, ...receiving, ...tasks, nativeSender.idle()])
     connection = undefined
   }
 
@@ -347,6 +417,24 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     return queueChat(chatId, () => receiveMessage({ ...incoming, messageId, chatId, openId }))
   }
 
+  function questionRoute(event: Pick<MessageRoute, 'chatId' | 'openId'> & { chatType?: string }): QuestionRoute | undefined {
+    const { chatId, openId, chatType } = event
+    if (chatType === 'p2p' || (chatType === 'group' && liveConfig().groupQuestionNotifications)) return { chatId, openId, chatType }
+  }
+
+  function autoWatch(event: Pick<MessageRoute, 'chatId' | 'openId'> & { chatType?: string }) {
+    const route = questionRoute(event)
+    const chat = chats.get(event.chatId)
+    const sessionId = chat?.sessionId
+    if (!route || !sessionId || questions.isWatching(route.chatId, route.openId, sessionId)
+      || questions.isAutoWatchSuppressed(route.chatId, route.openId, sessionId)) return
+    try {
+      questions.watch({ ...route, sessionId, sessionTitle: chat.sessionTitle })
+    } catch {
+      log.info('QUESTION_AUTO_WATCH_FAILED')
+    }
+  }
+
   async function receiveMessage(event: RoutedFeishuEvent) {
     if (stopped) return
     await recordActivity({ kind: 'inbound', type: event.messageType, messageId: event.messageId, stage: 'received' })
@@ -367,6 +455,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     try {
       if (text.startsWith('/')) {
         if (/^\/(workspace|workspaces|ws|sessions|list)(?:\s|$)/i.test(text) && liveConfig().enableFeishuCard) {
+          autoWatch(event)
           await showNavigation(event, /^\/(sessions|list)(?:\s|$)/i.test(text) ? 'sessions' : 'workspaces'); return
         }
         const reply = await command(event, text)
@@ -375,6 +464,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         await safeReply(event, reply)
         return
       }
+      autoWatch(event)
       await deliver(event, text)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -388,15 +478,41 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const [raw, ...rest] = text.trim().split(/\s+/)
     const name = raw.slice(1).toLowerCase()
     const arg = rest.join(' ').trim()
+    if (name === 'watch' || name === 'unwatch' || name === 'watching' || name === 'pending' || name === 'back') {
+      const route = questionRoute(event)
+      if (!route) return '当前聊天未启用待答功能。'
+      const chat = ensureChat(route.chatId)
+      if (name === 'back') {
+        const previous = chat.questionPrevious
+        if (!previous) return '没有可返回的会话。'
+        Object.assign(chat, previous, { questionPrevious: undefined, sessions: [] })
+        await saveState()
+        return `已返回原会话。\n${statusText(route.chatId)}`
+      }
+      if (name === 'pending') return questions.pending({ ...route, messageId: event.messageId })
+      if (name === 'watching') {
+        const entries = questions.watching(route.chatId, route.openId)
+        return ['关注的会话：', ...entries.map(item => item.sessionTitle || item.sessionId)].join('\n')
+      }
+      const target = arg ? pick(chat.sessions, arg) : { id: chat.sessionId, title: chat.sessionTitle }
+      if (!target?.id) return '先选择会话，或发送 /watch <会话列表序号>。'
+      changeWatch(route, name, target.id, target.title)
+      await saveState()
+      return `${name === 'watch' ? '已关注' : '已取消关注'}：${target.title || target.id}。`
+    }
+    if (name === 'use' || name === 'switch' || name === 'new') {
+      const reply = await (name === 'use' ? useWorkspace(event.chatId, arg)
+        : name === 'switch' ? switchSession(event.chatId, arg) : createSession(event.chatId))
+      autoWatch(event)
+      return reply
+    }
+    autoWatch(event)
     if (name === 'help') return helpText()
     if (name === 'workspaces' || name === 'workspace' || name === 'ws') return listWorkspaces(event.chatId)
     if (name === 'resend') { await replay(event, arg); return undefined }
     if (name === 'sessions' || name === 'list') return listSessions(event.chatId)
-    if (name === 'use') return useWorkspace(event.chatId, arg)
-    if (name === 'switch') return switchSession(event.chatId, arg)
     if (name === 'status') return statusText(event.chatId)
     if (name === 'unbind') return unbind(event.chatId)
-    if (name === 'new') return createSession(event.chatId)
     if (name === 'compact') return runSessionCommand(event, text)
     return '命令不可用。发送 /help 查看命令。'
   }
@@ -573,7 +689,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       // Durable dispatched marker is written before invoking the model. A crash
       // here is intentionally not auto-replayed because admission is ambiguous.
       await saveState()
-      if (item.muted || item.generation !== (generations.get(item.sessionId) ?? 0) || pending.get(item.requestId) !== item) return
+      if (stopped || item.muted || item.generation !== (generations.get(item.sessionId) ?? 0) || pending.get(item.requestId) !== item) return
       if (!item.content) throw new Error('排队请求缺少消息内容')
       await prompt(item.sessionId, item.requestId, item.content)
       await recordActivity({ kind: 'admitted', ...item, stage: 'prompt' })
@@ -1079,6 +1195,29 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     return statusText(chatId)
   }
 
+  function changeWatch(route: QuestionRoute, action: 'watch' | 'unwatch', sessionId: string, sessionTitle?: string) {
+    if (action === 'watch') questions.watch({ ...route, sessionId, sessionTitle })
+    else questions.unwatch({ ...route, sessionId })
+  }
+
+  async function switchToQuestion(chatId: string, sessionId: string) {
+    const session = hostService(host, 'agents', 'get')?.get(sessionId)?.session
+    if (!session) throw new Error('原会话未打开')
+    const chat = ensureChat(chatId)
+    if (chat.sessionId === sessionId) return
+    chat.questionPrevious = {
+      sessionId: chat.sessionId, sessionTitle: chat.sessionTitle,
+      workspaceId: chat.workspaceId, workspaceTitle: chat.workspaceTitle,
+    }
+    const workspace = workspaceSnapshot.find(item => item.sessionIds.includes(sessionId))
+      ?? workspaceSnapshot.find(item => samePath(session.cwd, item.path))
+    chat.workspaceId = workspace?.id
+    chat.workspaceTitle = workspace?.title
+    chat.sessions = []
+    bindSession(chat, { id: sessionId, title: session.header?.title || sessionId })
+    await saveState()
+  }
+
   function bindSession(chat: ChatBinding, session: ChatBinding['sessions'][number]) {
     chat.sessionId = session.id
     chat.sessionTitle = session.title
@@ -1158,7 +1297,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     await recordActivity({ kind: 'started' })
   }
 
-  async function showNavigation(event: MessageRoute, kind: NavigationKind, page = 0, previous?: NavigationMenu) {
+  async function showNavigation(event: MessageRoute & { chatType?: string }, kind: NavigationKind, page = 0, previous?: NavigationMenu) {
     if (stopped || !connection) return
     if (kind === 'workspaces') await listWorkspaces(event.chatId)
     else await listSessions(event.chatId)
@@ -1166,7 +1305,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const items = kind === 'workspaces' ? chat.workspaces : chat.sessions.map(item => ({ ...item, status: hostService(host, 'agents', 'get')?.get(item.id)?.status === 'running' ? '运行中' : '空闲' }))
     const menu = navigation.issue(event, kind, items, page, previous?.token)
     menu.workspaceId = chat.workspaceId
-    const card = navigationCard(menu, kind === 'workspaces' ? chat.workspaceId : chat.sessionId)
+    menu.chatType = previous?.chatType ?? (event.chatType === 'p2p' || event.chatType === 'group' ? event.chatType : undefined)
+    const route = questionRoute({ ...event, chatType: menu.chatType })
+    const card = navigationCard(menu, kind === 'workspaces' ? chat.workspaceId : chat.sessionId,
+      route && (id => questions.isWatching(route.chatId, route.openId, id)))
     try {
       if (previous?.cardId) { navigation.bind(menu, previous.cardId); await refreshNavigation(connection.client, previous.cardId, card) }
       else { const response = await replyNavigation(connection.client, event.messageId, card); navigation.bind(menu, response.data?.message_id) }
@@ -1174,6 +1316,16 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   function handleAction(event: FeishuAction) {
+    const action = event.value?.action
+    if (action === 'question-answer' || action === 'question-switch') {
+      const work = questions.action(event).catch(() => {
+        log.info('QUESTION_ACTION_FAILED')
+        return { toast: { type: 'error', content: '待答操作失败，请重试。' } }
+      })
+      receiving.add(work)
+      void work.then(() => receiving.delete(work))
+      return work
+    }
     return queueChat(event.chatId, () => receiveAction(event))
   }
 
@@ -1181,24 +1333,35 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (stopped || !connection) return
     const menu = navigation.validate(event, new Set(splitIds(liveConfig().allowOpenIds)))
     if (!menu || (menu.kind === 'sessions' && menu.workspaceId !== ensureChat(menu.chatId).workspaceId)) return { toast: { type: 'error', content: '菜单已过期或无权操作，请重新发送命令。' } }
-    const trigger = { openId: menu.owner, chatId: menu.chatId, messageId: menu.triggerId }
+    const trigger = { openId: menu.owner, chatId: menu.chatId, messageId: menu.triggerId, chatType: menu.chatType }
     const action = event.value?.action
     const id = stringValue(event.value?.id)
     const page = numberValue(event.value?.page)
     try {
-      if (action === 'replay' && menu.kind === 'replay' && (id === menu.requestId || id === menu.triggerId)) await replay(trigger, id)
-      else if (action === 'page' && page !== undefined && Number.isInteger(page)) await showNavigation(trigger, menu.kind, page, menu)
-      else if (action === 'refresh') await showNavigation(trigger, menu.kind, menu.page, menu)
+      const route = questionRoute(trigger)
+      if ((action === 'watch' || action === 'unwatch') && menu.kind === 'sessions' && route) {
+        const target = menu.items.find(item => item.id === id)
+        if (!target) return { toast: { type: 'error', content: '操作不可用。' } }
+        changeWatch(route, action, target.id, target.title)
+        await showNavigation(trigger, 'sessions', menu.page, menu)
+      } else if (action === 'replay' && menu.kind === 'replay' && (id === menu.requestId || id === menu.triggerId)) await replay(trigger, id)
+      else if (action === 'refresh' || (action === 'page' && page !== undefined && Number.isInteger(page))) {
+        autoWatch(trigger)
+        await showNavigation(trigger, menu.kind, action === 'page' ? page : menu.page, menu)
+      }
       else if (action === 'use' && menu.kind === 'workspaces' && id !== undefined && menu.items.some(item => item.id === id)) {
         ensureChat(menu.chatId).workspaces = menu.items
         await useWorkspace(menu.chatId, id)
+        autoWatch(trigger)
         await showNavigation(trigger, 'sessions', 0, menu)
       } else if (action === 'switch' && menu.kind === 'sessions' && id !== undefined && menu.items.some(item => item.id === id)) {
         ensureChat(menu.chatId).sessions = menu.items
         await switchSession(menu.chatId, id)
+        autoWatch(trigger)
         await showNavigation(trigger, 'sessions', menu.page, menu)
       } else if (action === 'new' && menu.kind === 'sessions') {
         await createSession(menu.chatId)
+        autoWatch(trigger)
         await showNavigation(trigger, 'sessions', 0, menu)
       } else return { toast: { type: 'error', content: '操作不可用。' } }
       return { toast: { type: 'success', content: '已更新' } }
@@ -1209,6 +1372,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     try {
       const parsed: unknown = JSON.parse(await readFile(statePath, 'utf8'))
       const saved = restoreState(parsed)
+      if (saved.questionState !== undefined) questions.restore(saved.questionState)
       for (const { id, binding } of saved.chats) chats.set(id, binding)
       for (const id of saved.seen) seen.add(id)
       for (const row of saved.outbox) outbox.set(row.requestId, row)
@@ -1231,6 +1395,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   function saveState() {
     const body = {
       nativeDeliveries: nativeSender.snapshot(),
+      questionState: questions.snapshot(),
       seen: [...seen], outbox: [...outbox.values()].map(record => ({ ...record, card: cardReference(record.card) })),
       pending: [...pending.values()].map(item => ({ requestId: item.requestId, sessionId: item.sessionId, workspaceId: item.workspaceId, chatId: item.chatId, messageId: item.messageId, openId: item.openId, dispatched: item.dispatched === true, content: item.content, metadata: { hostname: item.progress.hostname, workspace: item.progress.workspace }, config: { ackEmoji: item.config.ackEmoji, reactionEmoji: item.config.reactionEmoji, doneEmoji: item.config.doneEmoji, enableFeishuCard: item.config.enableFeishuCard, progressStyle: item.config.progressStyle } })),
       interrupted: [...interrupted.values()],
@@ -1239,6 +1404,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         workspaceTitle: value.workspaceTitle,
         sessionId: value.sessionId,
         sessionTitle: value.sessionTitle,
+        questionPrevious: value.questionPrevious,
         workspaces: value.workspaces,
         sessions: value.sessions,
       }])),
@@ -1246,7 +1412,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const serialized = JSON.stringify(body, null, 2)
     writing = writing.catch(() => {}).then(async () => {
       await mkdir(dirname(statePath), { recursive: true })
-      await writeFile(statePath + '.tmp', serialized)
+      await writeFile(statePath + '.tmp', serialized, { mode: 0o600 })
       await rename(statePath + '.tmp', statePath)
     })
     return writing
@@ -1274,6 +1440,11 @@ function helpText() {
     '/new  在当前工作区新建会话并绑定',
     '/compact  压缩当前会话历史',
     '/resend [消息ID]  重发未送达的结果，不重跑模型',
+    '/watch [序号]  关注当前会话或列表中的会话',
+    '/unwatch [序号]  取消关注',
+    '/watching  查看关注会话',
+    '/pending  查看当前聊天的待答',
+    '/back  从题卡切换的会话返回',
     '普通文字、图片和文件会排队，不打断正在跑的回合。',
   ].join('\n')
 }
@@ -1283,7 +1454,7 @@ function credentialKey(current: LiveConfig) {
 }
 
 function splitIds(value: string) {
-  return value.split(/[\s,;]+/).map((item) => item.trim()).filter(Boolean)
+  return value.split(/[\s,;，；]+/).filter(Boolean)
 }
 
 function mentioned(event: FeishuEvent) {

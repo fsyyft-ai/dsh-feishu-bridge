@@ -10,14 +10,14 @@ import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Config, SECRET_REF, activateHost, apply, inject, name } from '../dist/index.js';
 
-function harness({ resolve = async () => undefined, ...bridgeOverrides } = {}) {
+function harness({ resolve = async () => undefined, projections, ...bridgeOverrides } = {}) {
   const events = new Map();
   const calls = [];
   const effects = [];
   let statusRoute;
   let bridgeOptions;
   const context = {
-    get() { return undefined; },
+    get(service) { return service === 'sessionProjections' ? projections : undefined; },
     credentials: { resolve },
     tools: {
       register(tool) {
@@ -35,7 +35,7 @@ function harness({ resolve = async () => undefined, ...bridgeOverrides } = {}) {
     },
     effect(setup, label) { effects.push([label, setup()]); },
     on(event, handler, options) {
-      assert.deepEqual(options, { global: true });
+      assert.deepEqual(options, event === 'user-questions/request' ? { global: true, prepend: true } : { global: true });
       events.set(event, handler);
       return () => calls.push(['dispose', event]);
     },
@@ -49,6 +49,8 @@ function harness({ resolve = async () => undefined, ...bridgeOverrides } = {}) {
     onClaimed(...args) { calls.push(['claimed', ...args]); },
     onStream(payload) { calls.push(['stream', payload]); },
     onEvent(...args) { calls.push(['event', ...args]); },
+    onQuestion(request, next) { calls.push(['question', request]); return next(); },
+    onQuestionProjection(session) { calls.push(['projection', session]); },
     diagnostics() { return { version: bridgeOptions.version, online: true }; },
     ...bridgeOverrides,
   };
@@ -119,6 +121,29 @@ test('host exposes diagnostics, forwards events, reloads changed settings and cl
   assert.deepEqual(runtime.calls.filter(([event]) => event === 'dispose').map(([, event]) => event).sort(), [...runtime.events.keys()].sort());
   assert.ok(runtime.calls.some(([event]) => event === 'stop'));
   for (const [, dispose] of runtime.effects) dispose();
+});
+
+test('host delegates question waterfall and follows question projections until shutdown', async () => {
+  let projection;
+  let disposed = false;
+  const runtime = harness({ projections: { onChanged(listener) {
+    projection = listener;
+    return () => { disposed = true; };
+  } } });
+  const stop = activateHost(runtime.context, {}, runtime.makeBridge);
+  const session = { id: 'a' };
+  const request = { agent: { session }, questions: [] };
+  const answer = { answers: [] };
+  assert.equal(await runtime.events.get('user-questions/request')(request, async () => answer), answer);
+  runtime.events.get('agent/created')({ session });
+  projection(session, 'ignored');
+  projection(session, 'userQuestions');
+  assert.deepEqual(runtime.calls.filter(([event]) => event === 'projection' || event === 'question'),
+    [['question', request], ['projection', session], ['projection', session]]);
+  assert.equal(Config({}).startupNotification.get(), true);
+  assert.equal(Config({}).groupQuestionNotifications.get(), false);
+  await stop();
+  assert.equal(disposed, true);
 });
 
 test('shutdown while credentials are loading cancels deferred startup and reloads', async () => {

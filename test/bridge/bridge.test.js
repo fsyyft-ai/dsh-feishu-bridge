@@ -51,6 +51,7 @@ async function setup(t, {
     client: {
       im: {
         message: {
+          create: transport('createMessage', () => ({ message_id: `created-${calls.length}` })),
           reply: transport('reply', () => ({ message_id: `reply-${calls.length}` })),
           patch: transport('patch'),
         },
@@ -148,6 +149,238 @@ function manualGate() {
     },
   };
 }
+
+function questionAction(record, action = 'question-answer', value = {}) {
+  return {
+    chatId: record.chatId, openId: record.openId, messageId: record.messageId,
+    value: { token: record.token, action }, formValue: { q0_choice: '0' }, ...value,
+  };
+}
+
+const ask = (agent, callId) => ({ agent, wait: { callId }, questions: [
+  { id: 'q', question: '确认执行？', options: [{ label: '确认' }] },
+] });
+const questionAnswer = { answers: [{ id: 'q', selected: ['确认'] }] };
+
+function questionSessions(fixture) {
+  const second = { session: { id: 't', cwd: '/other', header: { title: 'Second' } } };
+  fixture.sessions.push({ sessionId: 't', title: 'Second', cwd: fixture.sessions[0].cwd });
+  fixture.workspaces[0].sessionIds.push('t');
+  fixture.services.agents.get = id => ({ s: fixture.agent, t: second })[id];
+  return second;
+}
+
+test('watches private chats on interaction, isolates card actions and persists manual opt-out', async t => {
+  const f = await setup(t, { config: { startupNotification: false } });
+  const dm = (id, text) => message(id, text, { chatType: 'p2p', openId: 'ou_owner' });
+  f.config.allowOpenIds += '；ou_owner';
+  const second = questionSessions(f);
+  await f.bridge.receive(dm('status', '/status'));
+  assert.deepEqual((await f.readState()).questionState.subscriptions.map(item => item.sessionId), ['s']);
+  const watched = f.bridge.onQuestion(ask(f.agent, 'first'), () => new Promise(() => {}));
+  await new Promise(setImmediate);
+  await f.bridge.idle();
+  const [first] = (await f.readState()).questionState.records;
+  const delivery = f.calls.find(call => call.kind === 'createMessage');
+  assert.deepEqual(delivery.request.params, { receive_id_type: 'open_id' });
+  assert.equal(delivery.request.data.receive_id, 'ou_owner');
+  assert.equal((await f.bridge.onAction(questionAction(first, 'question-answer', { openId: 'other' }))).toast.type, 'error');
+  await f.bridge.receive(dm('pending', '/pending'));
+  assert.match(f.texts('pending')[0], /待回答：1/);
+  assert.equal((await f.bridge.onAction(questionAction(first))).toast.type, 'success');
+  assert.deepEqual(await watched, questionAnswer);
+  assert.equal((await f.bridge.onAction(questionAction(first))).toast.type, 'error');
+  await f.bridge.receive(dm('unwatch', '/unwatch'));
+  await f.bridge.stop();
+  await f.startBridge().start();
+  await f.bridge.receive(dm('status-again', '/status'));
+  assert.deepEqual((await f.readState()).questionState.subscriptions, []);
+  assert.equal(await f.bridge.onQuestion(ask(f.agent, 'ignored'), async () => questionAnswer), questionAnswer);
+  await f.bridge.receive(dm('sessions', '/sessions'));
+  await f.bridge.receive(dm('watch-second', '/watch 2'));
+  await f.bridge.receive(dm('watching', '/watching'));
+  assert.match(f.texts('watching')[0], /Second/);
+  const desktop = Promise.withResolvers();
+  f.workspaces[0].sessionIds.pop();
+  delete second.session.header;
+  const waiting = f.bridge.onQuestion(ask(second, 'second'), () => desktop.promise);
+  await new Promise(setImmediate);
+  await f.bridge.idle();
+  const record = (await f.readState()).questionState.records.find(item => item.callId === 'second');
+  assert.equal((await f.bridge.onAction(questionAction(record, 'question-switch'))).toast.type, 'success');
+  assert.equal((await f.bridge.onAction(questionAction(record, 'question-switch'))).toast.type, 'success');
+  assert.equal((await f.readState()).chats.chat.sessionId, 't');
+  await f.bridge.stop();
+  desktop.resolve(questionAnswer);
+  assert.deepEqual(await waiting, questionAnswer);
+  await f.startBridge().start();
+  await f.bridge.receive(dm('back', '/back'));
+  assert.equal((await f.readState()).chats.chat.sessionId, 's');
+  await f.bridge.receive(dm('back-again', '/back'));
+  assert.match(f.texts('back-again')[0], /没有可返回/);
+});
+
+test('group question controls require live opt-in and send only to the subscribed group', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const group = (id, text) => message(id, text, { chatType: 'group' });
+  questionSessions(f);
+  await f.bridge.receive(group('disabled', '/watch'));
+  assert.match(f.texts('disabled')[0], /当前聊天未启用/);
+  await f.bridge.receive(group('nav-off', '/sessions'));
+  assert.doesNotMatch(f.replies('nav-off', 'interactive')[0].request.data.content, /取消关注|"关注"/);
+  assert.deepEqual((await f.readState()).questionState.subscriptions, []);
+  f.config.groupQuestionNotifications = true;
+  await f.bridge.reconfigure();
+  await f.bridge.receive(group('nav-on', '/sessions'));
+  const { request } = f.replies('nav-on', 'interactive')[0];
+  const card = JSON.parse(request.data.content);
+  const buttons = card.elements.flatMap(item => item.actions ?? []).map(item => item.value);
+  const unwatch = buttons.find(item => item.action === 'unwatch' && item.id === 's');
+  const menuId = `reply-${f.calls.findIndex(call => call.request === request) + 1}`;
+  const click = value => f.bridge.onAction({ openId: 'owner', chatId: 'chat', messageId: menuId, value });
+  assert.equal((await click({ ...unwatch, id: 'missing' })).toast.type, 'error');
+  assert.equal((await click(unwatch)).toast.type, 'success');
+  const watch = { ...unwatch, action: 'watch' };
+  assert.equal((await click(watch)).toast.type, 'success');
+  const desktop = Promise.withResolvers();
+  const waiting = f.bridge.onQuestion(ask(f.agent, 'group-call'), () => desktop.promise);
+  await new Promise(setImmediate);
+  await f.bridge.idle();
+  const delivery = f.calls.find(call => call.kind === 'createMessage');
+  assert.deepEqual(delivery.request.params, { receive_id_type: 'chat_id' });
+  assert.equal(delivery.request.data.receive_id, 'chat');
+  const [record] = (await f.readState()).questionState.records;
+  f.config.groupQuestionNotifications = false;
+  await f.bridge.reconfigure();
+  assert.equal((await f.bridge.onAction(questionAction(record))).toast.type, 'error');
+  assert.equal((await click(watch)).toast.type, 'error');
+  const questionUpdates = () => f.calls.filter(call => call.kind === 'patch' && call.request.path.message_id === record.messageId);
+  desktop.resolve(questionAnswer);
+  assert.deepEqual(await waiting, questionAnswer);
+  await f.bridge.idle();
+  assert.equal(questionUpdates().length, 0);
+  f.config.groupQuestionNotifications = true;
+  await f.bridge.reconfigure();
+  assert.match(questionUpdates()[0].request.data.content, /已回答/);
+});
+
+test('syncs continued DSH questions and closes their cards only after Host settlement', async t => {
+  const f = await setup(t, { config: { allowOpenIds: 'ou_owner', startupNotification: false } });
+  const dm = (id, text, chatId = 'chat') => message(id, text, { chatType: 'p2p', openId: 'ou_owner', chatId });
+  await f.bridge.receive(dm('watch-missing', '/watch', 'unbound'));
+  assert.match(f.texts('watch-missing')[0], /先选择会话/);
+  f.services.sessionProjections = { snapshot() { throw new Error('temporary projection error'); } };
+  await f.bridge.receive(dm('status', '/status'));
+  assert.ok(f.log.some(entry => entry.text.endsWith('QUESTION_AUTO_WATCH_FAILED')));
+  await f.bridge.receive(dm('watching', '/watching'));
+  assert.match(f.texts('watching')[0], /\ns$/);
+  const requests = [];
+  const continued = { ...ask(f.agent, 'resumed'), callId: 'resumed', state: 'continued' };
+  let snapshot;
+  f.services.sessionProjections = { snapshot(session, keys) {
+    assert.equal(session, f.agent.session);
+    assert.deepEqual(keys, ['userQuestions']);
+    if (snapshot instanceof Error) throw snapshot;
+    return snapshot;
+  } };
+  f.services.userQuestions = { answer(...args) { requests.push(args); return true; } };
+  f.bridge.onQuestionProjection({});
+  f.bridge.onQuestionProjection(f.agent.session);
+  snapshot = {};
+  f.bridge.onQuestionProjection(f.agent.session);
+  snapshot = new Error('projection unavailable');
+  f.bridge.onQuestionProjection(f.agent.session);
+  assert.ok(f.log.some(entry => entry.text.endsWith('QUESTION_PROJECTION_SYNC_FAILED')));
+  snapshot = { values: { userQuestions: { active: [continued] } } };
+  f.bridge.onQuestionProjection(f.agent.session);
+  await f.bridge.idle();
+  const saved = async () => (await f.readState()).questionState.records;
+  const [first] = await saved();
+  await f.bridge.stop();
+  await f.startBridge().start();
+  assert.equal((await f.bridge.onAction(questionAction(first))).toast.type, 'error');
+  const current = (await saved()).find(item => item.token !== first.token);
+  assert.ok(current.messageId);
+  f.agent.session.header = { title: 'Restored session' };
+  await f.bridge.receive(dm('unbind', '/unbind'));
+  assert.equal((await f.bridge.onAction(questionAction(current, 'question-switch'))).toast.type, 'success');
+  assert.equal((await f.readState()).chats.chat.sessionTitle, 'Restored session');
+  await f.bridge.receive(dm('return-unbound', '/back'));
+  assert.equal((await f.readState()).chats.chat.sessionId, undefined);
+  assert.equal((await f.bridge.onAction(questionAction(current, 'question-answer'))).toast.type, 'success');
+  assert.deepEqual(requests, [[f.agent, 'resumed', questionAnswer]]);
+  await f.bridge.idle();
+  assert.equal((await saved()).find(item => item.token === current.token).state, 'submitting');
+  snapshot = { values: { userQuestions: { settled: [{ callId: 'resumed', ...questionAnswer }] } } };
+  f.bridge.onQuestionProjection(f.agent.session);
+  await f.bridge.idle();
+  assert.equal((await saved()).find(item => item.token === current.token).state, 'answered');
+  f.services.agents.get = () => undefined;
+  assert.equal((await f.bridge.onAction(questionAction(current, 'question-switch'))).toast.type, 'error');
+  assert.ok(f.log.some(entry => entry.text.endsWith('QUESTION_ACTION_FAILED')));
+});
+
+test('offline bridge delegates desktop questions and records failed delivery for retry', async t => {
+  const f = await setup(t, {
+    config: { allowOpenIds: 'ou_owner' },
+    makeExtras: ({ connection, ...extras }) => extras,
+  });
+  assert.equal(await f.bridge.onQuestion(ask(f.agent, 'desktop'), async () => questionAnswer), questionAnswer);
+  f.services.sessionProjections = { snapshot: () => ({ values: { userQuestions: { active: [
+    { ...ask(f.agent, 'continued'), callId: 'continued', state: 'continued' },
+  ] } } }) };
+  await f.bridge.receive(message('watch', '/watch', { chatType: 'p2p', openId: 'ou_owner' }));
+  await f.bridge.idle();
+  assert.ok(f.log.some(entry => entry.text.endsWith('QUESTION_DELIVERY_FAILED')));
+  const [record] = (await f.readState()).questionState.records;
+  assert.equal(record.messageId, '');
+});
+
+test('stopping while refreshing recovered question cards does not publish an active connection', async t => {
+  const f = await setup(t, {
+    start: false,
+    config: { appId: 'app', appSecret: 'configured', allowOpenIds: 'ou_owner', startupNotification: false },
+    makeExtras: ({ connection, ...extras }) => ({ ...extras, connectFeishu: async () => connection }),
+  });
+  const subscription = { chatId: 'chat', openId: 'ou_owner', chatType: 'p2p', sessionId: 's' };
+  const row = { ...subscription, callId: 'old', token: 'old-token', state: 'pending', messageId: 'old-card', questions: ask(f.agent, 'old').questions, createdAt: 1, updatedAt: 1 };
+  await writeFile(f.statePath, JSON.stringify({ ...stateWithBinding, questionState: { subscriptions: [subscription], records: [row], autoWatchSuppressions: [] } }));
+  const patch = f.gate();
+  f.hooks.patch = async () => { await patch.wait(); return ok(); };
+  const startup = f.bridge.start();
+  await patch.entered;
+  const stop = f.bridge.stop();
+  patch.release();
+  await Promise.all([startup, stop]);
+  await assert.rejects(readFile(join(f.dir, 'connection.json')), { code: 'ENOENT' });
+});
+
+test('startup sends a private card after 30 seconds using the installed version', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await setup(t, {
+    config: { appId: 'app', appSecret: 'configured', allowOpenIds: 'ou_owner' },
+    makeExtras(extras) {
+      return { ...extras, version: '0.1.4-pre.r001', connection: {
+        ...extras.connection, getConnectionStatus: () => ({ state: 'reconnecting', online: false }),
+      } };
+    },
+  });
+  const receipt = Promise.withResolvers();
+  f.hooks.createMessage = request => {
+    receipt.resolve(request);
+    return ok({ message_id: 'startup-msg' });
+  };
+  t.mock.timers.tick(29_999);
+  assert.equal(f.calls.filter(call => call.kind === 'createMessage').length, 0);
+  t.mock.timers.tick(1);
+  const request = await receipt.promise;
+  assert.equal(request.data.receive_id, 'ou_owner');
+  assert.match(request.data.content, /0\.1\.4-pre\.r001/);
+  await f.bridge.idle();
+  const saved = JSON.parse(await readFile(join(f.dir, 'startup-notifications.json'), 'utf8'));
+  assert.ok(saved.recipients.ou_owner.sentAt);
+  assert.ok(f.log.some(entry => entry.text.includes('STARTUP_DESKTOP_')));
+});
 
 function goal(fixture, operation, id = 'goal-1') {
   fixture.emit('goal/change', { operation, goal: { id } });

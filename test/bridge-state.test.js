@@ -26,7 +26,7 @@ test('restore bridge bindings, queued inputs and retained deliveries from versio
   const config = { ackEmoji: 'One', reactionEmoji: 'Two', doneEmoji: 'Three', enableFeishuCard: false, progressStyle: 'none' };
   const attachment = { type: 'image', attachment: { name: 'preview.png', id: 'image' } };
   const blank = restoreState({});
-  assert.deepEqual(blank, { chats: [], seen: [], pending: [], outbox: [], interrupted: [], nativeDeliveries: undefined });
+  assert.deepEqual(blank, { chats: [], seen: [], pending: [], outbox: [], interrupted: [], nativeDeliveries: undefined, questionState: undefined });
   const restored = restoreState({
     chats: { chat: {
       workspaceId: 'workspace', workspaceTitle: 'Workspace', sessionId: 'session', sessionTitle: 'Session',
