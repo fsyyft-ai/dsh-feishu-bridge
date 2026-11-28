@@ -300,6 +300,7 @@ export interface FeishuAction {
   sourceMessageId: string
   chatType?: 'p2p' | 'group'
   value: Record<string, string | boolean | number>
+  option?: string
   formValue?: Record<string, string | (string | null)[]>
 }
 
@@ -338,6 +339,7 @@ export function normalizeAction(event: unknown): FeishuAction {
   }
   const chatType = context.chat_type ?? body.chat_type
   if (chatType === 'p2p' || chatType === 'group') actionEvent.chatType = chatType
+  if (action.tag === 'select_static' && typeof action.option === 'string') actionEvent.option = scalar(action.option)
   const formValue = normalizeFormValue(action.form_value)
   if (formValue) actionEvent.formValue = formValue
   return actionEvent

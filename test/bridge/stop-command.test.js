@@ -14,6 +14,7 @@ import { createBridge } from '../../dist/bridge.js';
 
 async function setup(t, {
   bound = true, status = 'idle', cancel = () => ({ accepted: true }), create, prompt, turnBoundaryOf, reconnectable = false,
+  cards = false, patchResult = () => ({ code: 0 }), replyCode = () => 0,
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-bridge-stop-'));
   const statePath = join(dir, 'state.json');
@@ -52,7 +53,16 @@ async function setup(t, {
   };
   const connection = {
     client: { im: {
-      message: { reply: transport('reply', () => ({ message_id: `reply-${calls.length}` })) },
+      message: {
+        reply: async request => {
+          calls.push({ kind: 'reply', request });
+          return { code: replyCode(), data: { message_id: `reply-${calls.length}` } };
+        },
+        patch: async request => {
+          calls.push({ kind: 'patch', request });
+          return patchResult();
+        },
+      },
       messageReaction: {
         create: transport('reaction', () => ({ reaction_id: `reaction-${calls.length}` })),
         delete: transport('deleteReaction'),
@@ -60,7 +70,7 @@ async function setup(t, {
     } },
     stop: transport('stop'),
   };
-  const config = { allowOpenIds: 'owner', enableFeishuCard: false, appId: 'app', appSecret: 'test' };
+  const config = { allowOpenIds: 'owner', enableFeishuCard: cards, appId: 'app', appSecret: 'test' };
   const transportOptions = reconnectable ? { connectFeishu: async () => ({ ...connection }) } : { connection };
   const bridge = createBridge({}, config, { statePath, ...transportOptions, services });
   t.after(async () => {
@@ -71,7 +81,7 @@ async function setup(t, {
   await writeFile(statePath, JSON.stringify(state));
   await bridge.start();
   return {
-    agent, cancellations, prompts, bridge, config,
+    agent, calls, cancellations, prompts, bridge, config,
     readState: async () => JSON.parse(await readFile(statePath, 'utf8')),
     receive: (messageId, text) => bridge.receive({
       messageId, chatId: 'chat', openId: 'owner', senderType: 'user', messageType: 'text', content: { text },
@@ -353,4 +363,189 @@ test('/stop reports when the host does not accept the cancellation request', asy
   assert.deepEqual(f.cancellations, [{ sessionId: 's' }]);
   assert.match(f.texts('stop').join('\n'), /未确认接收停止请求/);
   assert.doesNotMatch(f.texts('stop').join('\n'), /已请求停止|已停止|停止成功/);
+});
+
+function helpButton(request, action, id) {
+  const card = JSON.parse(request.data.content);
+  return card.body.elements.flatMap(element => element.columns ?? []).flatMap(column => column.elements)
+    .find(element => element.behaviors?.some(({ value }) => value.action === action && value.id === id));
+}
+
+async function openHelpStop(f) {
+  await f.receive('help', '/help');
+  const index = f.calls.findIndex(({ kind, request }) => kind === 'reply' && request.path.message_id === 'help' && request.data.msg_type === 'interactive');
+  assert.ok(index >= 0, 'Help must reply with an interactive card');
+  const initial = f.calls[index].request;
+  const messageId = `reply-${index + 1}`;
+  const event = { chatId: 'chat', messageId, sourceMessageId: 'help', openId: 'owner' };
+  const click = (value, overrides) => f.bridge.onAction({ ...event, ...overrides, value });
+  assert.equal((await click(helpButton(initial, 'help-tab', 'maintenance').behaviors[0].value)).toast.type, 'info');
+  await f.bridge.idle();
+  const getButton = () => helpButton(f.calls.findLast(({ kind, request }) => kind === 'patch' && request.path.message_id === messageId).request, 'help-run', 'stop');
+  assert.equal(getButton().text.content, '停止');
+  assert.equal(getButton().disabled, false);
+  const clickStop = (overrides, value = getButton().behaviors[0].value) => click(value, overrides);
+  const showSessions = () => click(helpButton(initial, 'help-tab', 'sessions').behaviors[0].value);
+  return { clickStop, getButton, messageId, showSessions };
+}
+
+for (const bound of [true, false]) {
+  test(`Help stop shares /stop feedback when ${bound ? 'idle' : 'unbound'}`, async t => {
+    const f = await setup(t, { cards: true, bound });
+    const { clickStop, messageId } = await openHelpStop(f);
+    await f.receive('typed-stop', '/stop');
+    assert.equal((await clickStop()).toast.type, 'info');
+    await f.bridge.idle();
+    assert.deepEqual(f.texts(messageId), f.texts('typed-stop'));
+    assert.match(f.texts(messageId)[0], bound ? /没有正在运行/ : /还没有绑定会话/);
+    assert.deepEqual(f.cancellations, []);
+  });
+}
+
+test('Help stop bypasses a blocked prompt and reports confirmation on the card', async t => {
+  const entered = Promise.withResolvers();
+  const blocked = Promise.withResolvers();
+  const cancelled = Promise.withResolvers();
+  const f = await setup(t, {
+    cards: true, status: 'running',
+    prompt: () => { entered.resolve(); return blocked.promise; },
+    cancel: () => { cancelled.resolve(); return { accepted: true }; },
+  });
+  const { clickStop, messageId } = await openHelpStop(f);
+  f.emit('turn/start', { turn: 1 });
+  const active = f.receive('active', '尚待宿主接收的消息');
+  await entered.promise;
+  let deadline;
+  const timeout = new Promise((_, reject) => {
+    deadline = setTimeout(() => reject(new Error('Help stop waited for the ordinary prompt')), 5000);
+  });
+  try {
+    assert.equal((await clickStop()).toast.type, 'info');
+    assert.deepEqual(f.cancellations, [], 'the callback is acknowledged before sending cancellation');
+    await Promise.race([cancelled.promise, timeout]);
+    assert.deepEqual(f.cancellations, [{ sessionId: 's' }]);
+  } finally {
+    clearTimeout(deadline);
+    blocked.resolve();
+    await active;
+  }
+  await f.bridge.idle();
+  assert.match(f.texts(messageId)[0], /已请求停止.*排队消息保留/);
+  f.agent.status = 'idle';
+  f.emit('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } });
+  await f.bridge.idle();
+  assert.equal(f.texts(messageId)[1], '当前轮已停止。');
+});
+
+test('Help stop rejects other users, invalid card identities and stale revisions', async t => {
+  const f = await setup(t, { cards: true, status: 'running' });
+  const { clickStop, getButton, messageId } = await openHelpStop(f);
+  const value = getButton().behaviors[0].value;
+  f.emit('turn/start', { turn: 1 });
+  f.config.allowOpenIds = 'owner,other';
+  for (const overrides of [{ openId: 'other' }, { chatId: 'elsewhere' }, { messageId: 'different-card' }]) {
+    assert.equal((await clickStop(overrides)).toast.type, 'error');
+  }
+  f.config.enableFeishuCard = false;
+  assert.equal((await clickStop()).toast.type, 'error');
+  f.config.enableFeishuCard = true;
+  assert.equal((await clickStop(undefined, { ...value, revision: 'stale' })).toast.type, 'info');
+  await f.bridge.idle();
+  assert.match(f.texts(messageId).at(-1), /帮助卡已刷新/);
+  assert.notEqual(getButton().behaviors[0].value.revision, value.revision);
+  assert.deepEqual(f.cancellations, []);
+  assert.equal((await clickStop()).toast.type, 'info');
+  await f.bridge.idle();
+  assert.deepEqual(f.cancellations, [{ sessionId: 's' }]);
+});
+
+test('Help stop rejects a binding that changed and returned to the shown session', async t => {
+  const targets = ['other', 's'];
+  let patchCode = 0;
+  const f = await setup(t, {
+    cards: true, status: 'running', create: () => ({ sessionId: targets.shift() }), patchResult: () => ({ code: patchCode }),
+  });
+  const { clickStop, messageId } = await openHelpStop(f);
+  f.emit('turn/start', { turn: 1 });
+  await f.receive('other-session', '/new');
+  patchCode = 722;
+  assert.equal((await clickStop()).toast.type, 'info');
+  await f.bridge.idle();
+  assert.match(f.texts(messageId).at(-1), /帮助卡刷新失败/);
+  assert.deepEqual(f.cancellations, []);
+  patchCode = 0;
+  await f.receive('original-session', '/new');
+  assert.equal((await f.readState()).chats.chat.sessionId, 's');
+  assert.equal((await clickStop()).toast.type, 'info');
+  await f.bridge.idle();
+  assert.match(f.texts(messageId).at(-1), /操作目标已变化/);
+  assert.deepEqual(f.cancellations, []);
+});
+
+test('Help stop cannot cancel the next turn if the clicked turn changes before execution', async t => {
+  let openTurnStartSeq = 10;
+  const f = await setup(t, {
+    cards: true, status: 'running', turnBoundaryOf: () => ({ lastTurn: 1, openTurnStartSeq }),
+  });
+  const { clickStop, messageId } = await openHelpStop(f);
+  const ack = clickStop();
+  openTurnStartSeq = 20;
+  assert.equal((await ack).toast.type, 'info');
+  await f.bridge.idle();
+  assert.match(f.texts(messageId).at(-1), /轮次已结束或变化/);
+  assert.deepEqual(f.cancellations, []);
+});
+
+test('Help stop checks that authorization still holds after callback acknowledgement', async t => {
+  const f = await setup(t, { cards: true, status: 'running' });
+  const { clickStop, messageId } = await openHelpStop(f);
+  f.emit('turn/start', { turn: 1 });
+  assert.equal((await clickStop()).toast.type, 'info');
+  f.config.allowOpenIds = 'other';
+  await f.bridge.idle();
+  assert.deepEqual(f.cancellations, []);
+  assert.deepEqual(f.texts(messageId), []);
+});
+
+test('Help stop rejects a button from a tab that is no longer displayed', async t => {
+  const f = await setup(t, { cards: true, status: 'running' });
+  const { clickStop, getButton, messageId, showSessions } = await openHelpStop(f);
+  const oldButton = getButton().behaviors[0].value;
+  f.emit('turn/start', { turn: 1 });
+  assert.equal((await showSessions()).toast.type, 'info');
+  await f.bridge.idle();
+  assert.equal((await clickStop(undefined, oldButton)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.match(f.texts(messageId).at(-1), /帮助卡已刷新/);
+  assert.deepEqual(f.cancellations, []);
+});
+
+test('Help stop reports failed command feedback delivery', async t => {
+  let deliveries = 0;
+  const f = await setup(t, { cards: true, replyCode: () => ++deliveries === 2 ? 722 : 0 });
+  const { clickStop, messageId } = await openHelpStop(f);
+  assert.equal((await clickStop()).toast.type, 'info');
+  await f.bridge.idle();
+  assert.deepEqual(f.texts(messageId), ['当前会话没有正在运行的轮次。', '命令已处理，结果发送失败。']);
+});
+
+test('Help stop skips a queued stale-card refresh if the owner loses authorization', async t => {
+  const entered = Promise.withResolvers();
+  const blocked = Promise.withResolvers();
+  const f = await setup(t, { cards: true, prompt: () => { entered.resolve(); return blocked.promise; } });
+  const { clickStop, getButton, messageId } = await openHelpStop(f);
+  const active = f.receive('active', '尚待宿主接收的消息');
+  await entered.promise;
+  try {
+    const stale = { ...getButton().behaviors[0].value, revision: 'stale' };
+    assert.equal((await clickStop(undefined, stale)).toast.type, 'info');
+    await new Promise(resolve => setImmediate(resolve));
+    f.config.allowOpenIds = 'other';
+  } finally {
+    blocked.resolve();
+    await active;
+  }
+  await f.bridge.idle();
+  assert.deepEqual(f.texts(messageId), []);
+  assert.equal(f.calls.filter(({ kind }) => kind === 'patch').length, 1);
 });

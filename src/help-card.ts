@@ -33,7 +33,7 @@ const groups = {
     title: '维护与恢复',
     entries: [
       ['/status', '查看当前绑定与队列', 'status'],
-      ['/stop', '停止当前会话的本轮运行'],
+      ['/stop', '停止当前会话的本轮运行', 'stop'],
       ['/compact', '压缩会话历史', 'compact'],
       ['/resend [消息ID]', '重发未送达结果'],
     ],
@@ -50,6 +50,7 @@ const actions = {
   new: { group: 'sessions', label: '新建' },
   unbind: { group: 'sessions', label: '解除' },
   back: { group: 'questions', label: '返回' },
+  stop: { group: 'maintenance', label: '停止' },
   compact: { group: 'maintenance', label: '压缩' },
 } as const
 
@@ -69,6 +70,7 @@ export interface HelpContext {
   newTarget?: NewSessionTarget
   workspace?: NamedTarget
   session?: NamedTarget
+  bindingRevision?: symbol
   back?: { workspace?: NamedTarget; session?: NamedTarget }
 }
 
@@ -104,6 +106,8 @@ function explainAction(action: HelpAction, { newTarget, workspace, session, back
       const restored = back.session ? `恢复切换前的会话「${escapeMarkdown(back.session.title)}」。` : '恢复切换前未绑定会话的状态。'
       return back.workspace ? `${restored}同时恢复工作区「${escapeMarkdown(back.workspace.title)}」。` : restored
     }
+    case 'stop':
+      return session ? `停止会话「${escapeMarkdown(session.title)}」的本轮运行，保留排队消息。` : '当前飞书聊天未绑定会话。'
     case 'compact': {
       const target = session ? `压缩会话「${escapeMarkdown(session.title)}」的历史，减少上下文占用。` : '压缩当前绑定会话的历史，减少上下文占用。'
       return `${target}会话忙碌时跳过，当前任务会继续运行。`

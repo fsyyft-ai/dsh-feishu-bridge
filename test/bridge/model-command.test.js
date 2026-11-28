@@ -111,24 +111,42 @@ async function setup(t, { bound = true, cards = true, models = catalog, initial 
     receive: (messageId, text = '/model') => bridge.receive({
       messageId, chatId: 'chat', chatType: 'p2p', openId: 'owner', senderType: 'user', messageType: 'text', content: { text },
     }),
-    click: (messageId, value, overrides = {}) => bridge.onAction({
-      messageId, chatId: 'chat', openId: 'owner', value, ...overrides,
-    }),
+    click: (messageId, value, overrides = {}) => {
+      const event = { messageId, chatId: 'chat', openId: 'owner', value };
+      if (value?.action === 'model-select') {
+        const { id, ...callbackValue } = value;
+        event.value = callbackValue;
+        event.option = id;
+      }
+      return bridge.onAction({ ...event, ...overrides });
+    },
     cards: origin => replies.filter(({ request }) => request.path.message_id === origin && request.data.msg_type === 'interactive'),
     texts: origin => replies.filter(({ request }) => request.path.message_id === origin && request.data.msg_type === 'text')
       .map(({ content }) => content.text),
   };
 }
 
+function cardElements(element) {
+  const children = [...(element.elements ?? []), ...(element.columns ?? []), ...(element.actions ?? [])];
+  return [element, ...children.flatMap(cardElements)];
+}
+
+const callbackValue = element => element.behaviors?.find(behavior => behavior.type === 'callback')?.value;
+
 function buttons(card) {
   assert.equal(card.schema, '2.0');
-  function collect(element) {
-    if (element.tag === 'button') {
-      return [{ ...element, value: element.behaviors?.find(behavior => behavior.type === 'callback')?.value }];
+  return cardElements(card.body).flatMap(element => {
+    if (element.tag === 'button') return [{ ...element, value: callbackValue(element) }];
+    if (element.tag === 'select_static') {
+      const value = callbackValue(element);
+      return element.options.map(option => ({
+        text: option.text,
+        disabled: element.initial_option === option.value,
+        value: { ...value, id: option.value },
+      }));
     }
-    return [...(element.elements ?? []), ...(element.columns ?? []), ...(element.actions ?? [])].flatMap(collect);
-  }
-  return collect(card.body);
+    return [];
+  });
 }
 
 const actions = (card, action) => buttons(card).flatMap(button => button.value?.action === action ? [button.value] : []);
@@ -141,12 +159,38 @@ async function openModel(fixture, origin = 'model-command') {
   return cards[0];
 }
 
+test('the model picker renders one static dropdown and keeps pagination as buttons', async t => {
+  const f = await setup(t);
+  const { content } = await openModel(f);
+  const elements = cardElements(content.body);
+  const dropdowns = elements.filter(element => element.tag === 'select_static');
+  assert.equal(dropdowns.length, 1);
+  const [dropdown] = dropdowns;
+  const value = callbackValue(dropdown);
+  assert.equal(typeof value?.token, 'string');
+  assert.ok(value.token);
+  assert.deepEqual(dropdown.behaviors, [{ type: 'callback', value: { action: 'model-select', token: value.token } }]);
+  assert.deepEqual(dropdown.options.map(option => option.value), ['0', '1', '2', '3', '4', '5']);
+  for (const option of dropdown.options) {
+    assert.equal(option.text?.tag, 'plain_text');
+    assert.equal(typeof option.text.content, 'string');
+    assert.equal(option.disabled, undefined);
+  }
+  assert.equal(dropdown.initial_option, '0');
+
+  const renderedButtons = elements.filter(element => element.tag === 'button');
+  assert.ok(renderedButtons.every(element => !element.behaviors?.some(behavior =>
+    behavior.type === 'callback' && behavior.value?.action === 'model-select')));
+  const pageButtons = renderedButtons.filter(element => callbackValue(element)?.action === 'model-page');
+  assert.deepEqual(pageButtons.map(element => [callbackValue(element).page, element.disabled]), [[-1, true], [1, false]]);
+});
+
 test('/model selects only on the bound session and refreshes its card after acknowledging', async t => {
   const f = await setup(t);
   const { messageId, content } = await openModel(f);
   assert.match(JSON.stringify(content), /First Model/);
   const current = buttons(content).find(button => button.value?.action === 'model-select' && button.value.id === '0');
-  assert.equal(current?.disabled, true, 'the current model is disabled');
+  assert.equal(current?.disabled, true, 'the current model is the initial option');
   const select = actions(content, 'model-select').find(value => value.id === '1');
   assert.ok(select?.token);
   assert.deepEqual(select, { action: 'model-select', token: select.token, id: '1' });
@@ -164,6 +208,7 @@ test('/model selects only on the bound session and refreshes its card after ackn
   assert.equal(f.patches[0].content.schema, '2.0');
   assert.match(JSON.stringify(f.patches[0].content), /已切换/);
   assert.deepEqual(actions(f.patches[0].content, 'model-select'), []);
+  assert.ok(cardElements(f.patches[0].content.body).every(element => element.tag !== 'select_static'));
 
   const another = actions(content, 'model-select').find(value => value.id === '2');
   assert.equal((await f.click(messageId, another)).toast.type, 'error');
@@ -188,6 +233,9 @@ test('the model picker displays six candidates per page and selects across provi
   const pageTwo = f.patches[0].content;
   assert.match(JSON.stringify(pageTwo), /Seventh Model/);
   assert.doesNotMatch(JSON.stringify(pageTwo), /Sixth Model/);
+  const pageTwoDropdowns = cardElements(pageTwo.body).filter(element => element.tag === 'select_static');
+  assert.equal(pageTwoDropdowns.length, 1);
+  assert.equal(pageTwoDropdowns[0].initial_option, undefined);
   const choices = actions(pageTwo, 'model-select');
   assert.deepEqual(choices.map(value => value.id), ['6']);
   const firstPageChoice = actions(content, 'model-select').find(value => value.id === '1');
@@ -266,7 +314,7 @@ test('a single-page picker omits page controls', async t => {
   assert.deepEqual(actions(content, 'model-page'), []);
 });
 
-test('long provider and model names fit within the Feishu button text limit', async t => {
+test('long provider and model names fit within the Feishu option text limit', async t => {
   const providerName = 'Provider '.repeat(12).trim();
   const modelName = 'Model '.repeat(20).trim();
   const f = await setup(t, { models: { groups: [
@@ -337,9 +385,13 @@ test('the picker rejects out-of-range page and model ids', async t => {
   assert.equal((await f.click(messageId, { ...next, page: 0.5 })).toast.type, 'error');
   assert.equal((await f.click(messageId, { ...next, page: undefined })).toast.type, 'error');
   assert.equal((await f.click(messageId, { ...select, id: '99' })).toast.type, 'error');
+  const validChoice = actions(content, 'model-select').find(value => value.id === '1');
+  assert.equal((await f.click(messageId, validChoice, { value: validChoice, option: undefined })).toast.type, 'error');
   const current = actions(content, 'model-select').find(value => value.id === '0');
+  const priorValidationCount = f.validations.length;
   assert.equal((await f.click(messageId, current)).toast.type, 'error');
   await f.bridge.idle();
+  assert.equal(f.validations.length, priorValidationCount);
   assert.deepEqual(f.selections, []);
   assert.deepEqual(f.patches, []);
 });

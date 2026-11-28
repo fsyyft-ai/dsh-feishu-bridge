@@ -188,7 +188,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   let connectedKey = ''
   let questionAudience = ''
   const chats = new Map<string, ChatBinding>()
-  const modelBindingRevisions = new WeakMap<ChatBinding, symbol>()
+  const bindingRevisions = new WeakMap<ChatBinding, symbol>()
   const seen = new Set<string>()
   const outbox = new Map<string, RetainedResult>()
   const navigation = createNavigation()
@@ -1496,7 +1496,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   function bindSession(chat: ChatBinding, session?: { id: string; title?: string }) {
-    if (chat.sessionId !== session?.id) modelBindingRevisions.set(chat, Symbol())
+    if (chat.sessionId !== session?.id) bindingRevisions.set(chat, Symbol())
     chat.sessionId = session?.id
     chat.sessionTitle = session?.title
   }
@@ -1659,6 +1659,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       newTarget,
       workspace: workspace(chat.workspaceId, chat.workspaceTitle),
       session: session(chat.sessionId, chat.sessionTitle),
+      bindingRevision: bindingRevisions.get(chat),
       back: previous && { workspace: workspace(previous.workspaceId, previous.workspaceTitle), session: session(previous.sessionId, previous.sessionTitle) },
     }
   }
@@ -1700,7 +1701,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       if (!items.length) return '暂无可用模型。'
       const sessionTitle = binding.sessionTitle || sessionSnapshot.find(item => item.sessionId === sessionId)?.title || sessionId
       const menu: ModelMenu = Object.assign(issueMenu(event, 'models', items, 0), {
-        items, model: { sessionId, sessionTitle, bindingRevision: modelBindingRevisions.get(binding), current: agent.model.current() },
+        items, model: { sessionId, sessionTitle, bindingRevision: bindingRevisions.get(binding), current: agent.model.current() },
       })
       if (!await sendMenu(event, menu, modelCard(menu), undefined, trace)) return '模型选择卡发送失败，请重试。'
     } catch {
@@ -1708,13 +1709,13 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
   }
 
-  async function useModelMenu(event: FeishuAction, trigger: MenuTrigger, menu: ModelMenu, id: string | undefined, page: number | undefined, acknowledge: () => void, trace?: NavigationTrace) {
+  async function useModelMenu(event: FeishuAction, trigger: MenuTrigger, menu: ModelMenu, page: number | undefined, acknowledge: () => void, trace?: NavigationTrace) {
     const modelError = (content: string) => ({ toast: { type: 'error', content } })
     const stale = '当前绑定的会话已变更，请重新发送 /model。'
     const { sessionId, bindingRevision } = menu.model
     if (!liveConfig().enableFeishuCard) return modelError('请启用飞书卡片后，再发送 /model。')
     const binding = ensureChat(menu.chatId)
-    if (modelBindingRevisions.get(binding) !== bindingRevision) return modelError(stale)
+    if (bindingRevisions.get(binding) !== bindingRevision) return modelError(stale)
     if (event.value.action === 'model-page') {
       const pages = Math.ceil(menu.items.length / pageSize)
       if (menu.model.selected || page === undefined || !Number.isInteger(page) || page < 0 || page >= pages) return modelError('操作不可用。')
@@ -1726,7 +1727,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       }
       return
     }
-    const target = menu.items.slice(menu.page * pageSize, (menu.page + 1) * pageSize).find(item => item.id === id)
+    const target = menu.items.slice(menu.page * pageSize, (menu.page + 1) * pageSize).find(item => item.id === event.option)
     if (!target || sameModel(target.selection, menu.model.current)) return modelError('操作不可用。')
     if (menu.model.selected && menu.model.selected !== target) return modelError('模型已选择，请重新发送 /model。')
     acknowledge()
@@ -1775,7 +1776,45 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     return [session]
   }
 
+  async function refreshHelpAction(trigger: MenuTrigger, menu: HelpMenu, group: HelpGroup, context: HelpContext, acknowledge: () => void, trace?: NavigationTrace) {
+    const refreshed = await renderHelp(trigger, menu, group, context, trace, acknowledge)
+    return { toast: { type: 'error', content: refreshed ? '操作目标已变化，帮助卡已刷新，请重新确认后点击。' : '帮助卡刷新失败，请重试。' } }
+  }
+
+  async function runHelpStop(event: FeishuAction, trigger: MenuTrigger, menu: HelpMenu, acknowledge: () => void, trace?: NavigationTrace) {
+    const sessionId = menu.help.context.session?.id
+    const matchesPage = () => {
+      const { group, revision, context } = menu.help
+      const chat = ensureChat(menu.chatId)
+      return group === 'maintenance' && revision === event.value.revision
+        && chat.sessionId === sessionId && bindingRevisions.get(chat) === context.bindingRevision
+    }
+    const canUseMenu = () => {
+      const config = liveConfig()
+      return config.enableFeishuCard && navigation.validate(event, new Set(splitIds(config.allowOpenIds))) === menu
+    }
+    if (!canUseMenu()) return { toast: { type: 'error', content: '菜单已过期或无权操作，请重新发送命令。' } }
+
+    // The stop callback bypasses the chat queue. Capture the turn before acknowledging the click.
+    const matchedOnClick = matchesPage()
+    const target = matchedOnClick && sessionId ? currentStopTarget(sessionId) : undefined
+    acknowledge()
+    await setImmediate()
+    if (!canUseMenu()) return
+    if (!matchedOnClick || !matchesPage()) {
+      return queueChat(menu.chatId, async () => {
+        if (!canUseMenu()) return
+        const { group } = menu.help
+        const context = await readHelpContext(trigger, group)
+        if (canUseMenu()) return refreshHelpAction(trigger, menu, group, context, acknowledge, trace)
+      })
+    }
+    const delivered = await stopSession({ ...trigger, messageId: event.messageId }, '/stop', sessionId, target)
+    if (!delivered) return { toast: { type: 'error', content: '命令已处理，结果发送失败。' } }
+  }
+
   async function runHelpAction(event: FeishuAction, trigger: MenuTrigger, menu: HelpMenu, action: HelpAction, acknowledge: () => void, trace?: NavigationTrace) {
+    if (action === 'stop') return runHelpStop(event, trigger, menu, acknowledge, trace)
     const shown = menu.help
     acknowledge()
     await setImmediate()
@@ -1783,8 +1822,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (!navigation.isCurrent(menu)) return
     if (shown.group !== helpActionGroup(action) || shown.revision !== event.value.revision
       || JSON.stringify(helpActionTarget(action, shown.context)) !== JSON.stringify(helpActionTarget(action, context))) {
-      const refreshed = await renderHelp(trigger, menu, shown.group, context, trace, acknowledge)
-      return { toast: { type: 'error', content: refreshed ? '操作目标已变化，帮助卡已刷新，请重新确认后点击。' : '帮助卡刷新失败，请重试。' } }
+      return refreshHelpAction(trigger, menu, shown.group, context, acknowledge, trace)
     }
     if (action === 'back' && !context.back) return { toast: { type: 'error', content: '没有可恢复的切换前状态。' } }
 
@@ -1858,9 +1896,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       waiting.resolve({ toast: { type: 'info', content: '正在处理，请稍候。' } })
     }
     const generation = navigation.generation
-    const work = queueChat(event.chatId, async () => {
-      if (generation === navigation.generation) return receiveAction(event, acknowledge, trace)
-    })
+    const work = action === 'help-run' && event.value.id === 'stop'
+      ? trackReceive(receiveAction(event, acknowledge, trace))
+      : queueChat(event.chatId, async () => {
+        if (generation === navigation.generation) return receiveAction(event, acknowledge, trace)
+      })
     const timer = setTimeout(acknowledge, 2400)
     try {
       const response = await Promise.race([work, waiting.promise])
@@ -1907,7 +1947,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
           await safeReply({ messageId }, reply)
         } else return { toast: { type: 'error', content: '操作不可用。' } }
       } else if ((action === 'model-select' || action === 'model-page') && menu.kind === 'models') {
-        const response = await useModelMenu(event, trigger, menu as ModelMenu, id, page, acknowledge, trace)
+        const response = await useModelMenu(event, trigger, menu as ModelMenu, page, acknowledge, trace)
         if (response) return response
       } else if ((action === 'watch' || action === 'unwatch') && menu.kind === 'sessions' && route) {
         const target = menu.items.find(item => item.id === id)

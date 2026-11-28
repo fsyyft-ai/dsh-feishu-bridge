@@ -431,6 +431,17 @@ test('callback scalars retain verified identity, bound field lengths, and discar
   assert.deepEqual(normalizeNotice('p2p-entered', { event: { chat_id: 'c', operator: { open_id: 'o', user_id: 'u', union_id: 'un' }, name: 'bot' } }), { kind: 'p2p-entered', chatId: 'c', openId: 'o', userId: 'u', unionId: 'un', name: 'bot' })
 })
 
+test('single-select callbacks keep the selected option separate from callback metadata', () => {
+  const value = { token: 'menu-token', action: 'model-select', id: 'forged' }
+  const action = { tag: 'select_static', value, option: '2' }
+  const normalized = normalizeAction({ event: { action } })
+  assert.equal(normalized.option, '2')
+  assert.deepEqual(normalized.value, value)
+  assert.equal(normalizeAction({ action: { ...action, option: 'x'.repeat(2100) } }).option.length, 2048)
+  assert.equal(normalizeAction({ action: { ...action, option: { id: '2' } } }).option, undefined)
+  assert.equal(normalizeAction({ action: { ...action, tag: 'button' } }).option, undefined)
+})
+
 test('chat text and replies preserve UTF-8 and JSON budgets and stable delivery keys', async () => {
   const { client, calls, im } = fakeClient({ flat: true })
   const text = '😀字"\\'.repeat(1700)
