@@ -1,0 +1,190 @@
+# If you prefer the allow list template instead of the deny list, see community template:
+# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
+#
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Code coverage profiles and other test artifacts
+*.out
+coverage.*
+*.coverprofile
+profile.cov
+
+# Dependency directories (remove the comment below to include it)
+# vendor/
+
+# Go workspace file
+go.work
+go.work.sum
+
+# env file
+.env
+
+# Editor/IDE
+.idea/
+.vscode/
+
+# 以上来自 https://github.com/github/gitignore/blob/main/Go.gitignore 。
+
+# 以下为自定义。
+
+# 操作系统相关，可通过 https://www.toptal.com/developers/gitignore 生成。
+
+### macOS ###
+# General
+.DS_Store
+.AppleDouble
+.LSOverride
+
+### macOS Patch ###
+# iCloud generated files
+*.icloud
+
+### Windows ###
+# Windows thumbnail cache files
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+
+# Dump file
+*.stackdump
+
+# Folder config file
+[Dd]esktop.ini
+
+# Recycle Bin used on file shares
+$RECYCLE.BIN/
+
+# Windows Installer files
+*.cab
+*.msi
+*.msix
+*.msm
+*.msp
+
+# Windows shortcuts
+*.lnk
+
+# 以下为人工调整。
+.ai/
+out/
+.DS_Store
+*.log
+*.test
+*.o
+*.dll
+*.exe
+*.mmdb
+*.key
+*.tar.gz
+*.test
+*.wasm
+**/wasm_exec.js
+*.pprof
+*.memprof
+**/bin
+**/data
+**/debug
+**/logs
+**/assets/embed/**
+**/swagger
+**/*.pb.go
+**/*.pb.gw.go
+**/*_mock_test.go
+
+# Node.js 依赖与 npm 打包产物。
+node_modules/
+*.tgz
+
+# Python 相关
+# 虚拟环境
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# 字节码文件
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# 分发 / 打包
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# 单元测试 / 覆盖率
+htmlcov/
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+.hypothesis/
+.pytest_cache/
+
+# 类型检查
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Celery
+celerybeat-schedule
+celerybeat.pid
+
+# SageMath
+*.sage.py
+
+# Sphinx 文档
+docs/_build/
+
+# Claude Skills 构建产物
+.claude/skills/dist/
+*.skill
+.claude/reports/
+
+# Claude Code 本地配置（开发环境个性化设置）
+.claude/settings.local.json
+
+# DevContainer 默认配置（使用 exmples/ 目录的配置复制出来个性化修改）
+.devcontainer/devcontainer.json
+.devcontainer/docker-compose.yml
+
+.claude
+.dsh
