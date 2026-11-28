@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 
 # dsh-feishu-bridge
 
-面向飞书桥接的 DeepSeek Harness（DSH）Host 插件。当前版本提供可安装的插件骨架，飞书接入将在后续版本实现。
+将飞书或 Lark 聊天接入 DeepSeek Harness（DSH）会话的插件。
 
 ## 安装
 
@@ -17,11 +17,32 @@ SPDX-License-Identifier: MIT
 | 稳定版 | `@fsyyft-ai/dsh-feishu-bridge` |
 | 预发布版 | `@fsyyft-ai/dsh-feishu-bridge@pre` |
 
-安装后，可在已安装插件列表中查看 `dsh-feishu-bridge`。当前版本无需填写飞书凭据。
-
 ## 飞书机器人配置
 
-[飞书机器人创建与权限配置](docs/feishu-bot-setup.md)已整理应用创建、权限、事件、回调和发布设置，供后续接入时参考。当前版本安装后即可查看插件，无需创建或配置飞书机器人。
+按[飞书机器人创建与权限配置](docs/feishu-bot-setup.md)创建并发布应用，然后在 DSH 的 **插件 → 飞书会话桥** 配置页填写 App ID、App Secret 和允许发言的 `open_id`。保存后点击「刷新诊断」查看连接状态。
+
+### 插件配置页保存的位置
+
+在 DSH 的 **插件 → 飞书会话桥** 配置页点击「保存」时，DSH 按以下方式保存你填入的值。
+
+- **普通设置**（App ID、允许发言的 `open_id`、飞书或 Lark、消息与卡片选项等）保存在当前 DSH profile 的 `cordis.patch.yml` 中，条目 ID 为 `dsh-feishu-bridge`。桌面默认路径是 `~/.dsh/profiles/desktop/cordis.patch.yml`。
+- **App Secret** 由 DSH 凭据服务保存，默认文件是 `~/.dsh/.credentials.yaml`，引用名为 `DSH_FEISHU_BRIDGE_APP_SECRET`。保存时留空会保留已存储的密钥。
+
+### 日志与运行状态
+
+| 内容 | 位置 |
+| --- | --- |
+| 飞书会话绑定、待处理队列和可重发结果 | `~/.dsh/fsyyft-ai/dsh-feishu-bridge/state.json` |
+| 消息处理及未授权访问日志 | `~/.dsh/fsyyft-ai/dsh-feishu-bridge/` 下的 `activity.log` 和 `unauthorized.log`。未授权日志可能包含发送者标识和正文摘要。 |
+| 连接与诊断快照 | 同目录下的 `connection.json` 和 `diagnostics.json`。实时连接状态可在插件配置页刷新。 |
+
+升级后首次启动时，如果新目录尚未创建，插件会从旧目录 `~/.dsh/feishu-bridge/` 复制已有的状态、日志和诊断文件。旧目录会保留，后续写入新目录。已有新目录时，插件直接使用其中的数据。Windows 上的 `~` 对应当前用户主目录。
+
+## 通过插件发送飞书消息
+
+**发送或重试必须有有效的飞书请求。** 从私聊发起就发回同一个私聊，从群聊发起就发回原群。从 DSH 桌面端、DSH CLI 或其他非飞书入口发起的新任务没有飞书收件目标，即使该会话以前绑定过飞书，也不会发给任何飞书用户或群。插件未提供本机命令行发送入口。 [使用条件](docs/feishu-send.md#使用条件)
+
+打开飞书客户端里与 DSH 机器人的聊天，在消息输入框发一句「请调用 `feishu_send`，把『飞书发送测试』作为一条单独的消息发到这个聊天」。发送成功后，同一聊天里会出现一条引用你请求的测试消息。 [操作步骤与附件示例](docs/feishu-send.md#先发一条测试消息) · [完整指南](docs/feishu-send.md)
 
 ## 从源码开发
 

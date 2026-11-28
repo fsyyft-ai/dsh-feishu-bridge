@@ -1,0 +1,18 @@
+// Copyright (c) 2027 fsyyft-ai
+// Licensed under the MIT License. See the LICENSE file in the project root.
+// SPDX-License-Identifier: MIT
+
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "module": "none",
+    "moduleDetection": "legacy",
+    "types": [],
+    "rootDir": "src",
+    "outDir": "dist",
+    "strict": true,
+    "noEmitOnError": true
+  },
+  "files": ["src/client.ts"]
+}

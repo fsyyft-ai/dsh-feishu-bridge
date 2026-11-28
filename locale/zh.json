@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "dsh-feishu-bridge",
-    "description": "用于后续接入飞书的 DeepSeek Harness Host 插件骨架。当前版本尚未实现飞书接入。"
+    "title": "飞书会话桥",
+    "description": "一个飞书机器人发现并继续当前 DSH 里已有的会话。打开「插件」，点「飞书会话桥」，在配置区填写 App ID、App Secret 和允许发言的 open_id。飞书命令用英文：/help、/workspaces、/use、/sessions、/switch、/new、/compact。普通消息会排队，不打断正在跑的回合。接纳请求后添加 Get，实际执行时显示 OnIt，分类进度卡默认折叠并保留手动展开状态，独立富文本结果引用原消息，送达后标记 Done。支持按钮导航和失败结果重发；配置页提供消息体验设置与手动刷新诊断。仅回写飞书发起的回合，支持图片和文件。会话记录仍在 DSH 里，桌面和 Agent Anywhere 都能读。"
   }
 }

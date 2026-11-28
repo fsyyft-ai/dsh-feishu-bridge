@@ -1,0 +1,135 @@
+/*
+ * Copyright (c) 2027 fsyyft-ai
+ * Licensed under the MIT License. See the LICENSE file in the project root.
+ * SPDX-License-Identifier: MIT
+ */
+
+/** Cordis services consumed by the bridge, with lookup at call time. */
+export interface BridgeContext {
+  workspaceRegistry?: unknown
+  sessionController?: unknown
+  logger?: unknown
+  get(name: string): unknown
+}
+
+/** Bridge configuration accepts plain values and Cordis volatile values. */
+export type BridgeConfig = Partial<Record<
+  'appId' | 'appSecret' | 'allowOpenIds' | 'domain' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji' |
+  'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'progressStyle' | 'progressVisibleLimit' | 'compactTimeoutSeconds',
+  unknown
+>>
+
+export type PromptPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; name: string; mediaType: string; data: string }
+  | { type: 'file'; receiptId: string }
+
+export interface SessionListItem {
+  sessionId: string | number
+  cwd?: string
+  origin?: string
+  parentSessionId?: string
+  blank?: boolean
+  title?: string
+  updatedAt?: unknown
+  projections?: { values?: { title?: unknown; sessionTitle?: unknown } }
+}
+
+interface WorkspaceListItem {
+  id: string | number
+  title?: string
+  path?: string
+  sessionIds?: Iterable<string | number>
+}
+
+interface Agent {
+  id?: string
+  status?: string
+  session?: { id?: string; cwd?: string }
+}
+
+interface HostServiceMethods {
+  workspaceRegistry: { list(): Iterable<WorkspaceListItem> }
+  sessionController: {
+    create(request: { workspaceId?: string; cwd?: string }): Promise<{ sessionId?: string; agent?: Agent }>
+    list(request: Record<string, never>, signal: AbortSignal): Promise<{ items: SessionListItem[] } | SessionListItem[] | undefined>
+    prompt(request: { sessionId: string; requestId: string; content: PromptPart[]; mode: 'queue'; clientTimeZone: string }, signal: AbortSignal): Promise<unknown>
+  }
+  agents: { get(sessionId: string): Agent | undefined }
+  fileUploads: {
+    resolveAgent(sessionId: string): Agent | Promise<Agent>
+    uploadStream(request: { sessionId: string; data: AsyncIterable<Uint8Array>; name: string; signal: AbortSignal }): Promise<{ receiptId: string }>
+  }
+  sessions: { flush(session: Agent['session']): Promise<unknown> }
+  commands: { execute(agent: Agent, text: string, args: [], signal: AbortSignal): Promise<{ result?: { kind?: string; text?: string } } | undefined> }
+  sessionQuery: { listSessions(signal: AbortSignal): Promise<Array<{ header: { id: string; cwd?: string; origin?: string; title?: string }; updatedAt?: unknown }>> }
+  attachments: {
+    readFileStream(attachment: Attachment, signal: AbortSignal): AsyncIterable<Uint8Array>
+    readImage(attachment: Attachment, signal: AbortSignal): Promise<{ data: string }>
+  }
+  logger: { info(message: string): void; error(message: string): void }
+}
+
+export type Attachment = Record<string, unknown> & { name?: string }
+
+export function record(value: unknown): Record<string, unknown> | undefined {
+  return isRecord(value) ? value : undefined
+}
+
+// At the external boundary we only read properties, including prototype methods.
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && (typeof value === 'object' || typeof value === 'function')
+}
+
+/** Verify the required method on a live service before calling its DSH contract. */
+function supports<S extends keyof HostServiceMethods, M extends keyof HostServiceMethods[S]>(
+  value: unknown, method: M,
+): value is Pick<HostServiceMethods[S], M> {
+  return typeof method === 'string' && typeof record(value)?.[method] === 'function'
+}
+
+export function hostService<S extends keyof HostServiceMethods, M extends keyof HostServiceMethods[S]>(
+  ctx: BridgeContext, service: S, method: M,
+): Pick<HostServiceMethods[S], M> | undefined {
+  let value: unknown
+  switch (service) {
+    case 'workspaceRegistry': value = ctx.workspaceRegistry; break
+    case 'sessionController': value = ctx.sessionController; break
+    case 'logger': value = ctx.logger; break
+    default: value = ctx.get(service)
+  }
+  return supports<S, M>(value, method) ? value : undefined
+}
+
+export function requiredHostService<S extends keyof HostServiceMethods, M extends keyof HostServiceMethods[S]>(
+  ctx: BridgeContext, service: S, method: M,
+): Pick<HostServiceMethods[S], M> {
+  const value = hostService(ctx, service, method)
+  if (!value) throw new Error(`当前 DSH 没有 ${service}.${String(method)} 服务`)
+  return value
+}
+
+export function readValue(value: unknown): unknown {
+  const object = record(value)
+  return typeof object?.get === 'function' ? object.get() : value
+}
+
+export function stringValue(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+export function numberValue(value: unknown): number | undefined {
+  return typeof value === 'number' ? value : undefined
+}
+
+export function arrayValues(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : []
+}
+
+export function errorMessage(error: unknown): string {
+  return String(record(error)?.message ?? error)
+}
+
+export function errorCode(error: unknown, fallback: string): number | string {
+  return numberValue(record(error)?.code) ?? fallback
+}

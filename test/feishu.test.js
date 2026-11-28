@@ -1,0 +1,512 @@
+// Copyright (c) 2027 fsyyft-ai
+// Licensed under the MIT License. See the LICENSE file in the project root.
+// SPDX-License-Identifier: MIT
+
+import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
+import { stat } from 'node:fs/promises'
+import { basename, dirname } from 'node:path'
+import test from 'node:test'
+import { WSClient } from '@larksuiteoapi/node-sdk'
+
+import {
+  addReaction, closeCard, connectFeishu, deleteReaction, downloadResource, fileRef,
+  getConnectionStatus, imageKeys, messageText, normalizeAction, normalizeEvent,
+  normalizeNotice, openCard, refreshNavigation, replyNavigation, replyResult,
+  replyText, sendFile, sendImage, sendTextToChat, sniffImageType, stopSending,
+  updateCard, uploadKey, validateElementIds,
+} from '../dist/feishu.js'
+import { createProgress } from '../dist/transport/cards.js'
+
+const ok = data => ({ code: 0, data })
+const footerData = { model: 'model-x', provider: 'provider-y', contextPercent: 25, inputTokens: 25000, contextWindow: 100000, cwd: '/work/<project>', hostname: 'HOST-X', usageNote: 'latest input' }
+const stopped = { state: 'stopped', online: false }
+const eventNames = { message: 'im.message.receive_v1', action: 'card.action.trigger', added: 'im.chat.member.bot.added_v1', entered: 'im.chat.access_event.bot_p2p_chat_entered_v1' }
+
+function fakeClient({ flat = false } = {}) {
+  const calls = []
+  const invoke = (method, result) => async request => {
+    calls.push({ method, request })
+    return result
+  }
+  const im = {
+    message: { create: invoke('text', ok({ message_id: 'send1' })), reply: invoke('reply', ok({ message_id: 'reply1' })), patch: invoke('patch', ok()) },
+    messageReaction: { create: invoke('reaction', ok({ reaction_id: 'r1' })), delete: invoke('deleteReaction', ok()) },
+    messageResource: { get: invoke('resource', Buffer.from('download')) },
+    image: { create: invoke('image', { image_key: 'img1' }) },
+    file: { create: invoke('file', ok({ file_key: 'file1' })) },
+  }
+  const card = { create: invoke('card.create', ok({ card_id: 'card1' })), batchUpdate: invoke('card.batchUpdate', ok()), update: invoke('card.update', ok()) }
+  return { client: { im: flat ? im : { v1: im }, cardkit: { v1: { card } } }, im, card, calls }
+}
+
+function fakeSdk({ start, close, withClose = true, withStatus = true } = {}) {
+  const sockets = [], dispatchers = [], clients = []
+  class Client {
+    constructor(options) {
+      clients.push(options)
+      Object.assign(this, fakeClient().client)
+    }
+  }
+  class EventDispatcher {
+    register(events) {
+      dispatchers.push(events)
+      return this
+    }
+  }
+  class WSClient {
+    constructor(options) {
+      this.options = options
+      this.state = 'connecting'
+      this.closes = []
+      sockets.push(this)
+      if (!withClose) this.close = undefined
+      if (!withStatus) this.getConnectionStatus = undefined
+    }
+    start(details) {
+      this.dispatcher = details.eventDispatcher
+      return start?.(this)
+    }
+    close(details) {
+      this.closes.push(details)
+      return close?.(this)
+    }
+    getConnectionStatus() { return { state: this.state, reconnectAttempts: 2 } }
+  }
+  const sdk = { Client, EventDispatcher, WSClient, Domain: { Lark: 'lark-domain', Feishu: 'feishu-domain' }, AppType: { SelfBuild: 'self-built' }, LoggerLevel: { warn: 2 } }
+  return { sdk, sockets, dispatchers, clients }
+}
+
+function connectionOptions(sdk, more = {}) {
+  return { sdk, appId: 'id', appSecret: 'test-secret', onMessage() {}, log: { info() {}, error() {} }, ...more }
+}
+
+test('connect dispatches normalized callbacks, exposes SDK status, and filters replaced connections', async () => {
+  const fixture = fakeSdk()
+  const actions = [], messages = [], notices = [], logs = []
+  const toast = { toast: { type: 'success', content: '已更新' } }
+  const first = await connectFeishu(connectionOptions(fixture.sdk, {
+    domain: 'lark', log: { info: text => logs.push(text), error: text => logs.push(text) },
+    onMessage: event => { if (event.messageId === 'fail') throw new Error('message error'); messages.push(event) },
+    onNotice: event => { if (event.chatId === 'fail') throw 'notice error'; notices.push(event) },
+    onAction: event => { if (event.openId === 'fail') throw new Error('action error'); actions.push(event); return toast },
+  }))
+  const socket = fixture.sockets[0]
+  try {
+    const events = fixture.dispatchers[0]
+    assert.deepEqual(fixture.clients[0], { appId: 'id', appSecret: 'test-secret', domain: 'lark-domain', appType: 'self-built' })
+    assert.equal(socket.options.loggerLevel, 2)
+    assert.deepEqual(getConnectionStatus(), { state: 'connecting', online: false, reconnectAttempts: 2 })
+    socket.state = 'connected'
+    assert.equal(getConnectionStatus(first.client).online, true)
+    assert.equal(getConnectionStatus(first).online, true)
+    assert.deepEqual(getConnectionStatus({}), stopped)
+    assert.deepEqual(getConnectionStatus(null), stopped)
+    await events[eventNames.message]({ event: { message: { message_id: 'message', content: '{"text":"body"}' } } })
+    await events[eventNames.added]({ operator_id: { open_id: 'operator' } })
+    await events[eventNames.entered]({ chat_id: 'chat' })
+    assert.deepEqual(await events[eventNames.action]({ operator: { open_id: 'real' } }), toast)
+    assert.equal(messages[0].content.text, 'body')
+    assert.deepEqual(notices.map(notice => notice.kind), ['bot-added', 'p2p-entered'])
+    assert.equal(actions[0].openId, 'real')
+    await events[eventNames.message]({ message: { message_id: 'fail' } })
+    await events[eventNames.added]({ chat_id: 'fail' })
+    assert.deepEqual(await events[eventNames.action]({ operator: { open_id: 'fail' } }), {})
+    assert.deepEqual(logs, ['飞书长连接已启动，状态: connecting', '飞书消息处理失败: message error', '飞书事件处理失败: notice error', '飞书卡片处理失败: action error'])
+
+    const secondFixture = fakeSdk({ withClose: false, withStatus: false })
+    const second = await connectFeishu(connectionOptions(secondFixture.sdk))
+    try {
+      assert.equal(secondFixture.clients[0].domain, 'feishu-domain')
+      assert.deepEqual(getConnectionStatus(second), { state: 'connecting', online: false })
+      assert.deepEqual(getConnectionStatus(first), { state: 'stopped', online: false, reconnectAttempts: 2 })
+      assert.deepEqual(socket.closes, [{ force: true }, { force: true }])
+      await events[eventNames.message]({ message: { message_id: 'ignored' } })
+      await events[eventNames.added]({ chat_id: 'ignored' })
+      assert.deepEqual(await events[eventNames.action]({}), {})
+      assert.deepEqual([messages.length, notices.length, actions.length], [1, 2, 1])
+      const noCallbacks = secondFixture.dispatchers[0]
+      await noCallbacks[eventNames.entered]({ chat_id: 'no callback' })
+      assert.deepEqual(await noCallbacks[eventNames.action]({}), {})
+      await assert.rejects(replyText(first.client, 'original', 'ignored'), /连接已停止/)
+    } finally {
+      const pending = second.stop()
+      assert.equal(second.stop(), pending)
+      await pending
+      assert.deepEqual(getConnectionStatus(second.client), stopped)
+    }
+  } finally {
+    await first.stop()
+  }
+  assert.deepEqual(getConnectionStatus(), stopped)
+})
+
+test('concurrent starts release the previous socket and reject superseded connections', async () => {
+  const beginning = Promise.withResolvers()
+  const finishing = Promise.withResolvers()
+  const fixture = fakeSdk({ start() { beginning.resolve(); return finishing.promise } })
+  const first = connectFeishu(connectionOptions(fixture.sdk))
+  const firstFailed = assert.rejects(first, /连接已停止/)
+  await beginning.promise
+  const second = connectFeishu(connectionOptions(fixture.sdk))
+  const secondFailed = assert.rejects(second, /已被后续连接替代/)
+  const third = connectFeishu(connectionOptions(fixture.sdk))
+  assert.equal(getConnectionStatus().state, 'connecting')
+  finishing.resolve()
+  await Promise.all([firstFailed, secondFailed])
+  const active = await third
+  try {
+    assert.equal(fixture.sockets.length, 2)
+    assert.equal(fixture.sockets[0].closes.length, 2)
+  } finally { await active.stop() }
+
+  const broken = fakeSdk({ start() { throw new Error('start broken') } })
+  await assert.rejects(connectFeishu(connectionOptions(broken.sdk)), /start broken/)
+  assert.deepEqual(getConnectionStatus(), stopped)
+})
+
+test('default connection loads the installed SDK while SDK socket operations stay local', async t => {
+  const starts = t.mock.method(WSClient.prototype, 'start', async () => {})
+  t.mock.method(WSClient.prototype, 'close', () => {})
+  const log = t.mock.method(console, 'info', () => {})
+  const { log: _override, ...options } = connectionOptions(undefined)
+  const connection = await connectFeishu(options)
+  try {
+    assert.equal(starts.mock.callCount(), 1)
+    assert.equal(log.mock.calls.filter(({ arguments: args }) => String(args[0]).startsWith('飞书长连接已启动')).length, 1)
+    assert.equal(getConnectionStatus(connection.client).online, false)
+  } finally { await connection.stop() }
+
+  // Supersede the connection while its dynamic SDK import is resolving.
+  const old = connectFeishu(options)
+  const rejected = assert.rejects(old, /连接已停止/)
+  await Promise.resolve()
+  const current = await connectFeishu(connectionOptions(fakeSdk().sdk))
+  try { await rejected } finally { await current.stop() }
+})
+
+test('normalizes message identifiers and leaves post text, image and file extraction predictable', () => {
+  const source = { event: {
+    message: { message_id: 'm', chat_id: 'c', chat_type: 'p2p', message_type: 'text', content: '{"text":" @_user_1 hello <at id=1>name</at> "}', mentions: [{ key: '@_user_1' }] },
+    sender: { sender_type: 'user', sender_id: { open_id: 'o', user_id: 'u', union_id: 'union' } },
+  } }
+  const message = normalizeEvent(source)
+  assert.deepEqual({ ...message, content: undefined }, { messageId: 'm', chatId: 'c', chatType: 'p2p', messageType: 'text', content: undefined, mentions: [{ key: '@_user_1' }], openId: 'o', userId: 'u', unionId: 'union', senderType: 'user' })
+  assert.equal(messageText(message), 'hello')
+  assert.deepEqual(normalizeEvent(undefined).content, {})
+  assert.equal(messageText(normalizeEvent({ message: { content: 'unencoded' } })), 'unencoded')
+  assert.deepEqual(normalizeEvent({ message: { mentions: 'invalid' } }).mentions, [])
+  assert.equal(messageText(normalizeEvent({ message: { content: 'null' } })), '')
+  assert.equal(messageText(normalizeEvent({ message: { message_type: 'post', content: {} } })), '')
+  const content = { title: 'heading', image_key: 'image-0', content: [null, [{ tag: 'text', text: 'a' }, { tag: 'a', href: 'https://example.com' }, { tag: 'a' }, { tag: 'at' }, { tag: 'img', image_key: 'image-1' }, { tag: 'img', image_key: '' }, { tag: 'img', image_key: 1 }, null]] }
+  const post = normalizeEvent({ message: { message_type: 'post', content } })
+  assert.equal(post.content, content)
+  assert.equal(messageText(post), 'heading\nahttps://example.com')
+  assert.deepEqual(imageKeys(post), ['image-1'])
+  assert.deepEqual(imageKeys({ ...post, messageType: 'image' }), ['image-0', 'image-1'])
+  assert.deepEqual(imageKeys({ messageType: 'image', content: { image_key: 1 } }), [])
+  assert.deepEqual(imageKeys({ messageType: 'image', content: { image_key: '' } }), [])
+  assert.equal(fileRef(post), undefined)
+  assert.equal(fileRef({ messageType: 'file' }), undefined)
+  assert.deepEqual(fileRef({ messageType: 'file', content: { file_key: 'f' } }), { fileKey: 'f', fileName: 'attachment' })
+  assert.deepEqual(fileRef({ messageType: 'file', content: { file_key: 'f', file_name: 'note.txt' } }), { fileKey: 'f', fileName: 'note.txt' })
+})
+
+test('callback scalars retain verified identity, bound field lengths, and discard unsafe keys', () => {
+  const raw = JSON.parse('{"__proto__":"x","constructor":"x","prototype":"x","openId":"spoof","flag":true,"page":2,"nested":{"x":1},"blank":null}')
+  Object.assign(raw, { ['x'.repeat(81)]: 'too long', long: 'c'.repeat(2049), infinity: Infinity })
+  for (let index = 0; index < 30; index++) raw[`key_${index}`] = index
+  const action = normalizeAction({ operator: { open_id: 'real' }, open_message_id: 'outer-message', open_chat_id: 'outer-chat', context: { open_message_id: 'inner-message' }, action: { value: raw } })
+  assert.equal(action.openId, 'real')
+  assert.equal(action.chatId, 'outer-chat')
+  assert.equal(action.messageId, 'inner-message')
+  assert.equal(action.sourceMessageId, 'inner-message')
+  assert.equal(action.value.long.length, 2048)
+  assert.equal(action.value.page, 2)
+  assert.equal(action.value.flag, true)
+  for (const key of ['__proto__', 'constructor', 'prototype', 'nested', 'blank', 'infinity', 'key_29', 'x'.repeat(81)]) assert.equal(Object.hasOwn(action.value, key), false)
+  assert.equal(normalizeAction({ open_message_id: 'outer', context: { open_chat_id: 'inner' } }).messageId, 'outer')
+  assert.deepEqual(normalizeAction({ action: { value: [] }, open_message_id: 15 }).value, {})
+  assert.deepEqual(normalizeAction({ action: { value: 'bad' } }).value, {})
+  assert.deepEqual(normalizeAction(null), { openId: '', chatId: '', messageId: '', sourceMessageId: '', value: {} })
+  assert.deepEqual(normalizeNotice('p2p-entered', { event: { chat_id: 'c', operator: { open_id: 'o', user_id: 'u', union_id: 'un' }, name: 'bot' } }), { kind: 'p2p-entered', chatId: 'c', openId: 'o', userId: 'u', unionId: 'un', name: 'bot' })
+})
+
+test('chat text and replies preserve UTF-8 and JSON budgets and stable delivery keys', async () => {
+  const { client, calls, im } = fakeClient({ flat: true })
+  const text = '😀字"\\'.repeat(1700)
+  await sendTextToChat(client, 'chat', text)
+  const outbound = calls.splice(0)
+  assert.ok(outbound.length > 1)
+  assert.ok(outbound.every(({ request }) => request.params.receive_id_type === 'chat_id' && request.data.receive_id === 'chat' && Buffer.byteLength(request.data.content) <= 8011))
+  assert.equal(outbound.map(({ request }) => JSON.parse(request.data.content).text).join(''), text)
+  assert.deepEqual(await sendTextToChat(client, 'chat', ''), [])
+
+  let attempts = 0
+  const reply = im.message.reply
+  im.message.reply = async request => {
+    const result = await reply(request)
+    if (++attempts === 2) throw new Error('timeout')
+    return result
+  }
+  await assert.rejects(replyText(client, 'original', text, 'key'), /timeout/)
+  await replyText(client, 'original', text, { deliveryKey: 'key', isActive: () => true })
+  assert.deepEqual(calls.slice(0, 2), calls.slice(2, 4))
+  assert.notEqual(calls[0].request.data.uuid, calls[1].request.data.uuid)
+  await replyText(client, 'original', 'body', { footerData })
+  assert.match(JSON.parse(calls.at(-1).request.data.content).text, /^body\n\n────────\n[\s\S]*HOST-X/)
+  await replyText(client, 'original', 'body', null)
+  assert.equal(JSON.parse(calls.at(-1).request.data.content).text, 'body')
+  await assert.rejects(replyText(client, 'original', 'revoked', { isActive: () => false }), /DELIVERY_REVOKED/)
+  im.message.reply = async () => undefined
+  await assert.rejects(replyText(client, 'original', 'body'), /无响应码/)
+})
+
+test('navigation and rich results retain target, footer placement and retry UUIDs', async () => {
+  const { client, calls, im } = fakeClient()
+  const card = { schema: '2.0', body: { elements: [{ element_id: 'valid_01' }] } }
+  await replyNavigation(client, 'origin', card)
+  await refreshNavigation(client, 'card-message', card)
+  assert.deepEqual(JSON.parse(calls[0].request.data.content), card)
+  assert.deepEqual(calls.map(({ request }) => request.path.message_id), ['origin', 'card-message'])
+  assert.equal(calls[0].request.data.uuid.length, 36)
+  const text = '正文'.repeat(4000)
+  await replyResult(client, 'origin', text, { deliveryKey: 'fixed', footerData })
+  const chunks = calls.splice(2)
+  assert.ok(chunks.length > 1)
+  for (const [index, { request }] of chunks.entries()) {
+    const elements = JSON.parse(request.data.content).body.elements
+    assert.equal(request.path.message_id, 'origin')
+    assert.equal(elements[0].tag, 'markdown')
+    assert.equal(elements.some(element => element.tag === 'div'), index === chunks.length - 1)
+  }
+  await replyResult(client, 'origin', text, { deliveryKey: 'fixed', footerData })
+  assert.deepEqual(calls.slice(2), chunks)
+  await replyResult(client, 'origin', '', { footerData })
+  assert.match(JSON.parse(calls.at(-1).request.data.content).body.elements.at(-1).text.content, /HOST-X/)
+  assert.deepEqual(await replyResult(client, 'origin', ''), [])
+  im.message.reply = async () => ({ code: 42, msg: 'rejected' })
+  await assert.rejects(replyResult(client, 'origin', 'body'), /42 rejected/)
+})
+
+test('reaction lifecycle and stopped clients reject outgoing messages', async () => {
+  const { client, calls, im } = fakeClient()
+  assert.equal(await addReaction(client, 'original', 'DONE'), 'r1')
+  assert.equal(await deleteReaction(client, 'original'), undefined)
+  await deleteReaction(client, 'original', 'r1')
+  assert.deepEqual(calls.map(({ method }) => method), ['reaction', 'deleteReaction'])
+  im.messageReaction.create = async () => ok()
+  await assert.rejects(addReaction(client, 'original', 'DONE'), /未|没有返回 reaction_id/)
+  stopSending()
+  stopSending(client)
+  for (const attempt of [
+    () => openCard(client, 'id', 'x'), () => addReaction(client, 'id', 'DONE'), () => deleteReaction(client, 'id', 'r1'),
+    () => replyResult(client, 'id', 'x'), () => replyNavigation(client, 'id', {}), () => refreshNavigation(client, 'id', {}),
+    () => sendTextToChat(client, 'id', 'x'), () => sendFile(client, 'id', Buffer.alloc(0)),
+  ]) await assert.rejects(attempt(), /连接已停止/)
+})
+
+test('card element validation checks definitions and batch target references', () => {
+  const value = [{ element_id: 'same' }, { params: { element_id: 'same', element_ids: ['same', 'same'] } }, { target_element_id: 'same', other: null }]
+  assert.equal(validateElementIds(value), value)
+  assert.equal(validateElementIds(1), 1)
+  assert.throws(() => validateElementIds({ element_ids: 'x' }), { permanent: true })
+  for (const id of [0, '_bad', 'a'.repeat(21)]) assert.throws(() => validateElementIds({ element_id: id }), { code: 'INVALID_ELEMENT_ID', permanent: true })
+  assert.throws(() => validateElementIds([{ element_id: 'same' }, { element_id: 'same' }]), { code: 'DUPLICATE_ELEMENT_ID', permanent: true })
+})
+
+test('card queue snapshots deltas, retries exact batch sequences, and writes a full header change', async () => {
+  const fixture = fakeClient()
+  const { client, calls } = fixture
+  const card = await openCard(client, 'original', { hostname: 'host', workspace: 'repo' }, { isActive: () => true })
+  assert.equal(card.sequence, 0)
+  assert.equal(card.messageId, 'reply1')
+  assert.equal(card.sourceMessageId, 'original')
+  assert.equal(JSON.parse(calls[0].request.data.data).header.title.content, 'DSH · 处理中 · host · repo')
+  assert.deepEqual(JSON.parse(calls[1].request.data.content), { type: 'card', data: { card_id: 'card1' } })
+  assert.equal(await updateCard(client, card), undefined)
+  const requests = []
+  fixture.card.batchUpdate = async request => {
+    requests.push(request)
+    return requests.length === 1 ? { code: 2200 } : ok()
+  }
+  const payload = { thinking: [{ id: 'a', text: 'captured before queue' }] }
+  const first = updateCard(client, card, payload)
+  payload.thinking[0].text = 'mutated after enqueue'
+  await assert.rejects(first, /2200/)
+  assert.equal(card.unsent.operation, 'batchUpdate')
+  delete card.unsent.operation
+  await Promise.all([
+    updateCard(client, card, { thinking: [{ id: 'b', text: 'second' }] }),
+    closeCard(client, card, 'third'),
+  ])
+  assert.deepEqual(requests[0], requests[1])
+  assert.equal(requests[0].data.sequence, 1)
+  assert.equal(requests[2].data.sequence, 2)
+  const updated = calls.find(({ method }) => method === 'card.update').request
+  assert.equal(updated.data.sequence, 3)
+  assert.equal(JSON.parse(updated.data.card.data).header.template, 'green')
+  assert.equal(card.closed, true)
+  assert.equal(card.unsent, undefined)
+  assert.deepEqual(card.model.data.lanes.thinking.map(row => row.text), ['captured before queue', 'second', 'third'])
+  await closeCard(client, card, {}, 'failed')
+  assert.equal(card.model.data.status, 'failed')
+  await closeCard(client, card, { status: '处理未完成', summary: 'payload summary' })
+  assert.equal(card.model.data.status, '处理未完成')
+  await closeCard(client, card, undefined)
+  assert.equal(card.model.data.status, '已完成')
+  await closeCard(client, card, { status: '未回传' })
+  assert.equal(card.model.data.status, '未回传')
+  await closeCard(client, card, 'other', '结果待重发')
+  assert.equal(card.model.data.status, '结果待重发')
+})
+
+test('progress cards revoke delivery both at queue and batch boundaries', async () => {
+  const { client, calls, card: api } = fakeClient()
+  await assert.rejects(openCard(client, 'original', {}, { isActive: () => false }), /DELIVERY_REVOKED/)
+  assert.equal(calls.length, 0)
+  let activeChecks = 0
+  await assert.rejects(openCard(client, 'original', {}, { isActive: () => ++activeChecks === 1 }), /DELIVERY_REVOKED/)
+  assert.equal(calls.length, 1)
+  const card = await openCard(client, 'original')
+  card.isMuted = () => true
+  await assert.rejects(updateCard(client, card, 'ignored'), /DELIVERY_REVOKED/)
+  let muteChecks = 0
+  card.isMuted = () => ++muteChecks > 1
+  await assert.rejects(updateCard(client, card, 'not yet sent'), /DELIVERY_REVOKED/)
+  assert.equal(card.unsent.operation, 'batchUpdate')
+  assert.equal(calls.length, 3)
+  delete card.isMuted
+  await updateCard(client, card, 'finally sent')
+  assert.equal(card.unsent, undefined)
+  api.create = async () => ok()
+  await assert.rejects(openCard(client, 'original'), /没有返回卡片 ID/)
+})
+
+test('permanent card failures persist safe diagnostics and refuse identical replays', async () => {
+  const fixture = fakeClient()
+  const { client } = fixture
+  const card = await openCard(client, 'original')
+  const original = fixture.card.batchUpdate
+  fixture.card.batchUpdate = async () => ({ code: 300313, msg: 'secret request body and headers' })
+  await assert.rejects(updateCard(client, card, 'blocked'), {
+    message: '进度卡片更新被拒绝: code=300313, HTTP=unknown', code: 300313, permanent: true,
+  })
+  assert.deepEqual(card.lastError, { operation: 'card.batchUpdate', code: 300313, httpStatus: undefined, permanent: true })
+  assert.equal(card.unsent, undefined)
+  await assert.rejects(updateCard(client, card, 'blocked'), /相同请求已被永久拒绝: code=300313/)
+  delete card.lastError
+  await assert.rejects(updateCard(client, card, 'blocked'), /相同请求已被永久拒绝: code=unknown/)
+  fixture.card.batchUpdate = original
+  await updateCard(client, card, 'corrected')
+  assert.equal(card.lastError, undefined)
+  assert.equal(card.rejectedFingerprint, undefined)
+
+  const rejection = Object.assign(new Error('private details'), { response: { status: 400, data: { code: 300313 } } })
+  fixture.card.update = async () => { throw rejection }
+  await assert.rejects(closeCard(client, card, 'final'), { code: 'CARD_REQUEST_REJECTED', permanent: true })
+  assert.deepEqual(card.lastError, { operation: 'card.update', code: 'CARD_REQUEST_REJECTED', httpStatus: 400, permanent: true })
+  assert.equal(card.closed, undefined)
+
+  const restoreModel = createProgress().model
+  card.unsent = { operation: 'update', model: restoreModel, request: { path: { card_id: 'card1' }, data: { card: { data: '{"element_id":"9invalid"}' } } } }
+  await assert.rejects(updateCard(client, card, 'ignored'), /CARD_REQUEST_REJECTED/)
+  assert.equal(card.unsent, undefined)
+  card.unsent = { model: restoreModel, request: {} }
+  await assert.rejects(updateCard(client, card, 'ignored'), /CARD_REQUEST_REJECTED/)
+  assert.equal(card.unsent, undefined)
+  fixture.card.batchUpdate = async () => { throw { code: 0, statusCode: 429 } }
+  await assert.rejects(updateCard(client, card, 'retry me'), { code: 0 })
+  assert.equal(card.unsent.operation, 'batchUpdate')
+  fixture.card.batchUpdate = original
+  await updateCard(client, card, 'next')
+  assert.equal(card.unsent, undefined)
+})
+
+test('attachments clean staging streams and use stable reply UUIDs despite fresh upload keys', async () => {
+  for (const [type, send, defaultName] of [['image', sendImage, 'image.png'], ['file', sendFile, 'attachment.bin']]) {
+    const { client, im } = fakeClient()
+    const requests = [], uploads = []
+    im[type].create = async request => {
+      const stream = request.data[type]
+      const bytes = []
+      for await (const part of stream) bytes.push(part)
+      uploads.push({ request, path: stream.path, bytes: Buffer.concat(bytes) })
+      return { [`${type}_key`]: `upload-${uploads.length}` }
+    }
+    im.message.reply = async request => {
+      requests.push(request)
+      if (requests.length === 1) throw new Error('ambiguous timeout')
+      return ok()
+    }
+    const bytes = Buffer.from('fake attachment')
+    await assert.rejects(send(client, 'original', bytes, 'name.bin', 'attachment-key'), /ambiguous timeout/)
+    await send(client, 'original', bytes, 'name.bin', { deliveryKey: 'attachment-key', isActive: () => true })
+    await send(client, 'original', Buffer.from('different content'), 'name.bin', 'attachment-key')
+    await send(client, 'original', bytes)
+    assert.equal(requests[0].data.uuid, requests[1].data.uuid)
+    assert.notEqual(requests[0].data.content, requests[1].data.content)
+    assert.notEqual(requests[1].data.uuid, requests[2].data.uuid)
+    assert.equal(requests[3].data.uuid.length, 36)
+    assert.equal(requests[1].path.message_id, 'original')
+    assert.deepEqual(uploads[0].bytes, bytes)
+    assert.equal(basename(uploads[3].path), defaultName)
+    if (type === 'file') assert.equal(uploads[3].request.data.file_name, defaultName)
+    for (const { path } of uploads) await assert.rejects(stat(dirname(path)), { code: 'ENOENT' })
+    let checks = 0
+    await assert.rejects(send(client, 'original', bytes, undefined, { isActive: () => ++checks < 2 }), /DELIVERY_REVOKED/)
+    assert.equal(uploads.length, 4)
+    checks = 0
+    await assert.rejects(send(client, 'original', bytes, undefined, { isActive: () => ++checks < 3 }), /DELIVERY_REVOKED/)
+    assert.equal(uploads.length, 5)
+    assert.equal(requests.length, 4)
+  }
+})
+
+test('attachment staging sanitizes local names and leaves the SDK display filename intact', async () => {
+  const { client, im } = fakeClient()
+  const sent = []
+  im.file.create = async ({ data }) => {
+    for await (const _part of data.file) { /* Consume the SDK stream. */ }
+    sent.push([data.file_name, basename(data.file.path)])
+    return { file_key: 'asset' }
+  }
+  await sendFile(client, 'original', Buffer.from('x'), 'sample?/name.pdf')
+  await sendFile(client, 'original', Buffer.from('x'), '..')
+  assert.deepEqual(sent, [['sample?/name.pdf', 'sample__name.pdf'], ['..', 'upload']])
+})
+
+test('upload key extraction accepts wrapped and raw responses and rejects SDK errors or empty keys', () => {
+  assert.equal(uploadKey(ok({ file_key: 'f' }), 'file_key', 'upload'), 'f')
+  assert.equal(uploadKey({ image_key: 'i' }, 'image_key', 'upload'), 'i')
+  assert.throws(() => uploadKey({ code: 13 }, 'image_key', 'upload'), { code: 13 })
+  assert.throws(() => uploadKey({ data: { image_key: '  ' } }, 'image_key', 'upload'), /未返回有效资源标识/)
+  assert.throws(() => uploadKey(undefined, 'file_key', 'upload'), /未返回有效资源标识/)
+})
+
+test('resource download reads SDK buffers and async streams with a bounded size', async () => {
+  const { client, im, calls } = fakeClient()
+  assert.deepEqual(await downloadResource(client, 'original', 'file', 'file'), Buffer.from('download'))
+  assert.deepEqual(calls[0].request, { path: { message_id: 'original', file_key: 'file' }, params: { type: 'file' } })
+  im.messageResource.get = async () => undefined
+  assert.deepEqual(await downloadResource(client, 'original', 'file', 'image'), Buffer.alloc(0))
+  im.messageResource.get = async () => ({ data: Buffer.from('wrapped') })
+  assert.deepEqual(await downloadResource(client, 'original', 'file', 'image'), Buffer.from('wrapped'))
+  im.messageResource.get = async () => ({ label: 'A', async *getReadableStream() { yield Buffer.from(this.label); yield Buffer.from('BC') } })
+  assert.deepEqual(await downloadResource(client, 'original', 'file', 'image'), Buffer.from('ABC'))
+  im.messageResource.get = async () => ({ async *[Symbol.asyncIterator]() { yield Buffer.alloc(20 * 1024 * 1024 + 1) } })
+  await assert.rejects(downloadResource(client, 'original', 'file', 'file'), /超过 20MB/)
+  im.messageResource.get = async () => ({ getReadableStream: () => null })
+  await assert.rejects(downloadResource(client, 'original', 'file', 'file'), /无法读取/)
+  im.messageResource.get = async () => ({ unexpected: true })
+  await assert.rejects(downloadResource(client, 'original', 'file', 'file'), /无法读取/)
+})
+
+test('image sniffing accepts common byte signatures including views and rejects unknown bytes', () => {
+  for (const [bytes, mime] of [
+    [Buffer.from([0x89, 0x50, 0, 0, 0, 0, 0, 0]), 'image/png'], [Uint8Array.of(0xff, 0xd8, 0xff), 'image/jpeg'],
+    [Buffer.from('offsetRIFF0000WEBP').subarray(6), 'image/webp'], [Buffer.from('GIF87a'), 'image/gif'], [Buffer.from('GIF89a'), 'image/gif'],
+    [Buffer.alloc(0), undefined], [Buffer.from('RIFF0000WAVE'), undefined], [Buffer.from('OTHER0000PAYLOAD'), undefined],
+    [Buffer.from([0x89, 0, 0, 0, 0, 0, 0, 0]), undefined], [Buffer.from([0xff, 0, 0]), undefined],
+  ]) assert.equal(sniffImageType(bytes), mime)
+})

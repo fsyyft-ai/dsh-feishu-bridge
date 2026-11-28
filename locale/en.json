@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "dsh-feishu-bridge",
-    "description": "Initial DeepSeek Harness Host plugin scaffold for a Feishu bridge. No Feishu integration is available in this release."
+    "title": "Feishu session bridge",
+    "description": "One Feishu bot discovers and continues existing sessions in this DSH profile. Open Plugins, select Feishu session bridge, and enter the app id, app secret, and allowed open_id values in the configuration section. Commands are English: /help, /workspaces, /use, /sessions, /switch, /new, and /compact. Ordinary messages wait until the current turn ends. Accepted requests receive Get, execution shows OnIt, and grouped progress cards preserve expanded panels. Independent rich results quote the trigger before Done. Button navigation, result resend, message settings and manual diagnostics are available. Only Feishu-originated turns are returned, including images and files. The session log stays in DSH, so the desktop and Agent Anywhere can still read it."
   }
 }

@@ -1,0 +1,666 @@
+// Copyright (c) 2027 fsyyft-ai
+// Licensed under the MIT License. See the LICENSE file in the project root.
+// SPDX-License-Identifier: MIT
+
+import { Buffer } from 'node:buffer'
+import { createHash, randomUUID } from 'node:crypto'
+import { createReadStream } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Client as LarkClient, WSClient as LarkSocket } from '@larksuiteoapi/node-sdk'
+
+import { createProgress, updateProgress, resultCard, resultChunks } from './transport/cards.js'
+import type { ProgressModel, ProgressPayload } from './transport/cards.js'
+import { formatReplyFooter } from './reply-footer.js'
+
+type SdkModule = typeof import('@larksuiteoapi/node-sdk')
+type SdkIm = LarkClient['im']['v1']
+type SdkCard = LarkClient['cardkit']['v1']['card']
+type Im = {
+  message: Pick<SdkIm['message'], 'create' | 'reply' | 'patch'>
+  messageReaction: Pick<SdkIm['messageReaction'], 'create' | 'delete'>
+  messageResource: Pick<SdkIm['messageResource'], 'get'>
+  image: Pick<SdkIm['image'], 'create'>
+  file: Pick<SdkIm['file'], 'create'>
+}
+export interface FeishuClient {
+  im: { v1: Im } | Im
+  cardkit: { v1: { card: Pick<SdkCard, 'create' | 'update' | 'batchUpdate'> } }
+}
+
+export interface FeishuConnectionStatus {
+  state: string
+  online: boolean
+  lastConnectTime?: number
+  nextConnectTime?: number
+  reconnectAttempts?: number
+}
+export interface FeishuConnection {
+  client: FeishuClient
+  getConnectionStatus(): FeishuConnectionStatus
+  stop(): Promise<void>
+}
+
+type EventHandlers = Record<string, (event: unknown) => Promise<unknown>>
+interface Dispatcher { register(events: EventHandlers): Dispatcher }
+interface Socket {
+  start(input: { eventDispatcher: Dispatcher }): Promise<void> | void
+  close?(input: { force: boolean }): Promise<void> | void
+  getConnectionStatus?(): Omit<FeishuConnectionStatus, 'online'>
+}
+export interface FeishuSdk {
+  Client: new (options: ConstructorParameters<typeof LarkClient>[0]) => FeishuClient
+  EventDispatcher: new (options: object) => Dispatcher
+  WSClient: new (options: ConstructorParameters<typeof LarkSocket>[0]) => Socket
+  Domain: Pick<SdkModule['Domain'], 'Lark' | 'Feishu'>
+  AppType: Pick<SdkModule['AppType'], 'SelfBuild'>
+  LoggerLevel: Pick<SdkModule['LoggerLevel'], 'warn'>
+}
+
+type NoticeKind = 'bot-added' | 'p2p-entered'
+interface ConnectOptions {
+  appId: string
+  appSecret: string
+  domain?: string
+  onMessage(event: FeishuEvent): unknown
+  onNotice?(event: FeishuNotice): unknown
+  onAction?(event: FeishuAction): unknown
+  log?: Pick<Console, 'info' | 'error'>
+  sdk?: FeishuSdk
+}
+
+type StartingConnection = Omit<FeishuConnection, 'client'> & { client?: FeishuClient }
+const connectionHandles = new WeakMap<object, StartingConnection>()
+const stoppedClients = new WeakSet<object>()
+export function stopSending(client?: FeishuClient | null) {
+  if (client) stoppedClients.add(client)
+}
+function assertActive(client: FeishuClient) {
+  if (stoppedClients.has(client)) throw new Error('飞书连接已停止')
+}
+
+const GLOBAL_CONNECTION = '__feishuBridgeConnection'
+const connections = globalThis as typeof globalThis & { [GLOBAL_CONNECTION]?: StartingConnection }
+export async function connectFeishu({ appId, appSecret, domain, onMessage, onNotice, onAction, log = console, sdk }: ConnectOptions): Promise<FeishuConnection> {
+  // Reserve ownership before the first await so concurrent reconnects cannot both win.
+  const previous = connections[GLOBAL_CONNECTION]
+  let active = true
+  let ws: Socket | undefined
+  let stopPromise: Promise<void> | undefined
+  const started = Promise.withResolvers<void>()
+  const ownsConnection = () => active && connections[GLOBAL_CONNECTION] === handle
+  const handle: StartingConnection = {
+    client: undefined,
+    getConnectionStatus() {
+      const status = ws?.getConnectionStatus?.() ?? { state: active ? 'connecting' : 'stopped' }
+      return { ...status, state: active ? status.state : 'stopped', online: active && status.state === 'connected' }
+    },
+    stop() {
+      if (stopPromise) return stopPromise
+      active = false
+      stopSending(handle.client)
+      ws?.close?.({ force: true })
+      if (connections[GLOBAL_CONNECTION] === handle) connections[GLOBAL_CONNECTION] = undefined
+      stopPromise = started.promise.then(() => ws?.close?.({ force: true }))
+      return stopPromise
+    },
+  }
+  connections[GLOBAL_CONNECTION] = handle
+  try {
+    await previous?.stop()
+    if (!active) throw new Error('飞书连接已被后续连接替代')
+    const lark: FeishuSdk = sdk ?? await import('@larksuiteoapi/node-sdk')
+    if (!active) throw new Error('飞书连接已停止')
+    const base = { appId, appSecret, domain: domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu }
+    const client = new lark.Client({ ...base, appType: lark.AppType.SelfBuild })
+    const notice = async (kind: NoticeKind, event: unknown) => {
+      if (!ownsConnection()) return
+      try {
+        await onNotice?.(normalizeNotice(kind, event))
+      } catch (error) {
+        log.error(`飞书事件处理失败: ${errorMessage(error)}`)
+      }
+    }
+    const dispatcher = new lark.EventDispatcher({}).register({
+      'im.message.receive_v1': async event => {
+        if (!ownsConnection()) return
+        try {
+          await onMessage(normalizeEvent(event))
+        } catch (error) {
+          log.error(`飞书消息处理失败: ${errorMessage(error)}`)
+        }
+      },
+      'card.action.trigger': async event => {
+        if (!ownsConnection()) return {}
+        try {
+          return (await onAction?.(normalizeAction(event))) ?? {}
+        } catch (error) {
+          log.error(`飞书卡片处理失败: ${errorMessage(error)}`)
+        }
+        return {}
+      },
+      'im.chat.member.bot.added_v1': event => notice('bot-added', event),
+      'im.chat.access_event.bot_p2p_chat_entered_v1': event => notice('p2p-entered', event),
+    })
+    ws = new lark.WSClient({ ...base, loggerLevel: lark.LoggerLevel.warn })
+    handle.client = client
+    connectionHandles.set(client, handle)
+    await ws.start({ eventDispatcher: dispatcher })
+    if (!ownsConnection()) throw new Error('飞书连接已停止')
+    log.info(`飞书长连接已启动，状态: ${handle.getConnectionStatus().state}`)
+    started.resolve()
+    return handle as FeishuConnection
+  } catch (error) {
+    started.resolve()
+    await handle.stop()
+    throw error
+  }
+}
+
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error)
+export function getConnectionStatus(connection: FeishuConnection | FeishuClient | StartingConnection | null | undefined = connections[GLOBAL_CONNECTION]): FeishuConnectionStatus {
+  const handle = connectionHandles.get(connection as object) ?? connection
+  return (handle as StartingConnection | undefined)?.getConnectionStatus?.() ?? { state: 'stopped', online: false }
+}
+
+function fields(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' ? value as Record<string, unknown> : {}
+}
+function bodyOf(event: unknown) { return fields(fields(event).event ?? event) }
+function stringField(value: unknown): string | undefined { return typeof value === 'string' ? value : undefined }
+
+export interface FeishuAction {
+  openId: string
+  chatId: string
+  messageId: string
+  sourceMessageId: string
+  value: Record<string, string | boolean | number>
+}
+export function normalizeAction(event: unknown): FeishuAction {
+  const body = bodyOf(event)
+  const scalar = (value: unknown) => stringField(value)?.slice(0, 2048) ?? ''
+  const value: FeishuAction['value'] = {}
+  // Only accept bounded own scalar fields. Identity comes from operator and context.
+  const raw = fields(body.action).value
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [key, item] of Object.entries(raw).slice(0, 32)) {
+      if (['__proto__', 'constructor', 'prototype'].includes(key) || key.length > 80) continue
+      if (typeof item === 'string') value[key] = scalar(item)
+      else if (typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))) value[key] = item
+    }
+  }
+  const context = fields(body.context)
+  const messageId = scalar(context.open_message_id ?? body.open_message_id)
+  return { openId: scalar(fields(body.operator).open_id), chatId: scalar(context.open_chat_id ?? body.open_chat_id), messageId, sourceMessageId: messageId, value }
+}
+
+export interface FeishuNotice {
+  kind: NoticeKind
+  chatId: string
+  openId: string
+  userId: string
+  unionId: string
+  name: string
+}
+export function normalizeNotice(kind: NoticeKind, event: unknown): FeishuNotice {
+  const body = bodyOf(event)
+  const operator = fields(body.operator_id ?? body.operator)
+  return {
+    kind, chatId: stringField(body.chat_id) ?? '', openId: stringField(operator.open_id) ?? '',
+    userId: stringField(operator.user_id) ?? '', unionId: stringField(operator.union_id) ?? '', name: stringField(body.name) ?? '',
+  }
+}
+
+export interface FeishuEvent {
+  messageId?: string
+  chatId?: string
+  chatType?: string
+  messageType?: string
+  content: unknown
+  mentions: unknown[]
+  openId: string
+  userId: string
+  unionId: string
+  senderType: string
+}
+export function normalizeEvent(event: unknown): FeishuEvent {
+  const body = bodyOf(event)
+  const message = fields(body.message)
+  const sender = fields(body.sender)
+  const senderId = fields(sender.sender_id)
+  return {
+    messageId: stringField(message.message_id), chatId: stringField(message.chat_id),
+    chatType: stringField(message.chat_type), messageType: stringField(message.message_type),
+    content: parseContent(message.content), mentions: Array.isArray(message.mentions) ? message.mentions : [],
+    openId: stringField(senderId.open_id) ?? '', userId: stringField(senderId.user_id) ?? '',
+    unionId: stringField(senderId.union_id) ?? '', senderType: stringField(sender.sender_type) ?? '',
+  }
+}
+
+function parseContent(raw: unknown): unknown {
+  if (!raw) return {}
+  if (typeof raw === 'object') return raw
+  try {
+    return JSON.parse(String(raw))
+  } catch {
+    return { text: String(raw) }
+  }
+}
+
+export function messageText(event: Pick<FeishuEvent, 'content' | 'messageType'>): string {
+  const content = fields(event.content)
+  if (typeof content.text === 'string') return stripMentions(content.text)
+  if (event.messageType === 'post') return stripMentions(postText(content))
+  return ''
+}
+
+function postText(content: Record<string, unknown>) {
+  const rows: unknown[] = Array.isArray(content.content) ? content.content : []
+  const parts: unknown[] = [content.title]
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue
+    parts.push(row.map(fields).filter(item => item.tag === 'text' || item.tag === 'a').map(item => item.text || item.href || '').join(''))
+  }
+  return parts.filter(Boolean).join('\n')
+}
+
+export function imageKeys(event: Pick<FeishuEvent, 'content' | 'messageType'>): string[] {
+  const keys: string[] = []
+  const content = fields(event.content)
+  if (event.messageType === 'image' && typeof content.image_key === 'string' && content.image_key) keys.push(content.image_key)
+  const rows: unknown[] = Array.isArray(content.content) ? content.content : []
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue
+    for (const item of row.map(fields)) if (item.tag === 'img' && typeof item.image_key === 'string' && item.image_key) keys.push(item.image_key)
+  }
+  return keys
+}
+
+export function fileRef(event: Pick<FeishuEvent, 'content' | 'messageType'>) {
+  if (event.messageType !== 'file') return undefined
+  const content = fields(event.content)
+  const fileKey = stringField(content.file_key)
+  if (!fileKey) return undefined
+  return { fileKey, fileName: stringField(content.file_name) || 'attachment' }
+}
+
+function stripMentions(text: string) {
+  return text.replace(/@_user_\d+/g, '').replace(/<at[^>]*>.*?<\/at>/g, '').trim()
+}
+
+type DeliveryKey = string | number | boolean | bigint | symbol
+export interface DeliveryOptions {
+  deliveryKey?: DeliveryKey
+  footerData?: unknown
+  isActive?: () => boolean
+}
+type Delivery = DeliveryKey | DeliveryOptions | null | undefined
+function deliveryOptions(delivery: Delivery): DeliveryOptions {
+  if (typeof delivery === 'object') return delivery ?? {}
+  return { deliveryKey: delivery }
+}
+function assertDelivery(client: FeishuClient, options?: DeliveryOptions) {
+  assertActive(client)
+  if (options?.isActive && !options.isActive()) throw new Error('DELIVERY_REVOKED')
+}
+
+export async function sendTextToChat(client: FeishuClient, chatId: string, text: unknown) {
+  const responses = []
+  for (const chunk of textChunks(text)) {
+    assertActive(client)
+    responses.push(checkResponse(await im(client).message.create({
+      params: { receive_id_type: 'chat_id' },
+      data: { receive_id: chatId, msg_type: 'text', content: JSON.stringify({ text: chunk }) },
+    }), '发送文本'))
+  }
+  return responses
+}
+
+export async function replyText(client: FeishuClient, messageId: string, text: unknown, deliveryKey?: Delivery) {
+  const responses = []
+  const options = deliveryOptions(deliveryKey)
+  const footer = options.footerData ? formatReplyFooter(options.footerData) : ''
+  const content = footer ? String(text) + '\n\n────────\n' + footer : text
+  for (const [index, chunk] of textChunks(content).entries()) {
+    assertDelivery(client, options)
+    const uuid = deliveryUuid(options.deliveryKey, key => ['text', key, messageId, index, chunk])
+    responses.push(checkResponse(await im(client).message.reply({
+      path: { message_id: messageId }, data: { msg_type: 'text', content: JSON.stringify({ text: chunk }), uuid },
+    }), '回复文本'))
+  }
+  return responses
+}
+
+// Bound the encoded JSON as well as Unicode text and preserve surrogate pairs.
+function textChunks(text: unknown) {
+  const chunks: string[] = []
+  let chunk = '', size = 0
+  for (const char of String(text)) {
+    const bytes = Buffer.byteLength(JSON.stringify(char)) - 2
+    if (size + bytes > 8000) {
+      chunks.push(chunk)
+      chunk = ''
+      size = 0
+    }
+    chunk += char
+    size += bytes
+  }
+  if (chunk) chunks.push(chunk)
+  return chunks
+}
+
+export async function addReaction(client: FeishuClient, messageId: string, emojiType: string) {
+  assertActive(client)
+  const response = checkResponse(await im(client).messageReaction.create({
+    path: { message_id: messageId }, data: { reaction_type: { emoji_type: emojiType } },
+  }), '添加表情')
+  const id = response.data?.reaction_id
+  if (!id) throw new Error('飞书没有返回 reaction_id')
+  return id
+}
+
+export async function deleteReaction(client: FeishuClient, messageId: string, reactionId?: string | null) {
+  if (!reactionId) return
+  assertActive(client)
+  return checkResponse(await im(client).messageReaction.delete({
+    path: { message_id: messageId, reaction_id: reactionId },
+  }), '删除表情')
+}
+
+function permanentError(message: string, code?: string | number) {
+  return Object.assign(new Error(message), { permanent: true, code })
+}
+
+// Target references may repeat. Element definitions must be unique in their scope.
+export function validateElementIds<T>(value: T): T {
+  const definitions = new Set<string>()
+  const visit = (node: unknown, path = ''): void => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      node.forEach((item, index) => visit(item, `${path}/${index}`))
+      return
+    }
+    for (const [key, item] of Object.entries(node)) {
+      if (key === 'element_ids') {
+        if (!Array.isArray(item)) throw permanentError('卡片 element_ids 必须是数组')
+        item.forEach(id => visit({ target_element_id: id }, path))
+      }
+      if (key === 'element_id' || key === 'target_element_id') {
+        if (typeof item !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,19}$/.test(item)) {
+          throw permanentError('卡片 element_id 无效（需 1–20 位字母、数字、下划线，以字母开头）', 'INVALID_ELEMENT_ID')
+        }
+        const reference = key === 'target_element_id' || /\/params$/.test(path)
+        if (!reference) {
+          if (definitions.has(item)) throw permanentError(`卡片 element_id 重复: ${item}`, 'DUPLICATE_ELEMENT_ID')
+          definitions.add(item)
+        }
+      }
+      visit(item, `${path}/${key}`)
+    }
+  }
+  visit(value)
+  return value
+}
+
+type CardOperation = 'update' | 'batchUpdate'
+interface CardDiagnostic { operation: `card.${CardOperation}`; code: number | 'CARD_REQUEST_REJECTED'; httpStatus?: number; permanent: true }
+function cardErrorInfo(error: unknown, operation: CardOperation): CardDiagnostic | undefined {
+  const info = fields(error)
+  const response = fields(info.response)
+  const rawCode = info.code ?? fields(response.data).code
+  const code = Number(rawCode)
+  const status = Number(info.status ?? info.statusCode ?? response.status)
+  if (info.permanent || status === 400 || (Number.isFinite(code) && code !== 0 && ![2200, 429, 99991400, 99991401, 99991663].includes(code))) {
+    // Never persist SDK messages, request bodies, URLs, headers or credentials.
+    return { operation: `card.${operation}`, code: /^[0-9]+$/.test(String(info.code)) ? Number(info.code) : 'CARD_REQUEST_REJECTED', httpStatus: status || undefined, permanent: true }
+  }
+  return undefined
+}
+
+type UpdateRequest = NonNullable<Parameters<SdkCard['update']>[0]>
+type BatchRequest = NonNullable<Parameters<SdkCard['batchUpdate']>[0]>
+type CardBatch = { operation: 'update'; model: ProgressModel; request: UpdateRequest } | { operation?: 'batchUpdate'; model: ProgressModel; request: BatchRequest }
+export interface ProgressCard {
+  cardId: string
+  messageId?: string
+  sourceMessageId?: string
+  sequence: number
+  model: ProgressModel
+  isActive?: () => boolean
+  isMuted?: () => boolean
+  pending?: Promise<unknown>
+  unsent?: CardBatch
+  lastError?: CardDiagnostic
+  rejectedFingerprint?: string
+  closed?: boolean
+}
+
+const snapshotPayload = (payload: ProgressPayload): ProgressPayload => payload == null ? payload : JSON.parse(JSON.stringify(payload)) as ProgressPayload
+
+export async function openCard(client: FeishuClient, messageId: string, payload?: ProgressPayload, options?: DeliveryOptions): Promise<ProgressCard> {
+  const captured = snapshotPayload(payload)
+  assertDelivery(client, options)
+  const initial = createProgress(captured)
+  const created = checkResponse(await client.cardkit.v1.card.create({
+    data: { type: 'card_json', data: JSON.stringify(validateElementIds(initial.json)) },
+  }), '创建进度卡片')
+  const cardId = created.data?.card_id
+  if (!cardId) throw new Error('飞书没有返回卡片 ID')
+  assertDelivery(client, options)
+  const sent = checkResponse(await im(client).message.reply({
+    path: { message_id: messageId },
+    data: { msg_type: 'interactive', content: JSON.stringify({ type: 'card', data: { card_id: cardId } }), uuid: randomUUID() },
+  }), '发送进度卡片')
+  return { cardId, messageId: sent.data?.message_id, sourceMessageId: messageId, sequence: 0, model: initial.model, isActive: options?.isActive }
+}
+
+function assertNotMuted(card: ProgressCard) {
+  if (card.isMuted?.()) throw new Error('DELIVERY_REVOKED')
+}
+function enqueueCard<T>(client: FeishuClient, card: ProgressCard, operation: () => Promise<T>) {
+  const result = (card.pending ?? Promise.resolve()).then(() => {
+    assertNotMuted(card)
+    assertDelivery(client, card)
+    return operation()
+  })
+  card.pending = result.catch(() => {})
+  return result
+}
+
+async function flushCardBatch(client: FeishuClient, card: ProgressCard) {
+  const batch = card.unsent
+  if (!batch) return
+  assertDelivery(client, card)
+  assertNotMuted(card)
+  // Legacy persisted batches have no operation discriminator.
+  const operation = batch.operation === 'update' ? 'update' : 'batchUpdate'
+  const content = batch.operation === 'update' ? batch.request.data?.card?.data : batch.request.data?.actions
+  try {
+    // Restored cards cross the same validation boundary as new diffs.
+    if (content === undefined) throw permanentError('进度卡片更新缺少请求正文')
+    validateElementIds(JSON.parse(content))
+    const api = client.cardkit.v1.card
+    const response = batch.operation === 'update' ? await api.update(batch.request) : await api.batchUpdate(batch.request)
+    const result = checkResponse(response, '更新进度卡片')
+    card.model = batch.model
+    card.unsent = undefined
+    card.lastError = undefined
+    card.rejectedFingerprint = undefined
+    return result
+  } catch (error) {
+    const diagnostic = cardErrorInfo(error, operation)
+    if (diagnostic) {
+      card.unsent = undefined
+      card.rejectedFingerprint = sha256(content ?? '')
+      card.lastError = diagnostic
+      throw permanentError(`进度卡片更新被拒绝: code=${diagnostic.code}, HTTP=${diagnostic.httpStatus ?? 'unknown'}`, diagnostic.code)
+    }
+    throw error
+  }
+}
+
+async function writeCardContent(client: FeishuClient, card: ProgressCard, payload: ProgressPayload) {
+  // A timed-out request may already have applied. Replay its sequence, UUID and actions first.
+  await flushCardBatch(client, card)
+  const next = updateProgress(card.model, payload)
+  if (!next.json && !next.actions.length) {
+    card.model = next.model
+    return
+  }
+  const content = JSON.stringify(validateElementIds(next.json ?? next.actions))
+  if (card.rejectedFingerprint === sha256(content)) {
+    throw permanentError(`进度卡片相同请求已被永久拒绝: code=${card.lastError?.code ?? 'unknown'}`, card.lastError?.code)
+  }
+  const path = { card_id: card.cardId }
+  const requestData = { sequence: ++card.sequence, uuid: randomUUID() }
+  card.unsent = next.json
+    ? { operation: 'update', model: next.model, request: { path, data: { ...requestData, card: { type: 'card_json', data: content } } } }
+    : { operation: 'batchUpdate', model: next.model, request: { path, data: { ...requestData, actions: content } } }
+  return flushCardBatch(client, card)
+}
+
+export function updateCard(client: FeishuClient, card: ProgressCard, payload?: ProgressPayload) {
+  const captured = snapshotPayload(payload)
+  return enqueueCard(client, card, () => writeCardContent(client, card, captured))
+}
+
+export function closeCard(client: FeishuClient, card: ProgressCard, payload?: ProgressPayload, summary?: string) {
+  const captured = snapshotPayload(payload)
+  const finalPayload = typeof captured === 'string'
+    ? { thinking: captured, status: summary || '已完成', summary: summary || '已完成' }
+    : { ...captured, status: captured?.status || summary || '已完成', summary: summary || captured?.summary || captured?.status || '已完成' }
+  return enqueueCard(client, card, async () => {
+    const result = await writeCardContent(client, card, finalPayload)
+    card.closed = true
+    return result
+  })
+}
+
+export async function replyNavigation(client: FeishuClient, messageId: string, card: unknown, uuid: string = randomUUID()) {
+  assertActive(client)
+  return checkResponse(await im(client).message.reply({
+    path: { message_id: messageId },
+    data: { msg_type: 'interactive', content: JSON.stringify(validateElementIds(card)), uuid },
+  }), '回复卡片')
+}
+
+export async function refreshNavigation(client: FeishuClient, cardMessageId: string, card: unknown) {
+  assertActive(client)
+  return checkResponse(await im(client).message.patch({
+    path: { message_id: cardMessageId }, data: { content: JSON.stringify(validateElementIds(card)) },
+  }), '更新导航卡片')
+}
+
+export async function replyResult(client: FeishuClient, messageId: string, text: unknown, deliveryKey?: Delivery) {
+  const responses = []
+  const options = deliveryOptions(deliveryKey)
+  const chunks = resultChunks(text)
+  const footer = options.footerData ? formatReplyFooter(options.footerData) : ''
+  if (!chunks.length && footer) chunks.push('')
+  for (const [index, chunk] of chunks.entries()) {
+    assertDelivery(client, options)
+    const finalFooter = index === chunks.length - 1 ? footer : ''
+    const uuid = deliveryUuid(options.deliveryKey, key => [key, messageId, index, chunk, finalFooter])
+    responses.push(await replyNavigation(client, messageId, resultCard(chunk, finalFooter), uuid))
+  }
+  return responses
+}
+
+export async function downloadResource(client: FeishuClient, messageId: string, fileKey: string, type: 'image' | 'file') {
+  const response = await im(client).messageResource.get({
+    path: { message_id: messageId, file_key: fileKey }, params: { type },
+  })
+  return readBinary(response)
+}
+
+function sha256(value: string | Uint8Array) { return createHash('sha256').update(value).digest('hex') }
+function deliveryUuid(key: DeliveryKey | undefined, parts: (key: string) => unknown[]) {
+  return key === undefined ? randomUUID() : sha256(JSON.stringify(parts(String(key)))).slice(0, 32)
+}
+
+async function sendAttachment(client: FeishuClient, messageId: string, bytes: Uint8Array, type: 'image' | 'file', fileName: string, options: DeliveryOptions) {
+  assertDelivery(client, options)
+  const dir = await mkdtemp(join(tmpdir(), 'feishu-bridge-'))
+  try {
+    const localName = fileName.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    const file = join(dir, ['.', '..'].includes(localName) ? 'upload' : localName)
+    await writeFile(file, bytes)
+    assertDelivery(client, options)
+    const stream = createReadStream(file)
+    try {
+      const asset = type === 'image'
+        ? { image_key: uploadKey(await im(client).image.create({ data: { image_type: 'message', image: stream } }), 'image_key', '上传图片') }
+        : { file_key: uploadKey(await im(client).file.create({ data: { file_type: 'stream', file_name: fileName, file: stream } }), 'file_key', '上传文件'), file_name: fileName }
+      assertDelivery(client, options)
+      const uuid = deliveryUuid(options.deliveryKey, key => [key, messageId, type, fileName, sha256(bytes)])
+      return checkResponse(await im(client).message.reply({
+        path: { message_id: messageId }, data: { msg_type: type, content: JSON.stringify(asset), uuid },
+      }), type === 'image' ? '回复图片' : '回复文件')
+    } finally {
+      stream.destroy()
+    }
+  } finally {
+    await rm(dir, { force: true, recursive: true })
+  }
+}
+
+export async function sendImage(client: FeishuClient, messageId: string, bytes: Uint8Array, name?: string, deliveryKey?: Delivery) {
+  return sendAttachment(client, messageId, bytes, 'image', name || 'image.png', deliveryOptions(deliveryKey))
+}
+
+export async function sendFile(client: FeishuClient, messageId: string, bytes: Uint8Array, name?: string, deliveryKey?: Delivery) {
+  return sendAttachment(client, messageId, bytes, 'file', name || 'attachment.bin', deliveryOptions(deliveryKey))
+}
+
+export function uploadKey(response: unknown, key: string, operation: string) {
+  // Upload endpoints can return unwrapped payloads. Reject explicit errors in either shape.
+  const result = fields(response)
+  if (result.code !== undefined && result.code !== 0) throw responseError(result, operation)
+  const value = fields(result.data)[key] ?? result[key]
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${operation}未返回有效资源标识`)
+  return value
+}
+
+function im(client: FeishuClient): Im {
+  return 'v1' in client.im ? client.im.v1 : client.im
+}
+
+function responseError(response: { code?: unknown; msg?: unknown } | undefined | null, operation: string) {
+  return Object.assign(new Error(`${operation}失败: ${response?.code ?? '无响应码'} ${response?.msg ?? ''}`), { code: response?.code })
+}
+function checkResponse<T extends { code?: number; msg?: string }>(response: T | undefined | null, operation: string): T {
+  if (!response || response.code !== 0) throw responseError(response, operation)
+  return response
+}
+
+function isBinaryStream(value: unknown): value is AsyncIterable<Uint8Array> {
+  return !!value && typeof (value as Partial<AsyncIterable<Uint8Array>>)[Symbol.asyncIterator] === 'function'
+}
+async function readBinary(response: unknown) {
+  if (!response) return Buffer.alloc(0)
+  if (Buffer.isBuffer(response)) return response
+  const { data, getReadableStream } = fields(response)
+  if (Buffer.isBuffer(data)) return data
+  const stream: unknown = typeof getReadableStream === 'function' ? getReadableStream.call(response) : response
+  if (isBinaryStream(stream)) {
+    const chunks: Buffer[] = []
+    let size = 0
+    for await (const chunk of stream) {
+      size += chunk.length
+      if (size > 20 * 1024 * 1024) throw new Error('文件超过 20MB')
+      chunks.push(Buffer.from(chunk))
+    }
+    return Buffer.concat(chunks)
+  }
+  throw new Error('无法读取飞书文件内容')
+}
+
+export function sniffImageType(bytes: Uint8Array) {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50) return 'image/png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8) return 'image/jpeg'
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (bytes.length >= 12 && data.toString('ascii', 0, 4) === 'RIFF' && data.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
+  if (bytes.length >= 6 && ['GIF87a', 'GIF89a'].includes(data.toString('ascii', 0, 6))) return 'image/gif'
+  return undefined
+}

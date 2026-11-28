@@ -1,0 +1,165 @@
+/*
+ * Copyright (c) 2027 fsyyft-ai
+ * Licensed under the MIT License. See the LICENSE file in the project root.
+ * SPDX-License-Identifier: MIT
+ */
+
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { setImmediate } from 'node:timers/promises';
+import { test } from 'node:test';
+import { Config, SECRET_REF, activateHost, apply, inject, name } from '../dist/index.js';
+
+function harness({ resolve = async () => undefined, ...bridgeOverrides } = {}) {
+  const events = new Map();
+  const calls = [];
+  const effects = [];
+  let statusRoute;
+  let bridgeOptions;
+  const context = {
+    get() { return undefined; },
+    credentials: { resolve },
+    tools: {
+      register(tool) {
+        calls.push(['register', tool.name]);
+        return () => calls.push(['unregister', tool.name]);
+      },
+    },
+    connection: {
+      fetch: {
+        register(route) {
+          statusRoute = route;
+          return () => calls.push(['unregister', route.path]);
+        },
+      },
+    },
+    effect(setup, label) { effects.push([label, setup()]); },
+    on(event, handler, options) {
+      assert.deepEqual(options, { global: true });
+      events.set(event, handler);
+      return () => calls.push(['dispose', event]);
+    },
+  };
+  const bridge = {
+    nativeSend() {},
+    nativeSendStatus() {},
+    async start() { calls.push(['start', bridgeOptions.readConfig()]); },
+    async stop() { calls.push(['stop']); },
+    async reconfigure() { calls.push(['reconfigure', bridgeOptions.readConfig()]); },
+    onClaimed(...args) { calls.push(['claimed', ...args]); },
+    onStream(payload) { calls.push(['stream', payload]); },
+    onEvent(...args) { calls.push(['event', ...args]); },
+    diagnostics() { return { version: bridgeOptions.version, online: true }; },
+    ...bridgeOverrides,
+  };
+  return {
+    context, events, calls, effects,
+    get route() { return statusRoute; },
+    makeBridge(ctx, config, options) {
+      assert.equal(ctx, context);
+      bridgeOptions = options;
+      return bridge;
+    },
+  };
+}
+
+test('host publishes its schema and loads the Cordis plugin', async t => {
+  assert.equal(name, 'dsh-feishu-bridge');
+  assert.ok(inject.includes('credentials'));
+  assert.ok(inject.includes('sessionController'));
+  assert.equal(typeof Config, 'function');
+  const log = t.mock.method(console, 'error', () => {});
+  const runtime = harness({ resolve: async () => { throw Error('credential backend unavailable'); } });
+  const stop = apply(runtime.context, {});
+  await setImmediate();
+  assert.match(log.mock.calls[0].arguments[0], /启动失败/);
+  await stop();
+});
+
+test('host exposes diagnostics, forwards events, reloads changed settings and cleans up', async () => {
+  let credential = { value: 'current' };
+  const runtime = harness({ resolve: async ref => {
+    assert.equal(ref, SECRET_REF);
+    return credential;
+  } });
+  const appId = { get: () => 'app' };
+  const stop = activateHost(runtime.context, { appId, appSecret: 'legacy' }, runtime.makeBridge);
+  await setImmediate();
+  const config = key => runtime.calls.filter(([event]) => event === key).at(-1)?.[1];
+  assert.deepEqual(config('start'), { appId, appSecret: 'current' });
+  assert.equal(runtime.route.path, '/api/feishu-bridge/status');
+  assert.deepEqual(runtime.route.methods, ['GET']);
+  assert.deepEqual(runtime.effects.map(([label]) => label), ['feishu-bridge.native-send-tool', 'feishu-bridge.diagnostics']);
+  const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.deepEqual(await (await runtime.route.fetch()).json(), { ok: true, value: { version, online: true } });
+
+  runtime.events.get('agent/inbox/claimed')({ agent: 'agent', message: 'message', turn: 2 });
+  runtime.events.get('agent/assistant-stream')('payload');
+  runtime.events.get('session/event')('session', 'event');
+  assert.deepEqual(runtime.calls.slice(-3), [['claimed', 'agent', 'message', 2], ['stream', 'payload'], ['event', 'session', 'event']]);
+  runtime.events.get('settings/document-updated')('unrelated');
+  runtime.events.get('credentials/reference-updated')('unrelated');
+  await setImmediate();
+  assert.equal(config('reconfigure'), undefined);
+
+  runtime.events.get('settings/document-updated')(name);
+  await setImmediate();
+  assert.equal(config('reconfigure').appSecret, 'current');
+  credential = {};
+  runtime.events.get('credentials/reference-updated')(SECRET_REF);
+  await setImmediate();
+  assert.equal(config('reconfigure').appSecret, 'legacy');
+
+  await stop();
+  const after = runtime.calls.length;
+  runtime.events.get('settings/document-updated')(name);
+  runtime.events.get('credentials/reference-updated')(SECRET_REF);
+  await setImmediate();
+  assert.equal(runtime.calls.length, after);
+  assert.deepEqual(runtime.calls.filter(([event]) => event === 'dispose').map(([, event]) => event).sort(), [...runtime.events.keys()].sort());
+  assert.ok(runtime.calls.some(([event]) => event === 'stop'));
+  for (const [, dispose] of runtime.effects) dispose();
+});
+
+test('shutdown while credentials are loading cancels deferred startup and reloads', async () => {
+  const credential = Promise.withResolvers();
+  const runtime = harness({ resolve: () => credential.promise });
+  const stop = activateHost(runtime.context, {}, runtime.makeBridge);
+  runtime.events.get('settings/document-updated')(name);
+  runtime.events.get('credentials/reference-updated')(SECRET_REF);
+  const stopped = stop();
+  credential.resolve(undefined);
+  await stopped;
+  await setImmediate();
+  assert.ok(runtime.calls.every(([event]) => !['start', 'reconfigure'].includes(event)));
+});
+
+test('host handles listener failures and asynchronous reload failures', async t => {
+  const log = t.mock.method(console, 'error', () => {});
+  let reload = false;
+  const runtime = harness({
+    resolve: async () => {
+      if (reload) throw Error('read failed');
+      return null;
+    },
+    onStream() { throw Error('stream failed'); },
+    onEvent() { throw 'event failed'; },
+    async reconfigure() { throw Error('reconfigure failed'); },
+  });
+  const stop = activateHost(runtime.context, {}, runtime.makeBridge);
+  await setImmediate();
+  assert.deepEqual(runtime.calls.find(([event]) => event === 'start'), ['start', { appSecret: '' }]);
+  runtime.events.get('agent/assistant-stream')({});
+  runtime.events.get('session/event')({}, {});
+  runtime.events.get('settings/document-updated')(name);
+  await setImmediate();
+  reload = true;
+  runtime.events.get('credentials/reference-updated')(SECRET_REF);
+  await setImmediate();
+  assert.deepEqual(log.mock.calls.map(call => call.arguments[0]), [
+    '[feishu-bridge] 流式监听失败: stream failed',
+    '[feishu-bridge] 会话监听失败: event failed',
+    '[feishu-bridge] 凭据更新失败，请重试保存',
+  ]);
+  await stop();
+});
