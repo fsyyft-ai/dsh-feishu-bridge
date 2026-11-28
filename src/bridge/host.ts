@@ -43,10 +43,20 @@ interface WorkspaceListItem {
   sessionIds?: Iterable<string | number>
 }
 
-interface Agent {
+export interface Agent {
   id?: string
   status?: string
   session?: { id?: string; cwd?: string; header?: { origin?: string; title?: string } }
+  model?: { current(): ModelSelection | undefined; select(selection: ModelSelection): void }
+}
+
+export interface ModelSelection {
+  provider: string
+  model: string
+}
+
+export interface ModelCatalog {
+  groups: readonly { id: string; name: string; models: readonly { id: string; name: string }[] }[]
 }
 
 type QuestionAgent = import('../questions/types.js').QuestionAgent
@@ -60,13 +70,22 @@ interface HostServiceMethods {
     onChanged(listener: (session: unknown, key: string) => void): () => void
   }
   workspaceRegistry: { list(): Iterable<WorkspaceListItem> }
+  llm: {
+    listModels(provider: string): Promise<readonly { id: string }[]>
+    resolveCallConfig(selection: ModelSelection): Promise<unknown>
+  }
   sessionController: {
     create(request: { workspaceId?: string; cwd?: string }): Promise<{ sessionId?: string; agent?: Agent }>
+    modelCatalog(): Promise<ModelCatalog>
     list(request: Record<string, never>, signal: AbortSignal): Promise<{ items: SessionListItem[] } | SessionListItem[] | undefined>
     prompt(request: { sessionId: string; requestId: string; content: PromptPart[]; mode: 'queue'; clientTimeZone: string }, signal: AbortSignal): Promise<unknown>
+    cancel(request: { sessionId: string }): { accepted: true }
     state(request: { sessionId: string }, signal: AbortSignal): Promise<{ pendingInput: readonly string[] }>
   }
-  agents: { get(sessionId: string): Agent | undefined }
+  agents: {
+    get(sessionId: string): Agent | undefined
+    turnBoundaryOf(session: NonNullable<Agent['session']>): { openTurnStartSeq: number | null; lastTurn: number }
+  }
   fileUploads: {
     resolveAgent(sessionId: string): Agent | Promise<Agent>
     uploadStream(request: { sessionId: string; data: AsyncIterable<Uint8Array>; name: string; signal: AbortSignal }): Promise<{ receiptId: string }>
@@ -118,6 +137,13 @@ export function requiredHostService<S extends keyof HostServiceMethods, M extend
   const value = hostService(ctx, service, method)
   if (!value) throw new Error(`当前 DSH 没有 ${service}.${String(method)} 服务`)
   return value
+}
+
+/** Preserve the Host's shared ordering between model selection and image admission when exposed. */
+export async function serializeModelSelection<T>(ctx: BridgeContext, agent: Agent, select: () => Promise<T>): Promise<T> {
+  const admission = record(record(ctx.sessionController)?.agents)
+  if (typeof admission?.serializeImageAdmission === 'function') return admission.serializeImageAdmission(agent, select)
+  return select()
 }
 
 export function readValue(value: unknown): unknown {

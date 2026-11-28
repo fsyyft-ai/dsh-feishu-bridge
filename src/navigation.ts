@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { formatDisplayDateTime } from './display-time.js'
 import { displayPath } from './display-path.js'
 
-export type NavigationKind = 'workspaces' | 'workspace-confirmation' | 'sessions' | 'session-confirmation' | 'replay' | 'help'
+export type NavigationKind = 'workspaces' | 'workspace-confirmation' | 'sessions' | 'session-confirmation' | 'replay' | 'help' | 'models'
 
 export interface NavigationItem {
   id: string
@@ -43,7 +43,7 @@ export interface NavigationMenu<Item extends NavigationItem = NavigationItem> {
   fromHelp?: boolean
 }
 
-const pageSize = 6
+export const pageSize = 6
 
 // Tokens belong to this process and reconnecting clears outstanding menus.
 export function createNavigation<Item extends NavigationItem = NavigationItem>({ now = Date.now, ttl = 10 * 60_000, limit = 100 } = {}) {

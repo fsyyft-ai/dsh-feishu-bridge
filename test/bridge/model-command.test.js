@@ -1,0 +1,571 @@
+/*
+ * Copyright (c) 2027 fsyyft-ai
+ * Licensed under the MIT License. See the LICENSE file in the project root.
+ * SPDX-License-Identifier: MIT
+ */
+
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+import { createBridge } from '../../dist/bridge.js';
+
+const sessionId = 'bound-session';
+const currentModel = { provider: 'primary', model: 'first' };
+const secondModel = { provider: 'primary', model: 'second' };
+const catalog = { groups: [
+  { id: 'primary', name: 'Primary Provider', models: [
+    { id: 'first', name: 'First Model' },
+    { id: 'second', name: 'Second Model' },
+    { id: 'third', name: 'Third Model' },
+    { id: 'fourth', name: 'Fourth Model' },
+    { id: 'fifth', name: 'Fifth Model' },
+    { id: 'sixth', name: 'Sixth Model' },
+  ] },
+  { id: 'secondary', name: 'Secondary Provider', models: [{ id: 'seventh', name: 'Seventh Model' }] },
+] };
+
+async function setup(t, { bound = true, cards = true, models = catalog, initial = currentModel, savedTitle, listedSessions = true } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-bridge-model-'));
+  const statePath = join(dir, 'state.json');
+  const replies = [];
+  const patches = [];
+  const selections = [];
+  const validations = [];
+  const providerLookups = [];
+  const profileSelections = [];
+  const prompts = [];
+  const hooks = {};
+  let current = initial;
+  const agent = {
+    status: 'idle',
+    session: { id: sessionId },
+    model: {
+      current: () => current ?? undefined,
+      select: selection => {
+        selections.push(selection);
+        current = selection;
+      },
+    },
+  };
+  const llm = {
+    listModels(provider) {
+      providerLookups.push(provider);
+      if (hooks.listModels) return hooks.listModels(provider);
+      return models.groups.find(group => group.id === provider)?.models ?? [];
+    },
+    resolveCallConfig(selection) {
+      validations.push(selection);
+      return hooks.validate ? hooks.validate(selection) : selection;
+    },
+    selectModel: (...args) => profileSelections.push(args),
+  };
+  const services = {
+    agents: {
+      get: id => id === sessionId ? (hooks.resolveAgent ? hooks.resolveAgent() : agent) : undefined,
+    },
+    llm,
+  };
+  const host = {
+    workspaceRegistry: {
+      list: () => [{ id: 'workspace', title: 'Workspace', path: '/workspace', sessionIds: [sessionId] }],
+    },
+    sessionController: {
+      list: async () => ({ items: listedSessions ? [{ sessionId, title: 'Bound Session', cwd: '/workspace' }] : [] }),
+      state: async () => ({ pendingInput: [] }),
+      modelCatalog: async () => hooks.catalog ? hooks.catalog() : models,
+      selectModel: (...args) => profileSelections.push(args),
+      prompt: (...args) => prompts.push(args),
+    },
+    get: name => services[name],
+  };
+  const connection = { stop: async () => {}, client: { im: { message: {
+    reply: async request => {
+      await hooks.reply?.(request);
+      const messageId = `reply-${replies.length + 1}`;
+      replies.push({ messageId, request, content: JSON.parse(request.data.content) });
+      return { code: 0, data: { message_id: messageId } };
+    },
+    patch: async request => {
+      patches.push({ messageId: request.path.message_id, content: JSON.parse(request.data.content) });
+      return hooks.patch?.(request) ?? { code: 0 };
+    },
+  } } } };
+  await writeFile(statePath, JSON.stringify({
+    chats: bound ? { chat: { workspaceId: 'workspace', sessionId, sessionTitle: savedTitle } } : {},
+  }));
+  const config = { enableFeishuCard: cards, allowOpenIds: 'owner, other' };
+  const bridge = createBridge(host, config, { statePath, connection });
+  t.after(async () => {
+    await bridge.stop();
+    await bridge.idle();
+    await rm(dir, { recursive: true, force: true });
+    assert.deepEqual(profileSelections, [], 'model commands never change the profile default');
+    assert.deepEqual(prompts, [], 'model commands never become session prompts');
+  });
+  await bridge.start();
+  return {
+    agent, bridge, config, hooks, host, services, patches, replies, selections, validations, providerLookups,
+    receive: (messageId, text = '/model') => bridge.receive({
+      messageId, chatId: 'chat', chatType: 'p2p', openId: 'owner', senderType: 'user', messageType: 'text', content: { text },
+    }),
+    click: (messageId, value, overrides = {}) => bridge.onAction({
+      messageId, chatId: 'chat', openId: 'owner', value, ...overrides,
+    }),
+    cards: origin => replies.filter(({ request }) => request.path.message_id === origin && request.data.msg_type === 'interactive'),
+    texts: origin => replies.filter(({ request }) => request.path.message_id === origin && request.data.msg_type === 'text')
+      .map(({ content }) => content.text),
+  };
+}
+
+function buttons(card) {
+  assert.equal(card.schema, '2.0');
+  function collect(element) {
+    if (element.tag === 'button') {
+      return [{ ...element, value: element.behaviors?.find(behavior => behavior.type === 'callback')?.value }];
+    }
+    return [...(element.elements ?? []), ...(element.columns ?? []), ...(element.actions ?? [])].flatMap(collect);
+  }
+  return collect(card.body);
+}
+
+const actions = (card, action) => buttons(card).flatMap(button => button.value?.action === action ? [button.value] : []);
+
+async function openModel(fixture, origin = 'model-command') {
+  await fixture.receive(origin);
+  await fixture.bridge.idle();
+  const cards = fixture.cards(origin);
+  assert.equal(cards.length, 1);
+  return cards[0];
+}
+
+test('/model selects only on the bound session and refreshes its card after acknowledging', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  assert.match(JSON.stringify(content), /First Model/);
+  const current = buttons(content).find(button => button.value?.action === 'model-select' && button.value.id === '0');
+  assert.equal(current?.disabled, true, 'the current model is disabled');
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  assert.ok(select?.token);
+  assert.deepEqual(select, { action: 'model-select', token: select.token, id: '1' });
+
+  const priorValidationCount = f.validations.length;
+  const response = await f.click(messageId, select);
+  assert.notEqual(response.toast.type, 'error');
+  assert.equal(response.card, undefined);
+  assert.deepEqual(f.patches, [], 'the model card PATCH starts after the callback returns');
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.deepEqual(f.validations.slice(priorValidationCount), [secondModel]);
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [messageId]);
+  assert.match(JSON.stringify(f.patches[0].content), /Second Model/);
+  assert.equal(f.patches[0].content.schema, '2.0');
+  assert.match(JSON.stringify(f.patches[0].content), /已切换/);
+  assert.deepEqual(actions(f.patches[0].content, 'model-select'), []);
+
+  const another = actions(content, 'model-select').find(value => value.id === '2');
+  assert.equal((await f.click(messageId, another)).toast.type, 'error');
+  assert.equal((await f.click(messageId, actions(content, 'model-page').find(value => value.page === 1))).toast.type, 'error');
+  await f.click(messageId, select);
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [secondModel], 'a repeated click does not write the same model again');
+});
+
+test('the model picker displays six candidates per page and selects across provider groups', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  assert.match(JSON.stringify(content), /Sixth Model/);
+  assert.doesNotMatch(JSON.stringify(content), /Seventh Model/);
+  const next = actions(content, 'model-page').find(value => value.page === 1);
+  assert.ok(next?.token);
+  const response = await f.click(messageId, next);
+  assert.notEqual(response.toast.type, 'error');
+  assert.deepEqual(f.patches, [], 'the pagination PATCH starts after the callback returns');
+  await f.bridge.idle();
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [messageId]);
+  const pageTwo = f.patches[0].content;
+  assert.match(JSON.stringify(pageTwo), /Seventh Model/);
+  assert.doesNotMatch(JSON.stringify(pageTwo), /Sixth Model/);
+  const choices = actions(pageTwo, 'model-select');
+  assert.deepEqual(choices.map(value => value.id), ['6']);
+  const firstPageChoice = actions(content, 'model-select').find(value => value.id === '1');
+  assert.equal((await f.click(messageId, firstPageChoice)).toast.type, 'error');
+  assert.deepEqual(f.selections, []);
+  await f.click(messageId, choices[0]);
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [{ provider: 'secondary', model: 'seventh' }]);
+});
+
+test('the help model shortcut explains why the picker cannot open', async t => {
+  const f = await setup(t);
+  await f.receive('help-command', '/help');
+  const [help] = f.cards('help-command');
+  f.agent.status = 'running';
+  const shortcut = actions(help.content, 'help-open').find(value => value.id === 'model');
+  await f.click(help.messageId, shortcut);
+  await f.bridge.idle();
+  assert.match(f.texts(help.messageId).join('\n'), /正在运行/);
+  assert.deepEqual(f.cards('help-command'), [help]);
+});
+
+test('model selection shares the host image admission lock and rechecks card settings', async t => {
+  const f = await setup(t);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const guard = {
+    async serializeImageAdmission(agent, select) {
+      assert.equal(agent, f.agent);
+      assert.equal(this, guard);
+      entered.resolve();
+      await release.promise;
+      return select();
+    },
+  };
+  f.host.sessionController.agents = guard;
+  const { messageId, content } = await openModel(f);
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  await f.click(messageId, select);
+  await entered.promise;
+  assert.deepEqual(f.selections, []);
+  f.config.enableFeishuCard = false;
+  release.resolve();
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, []);
+  assert.match(f.texts(messageId).join('\n'), /菜单已过期|无权操作/);
+});
+
+test('the help model shortcut sends a separate picker and keeps the original help card usable', async t => {
+  const f = await setup(t);
+  await f.receive('help-command', '/help');
+  const [help] = f.cards('help-command');
+  assert.ok(help);
+  const shortcut = actions(help.content, 'help-open').find(value => value.id === 'model');
+  assert.ok(shortcut);
+  assert.notEqual((await f.click(help.messageId, shortcut)).toast.type, 'error');
+  await f.bridge.idle();
+  const replies = f.cards('help-command');
+  assert.equal(replies.length, 2);
+  const [original, picker] = replies;
+  assert.equal(original, help);
+  assert.ok(actions(picker.content, 'model-select').length);
+  assert.notEqual(picker.messageId, help.messageId);
+  assert.deepEqual(f.patches, []);
+
+  const questions = actions(help.content, 'help-tab').find(value => value.id === 'questions');
+  assert.notEqual((await f.click(help.messageId, questions)).toast.type, 'error');
+  await f.bridge.idle();
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [help.messageId]);
+});
+
+test('a single-page picker omits page controls', async t => {
+  const f = await setup(t, { models: { groups: [catalog.groups[0]] } });
+  const { content } = await openModel(f);
+  assert.equal(actions(content, 'model-select').length, 6);
+  assert.deepEqual(actions(content, 'model-page'), []);
+});
+
+test('long provider and model names fit within the Feishu button text limit', async t => {
+  const providerName = 'Provider '.repeat(12).trim();
+  const modelName = 'Model '.repeat(20).trim();
+  const f = await setup(t, { models: { groups: [
+    { id: 'primary', name: providerName, models: [
+      { id: 'first', name: modelName }, { id: 'second', name: `${modelName} 2` },
+    ] },
+  ] } });
+  const { content } = await openModel(f);
+  const choices = buttons(content).filter(button => button.value?.action === 'model-select');
+  assert.equal(choices.length, 2);
+  assert.ok(choices.every(button => button.text.content.length <= 100));
+  assert.equal(choices[0].disabled, true);
+  assert.match(choices[0].text.content, /当前/);
+});
+
+test('the picker rejects clicks from a different owner, chat, or card and rejects stale choices', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  assert.ok(select);
+  for (const overrides of [{ openId: 'other' }, { chatId: 'other-chat' }, { messageId: 'other-card' }]) {
+    assert.equal((await f.click(messageId, select, overrides)).toast.type, 'error');
+  }
+  const stale = await f.click(messageId, { ...select, token: 'expired-model-token' });
+  assert.equal(stale.toast.type, 'error');
+  assert.match(stale.toast.content, /失效|过期|重新|找不到|无效/);
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, []);
+  assert.deepEqual(f.patches, []);
+});
+
+test('the picker stays stale after the chat unbinds and then returns to the same session', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  assert.ok(select);
+  await f.receive('unbind-command', '/unbind');
+  await f.bridge.idle();
+  const unbound = await f.click(messageId, select);
+  assert.equal(unbound.toast.type, 'error');
+  assert.match(unbound.toast.content, /失效|过期|重新|会话|绑定/);
+
+  await f.receive('switch-command', '/switch 1');
+  await f.bridge.idle();
+  assert.match(f.texts('switch-command').join('\n'), /会话：Bound Session/);
+  const rebound = await f.click(messageId, select);
+  assert.equal(rebound.toast.type, 'error');
+  assert.match(rebound.toast.content, /失效|过期|重新|会话|绑定/);
+  assert.deepEqual(f.selections, []);
+  assert.deepEqual(f.patches, []);
+
+  const fresh = await openModel(f, 'fresh-picker');
+  const freshSelect = actions(fresh.content, 'model-select').find(value => value.id === '1');
+  assert.notEqual(freshSelect.token, select.token);
+  await f.click(fresh.messageId, freshSelect);
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [fresh.messageId]);
+});
+
+test('the picker rejects out-of-range page and model ids', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const [select] = actions(content, 'model-select');
+  const next = actions(content, 'model-page').find(value => value.page === 1);
+  assert.equal((await f.click(messageId, { ...next, page: -1 })).toast.type, 'error');
+  assert.equal((await f.click(messageId, { ...next, page: 99 })).toast.type, 'error');
+  assert.equal((await f.click(messageId, { ...next, page: 0.5 })).toast.type, 'error');
+  assert.equal((await f.click(messageId, { ...next, page: undefined })).toast.type, 'error');
+  assert.equal((await f.click(messageId, { ...select, id: '99' })).toast.type, 'error');
+  const current = actions(content, 'model-select').find(value => value.id === '0');
+  assert.equal((await f.click(messageId, current)).toast.type, 'error');
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, []);
+  assert.deepEqual(f.patches, []);
+});
+
+for (const [label, initial, expected] of [
+  ['outside the catalog', { provider: 'legacy-provider', model: 'legacy-model' }, /legacy-provider.*legacy-model/],
+  ['unknown', null, /当前模型.*未知/],
+]) {
+  test(`the picker describes the current model when it is ${label}`, async t => {
+    const f = await setup(t, { initial });
+    const { content } = await openModel(f);
+    assert.match(JSON.stringify(content), expected);
+    const candidates = buttons(content).filter(button => button.value?.action === 'model-select');
+    assert.equal(candidates.length, 6);
+    assert.ok(candidates.every(button => !button.disabled));
+  });
+}
+
+test('the picker rejects a model removed by its provider after rendering', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  assert.ok(select);
+  const priorLookups = f.providerLookups.length;
+  f.hooks.listModels = () => [{ id: 'first', name: 'First Model' }];
+  const response = await f.click(messageId, select);
+  await f.bridge.idle();
+  assert.ok(f.providerLookups.slice(priorLookups).includes('primary'));
+  assert.match([response.toast.content, ...f.texts(messageId)].join('\n'), /失效|可用|失败|重新|变化/);
+  assert.deepEqual(f.selections, []);
+  assert.deepEqual(f.patches, []);
+});
+
+test('a failed pagination PATCH leaves the original page selectable', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const next = actions(content, 'model-page').find(value => value.page === 1);
+  f.hooks.patch = () => ({ code: 10001, msg: 'temporary Feishu failure' });
+  const response = await f.click(messageId, next);
+  await f.bridge.idle();
+  assert.match([response.toast.content, ...f.texts(messageId)].join('\n'), /更新失败/);
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  delete f.hooks.patch;
+  await f.click(messageId, select);
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [secondModel]);
+});
+
+test('a repeated model click retries a failed card PATCH without selecting again', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  assert.ok(select);
+  f.hooks.patch = () => ({ code: 10001, msg: 'temporary Feishu failure' });
+  await f.click(messageId, select);
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [messageId]);
+  delete f.hooks.patch;
+  await f.click(messageId, select);
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [messageId, messageId]);
+  assert.match(JSON.stringify(f.patches.at(-1).content), /已切换.*Second Model/);
+});
+
+test('a stale PATCH retry is rejected after the current model changes through another entry', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  f.hooks.patch = () => ({ code: 10001, msg: 'temporary Feishu failure' });
+  await f.click(messageId, select);
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [secondModel]);
+
+  const priorFeedbackCount = f.texts(messageId).length;
+  const externalSelection = { provider: 'primary', model: 'third' };
+  f.agent.model.select(externalSelection);
+  delete f.hooks.patch;
+  const response = await f.click(messageId, select);
+  await f.bridge.idle();
+  assert.match([response.toast.content, ...f.texts(messageId).slice(priorFeedbackCount)].join('\n'), /变化|变更|失效|重新发送/);
+  assert.deepEqual(f.selections, [secondModel, externalSelection]);
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [messageId]);
+});
+
+test('disabling cards after the picker opens prevents selecting or turning the page', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  const next = actions(content, 'model-page').find(value => value.page === 1);
+  f.config.enableFeishuCard = false;
+  for (const action of [select, next]) {
+    const response = await f.click(messageId, action);
+    await f.bridge.idle();
+    assert.match([response.toast.content, ...f.texts(messageId)].join('\n'), /卡片/);
+  }
+  assert.deepEqual(f.selections, []);
+  assert.deepEqual(f.patches, []);
+});
+
+test('a session becoming busy before selection keeps the running model', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  assert.ok(select);
+  f.agent.status = 'running';
+  const response = await f.click(messageId, select);
+  await f.bridge.idle();
+  assert.match([response.toast.content, ...f.texts(messageId)].join('\n'), /忙|运行|空闲/);
+  assert.deepEqual(f.selections, []);
+});
+
+for (const [label, options, status, feedback] of [
+  ['the chat has no bound session', { bound: false }, 'idle', /绑定|选择.*会话/],
+  ['the session is busy', {}, 'running', /忙|运行|空闲/],
+  ['the model catalog is empty', { models: { groups: [] } }, 'idle', /没有.*模型|暂无.*模型|无可用模型/],
+  ['interactive cards are disabled', { cards: false }, 'idle', /卡片/],
+]) {
+  test(`/model explains why it cannot open the picker when ${label}`, async t => {
+    const f = await setup(t, options);
+    f.agent.status = status;
+    await f.receive('model-unavailable');
+    await f.bridge.idle();
+    assert.match(f.texts('model-unavailable').join('\n'), feedback);
+    assert.deepEqual(f.cards('model-unavailable'), []);
+    assert.deepEqual(f.selections, []);
+  });
+}
+
+for (const [label, fail, feedback] of [
+  ['the host cannot read the model catalog', f => {
+    f.hooks.catalog = () => { throw new Error('private diagnostic from host'); };
+  }, /无法|失败|重试/],
+  ['the host lacks the catalog API', f => { delete f.host.sessionController.modelCatalog; }, /不支持.*模型/],
+  ['the session cannot select models', f => { delete f.agent.model; }, /不支持.*模型/],
+  ['the session is a subagent', f => { f.agent.session.header = { origin: 'subagent' }; }, /不支持.*模型/],
+  ['Feishu cannot send the card', f => {
+    f.hooks.reply = request => {
+      if (request.data.msg_type === 'interactive') throw new Error('private diagnostic from Feishu');
+    };
+  }, /失败|重试/],
+]) {
+  test(`/model explains the failure when ${label}`, async t => {
+    const f = await setup(t);
+    fail(f);
+    await f.receive('model-error');
+    await f.bridge.idle();
+    const text = f.texts('model-error').join('\n');
+    assert.match(text, feedback);
+    assert.doesNotMatch(text, /private diagnostic/);
+    assert.deepEqual(f.cards('model-error'), []);
+    assert.deepEqual(f.selections, []);
+  });
+}
+
+test('stopping the bridge during catalog lookup prevents a late model card reply', async t => {
+  const f = await setup(t);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.hooks.catalog = async () => {
+    entered.resolve();
+    await release.promise;
+    return catalog;
+  };
+  const receiving = f.receive('catalog-during-stop');
+  await entered.promise;
+  const stopping = f.bridge.stop();
+  release.resolve();
+  await Promise.all([receiving, stopping]);
+  assert.deepEqual(f.replies, []);
+});
+
+for (const [options, title] of [
+  [{ savedTitle: 'Saved Session Title' }, 'Saved Session Title'],
+  [{ listedSessions: false }, sessionId],
+]) {
+  test(`the model card can identify the session as ${title}`, async t => {
+    const f = await setup(t, options);
+    const { content } = await openModel(f);
+    assert.match(JSON.stringify(content), new RegExp(`会话.*${title}`));
+  });
+}
+
+for (const [label, feedback, prepare] of [
+  ['the owner loses access during model validation', /过期|无权/, f => {
+    f.hooks.validate = () => { f.config.allowOpenIds = 'other'; };
+  }],
+  ['the host replaces the Agent during model validation', /会话状态已变化/, f => {
+    f.hooks.validate = () => {
+      const replacement = { ...f.agent };
+      f.hooks.resolveAgent = () => replacement;
+    };
+  }],
+  ['the session starts running during model validation', /运行|忙/, f => {
+    f.hooks.validate = () => { f.agent.status = 'running'; };
+  }],
+  ['the session no longer supports selection', /不支持/, f => { delete f.agent.model; }],
+  ['the session changes to a subagent', /不支持/, f => { f.agent.session.header = { origin: 'subagent' }; }],
+  ['the host cannot validate a provider call', /不支持/, f => { delete f.services.llm.resolveCallConfig; }],
+  ['the host cannot list provider models', /不支持/, f => { delete f.services.llm.listModels; }],
+]) {
+  test(`selection keeps the model unchanged when ${label}`, async t => {
+    const f = await setup(t);
+    const { messageId, content } = await openModel(f);
+    const select = actions(content, 'model-select').find(value => value.id === '1');
+    prepare(f);
+    const response = await f.click(messageId, select);
+    await f.bridge.idle();
+    assert.match([response.toast.content, ...f.texts(messageId)].join('\n'), feedback);
+    assert.deepEqual(f.selections, []);
+    assert.deepEqual(f.patches, []);
+  });
+}
+
+test('host validation failure leaves the model unchanged and gives a safe explanation', async t => {
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const select = actions(content, 'model-select').find(value => value.id === '1');
+  assert.ok(select);
+  f.hooks.validate = () => { throw new Error('private diagnostic from host'); };
+  const response = await f.click(messageId, select);
+  await f.bridge.idle();
+  const feedback = [response.toast.content, ...f.texts(messageId)].join('\n');
+  assert.match(feedback, /失败|无效|不可用|不能|无法|重试/);
+  assert.doesNotMatch(feedback, /private diagnostic/);
+  assert.deepEqual(f.selections, []);
+  assert.deepEqual(f.patches, []);
+});

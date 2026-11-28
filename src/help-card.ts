@@ -16,6 +16,7 @@ const groups = {
       ['/switch <序号>', '切换会话'],
       ['/new', '新建会话', 'new'],
       ['/unbind', '解除绑定', 'unbind'],
+      ['/model', '切换当前会话的模型', 'model'],
     ],
   },
   questions: {
@@ -32,6 +33,7 @@ const groups = {
     title: '维护与恢复',
     entries: [
       ['/status', '查看当前绑定与队列', 'status'],
+      ['/stop', '停止当前会话的本轮运行'],
       ['/compact', '压缩会话历史', 'compact'],
       ['/resend [消息ID]', '重发未送达结果'],
     ],
@@ -124,7 +126,7 @@ export function helpCard(token: string, group: HelpGroup, context: HelpContext, 
   const rows = groups[group].entries.map(([command, description, target]) => {
     const runnable = isHelpAction(target)
     const shortcut = runnable ? button(actions[target].label, 'help-run', target, { disabled: target === 'back' && !context.back })
-      : target ? button('查看', 'help-open', target) : undefined
+      : target ? button(target === 'model' ? '模型' : '查看', 'help-open', target) : undefined
     return {
       tag: 'column_set', flex_mode: 'none', columns: [
         { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [
