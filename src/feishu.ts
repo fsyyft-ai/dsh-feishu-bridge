@@ -10,8 +10,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Client as LarkClient, WSClient as LarkSocket } from '@larksuiteoapi/node-sdk'
 
-import { createProgress, updateProgress, resultCard, resultChunks } from './transport/cards.js'
+import { createProgress, updateProgress, resultCard, resultDeliveryChunks } from './transport/cards.js'
 import type { ProgressModel, ProgressPayload } from './transport/cards.js'
+import { cardDisplayPaths } from './transport/card-display.js'
+import { displayPathProjection, displayPathText } from './display-path.js'
 import { formatReplyFooter } from './reply-footer.js'
 
 type SdkModule = typeof import('@larksuiteoapi/node-sdk')
@@ -246,7 +248,7 @@ export async function connectFeishu({ appId, appSecret, domain, onMessage, onNot
         emit?.(() => ({ direction: 'inbound', operation, event }))
         let response: unknown = {}
         try {
-          response = (await onAction?.(normalizeAction(event))) ?? {}
+          response = callbackDisplayPaths((await onAction?.(normalizeAction(event))) ?? {})
         } catch (error) {
           log.error(`飞书卡片处理失败: ${errorMessage(error)}`)
         }
@@ -280,6 +282,14 @@ export function getConnectionStatus(connection: FeishuConnection | FeishuClient 
 function fields(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? value as Record<string, unknown> : {}
 }
+function callbackDisplayPaths(value: unknown): unknown {
+  const response = fields(value)
+  const toast = fields(response.toast)
+  const card = fields(response.card)
+  const content = typeof toast.content === 'string' ? displayPathText(toast.content) : undefined
+  const withToast = content !== undefined && content !== toast.content ? { ...response, toast: { ...toast, content } } : value
+  return card.type === 'raw' ? { ...fields(withToast), card: { ...card, data: cardDisplayPaths(card.data) } } : withToast
+}
 function bodyOf(event: unknown) { return fields(fields(event).event ?? event) }
 function stringField(value: unknown): string | undefined { return typeof value === 'string' ? value : undefined }
 
@@ -290,6 +300,7 @@ export interface FeishuAction {
   sourceMessageId: string
   chatType?: 'p2p' | 'group'
   value: Record<string, string | boolean | number>
+  option?: string
   formValue?: Record<string, string | (string | null)[]>
 }
 
@@ -328,6 +339,7 @@ export function normalizeAction(event: unknown): FeishuAction {
   }
   const chatType = context.chat_type ?? body.chat_type
   if (chatType === 'p2p' || chatType === 'group') actionEvent.chatType = chatType
+  if (action.tag === 'select_static' && typeof action.option === 'string') actionEvent.option = scalar(action.option)
   const formValue = normalizeFormValue(action.form_value)
   if (formValue) actionEvent.formValue = formValue
   return actionEvent
@@ -431,6 +443,7 @@ type DeliveryKey = string | number | boolean | bigint | symbol
 export interface DeliveryOptions {
   deliveryKey?: DeliveryKey
   footerData?: unknown
+  displayPathVersion?: 1
   isActive?: () => boolean
 }
 type Delivery = DeliveryKey | DeliveryOptions | null | undefined
@@ -452,7 +465,7 @@ async function sendInteractiveCard(client: FeishuClient, receiverType: 'open_id'
   if (receiverType === 'open_id') assertOpenId(receiverId)
   return checkResponse(await im(client).message.create({
     params: { receive_id_type: receiverType },
-    data: { receive_id: receiverId, msg_type: 'interactive', content: JSON.stringify(validateElementIds(card)), uuid },
+    data: { receive_id: receiverId, msg_type: 'interactive', content: serializeDisplayCard(card), uuid },
   }), operation)
 }
 
@@ -480,7 +493,7 @@ export async function sendApprovalNotice(client: FeishuClient, openId: string, t
   options?.signal.throwIfAborted()
   const request = {
     params: { receive_id_type: 'open_id' },
-    data: { receive_id: openId, msg_type: 'text', content: JSON.stringify({ text }), uuid: options?.uuid ?? randomUUID() },
+    data: { receive_id: openId, msg_type: 'text', content: JSON.stringify({ text: displayPathText(text) }), uuid: options?.uuid ?? randomUUID() },
   } as const
   // The generated message.create wrapper discards AbortSignal. Client.request forwards it to Axios.
   const response = client.request
@@ -491,7 +504,7 @@ export async function sendApprovalNotice(client: FeishuClient, openId: string, t
 
 export async function sendTextToChat(client: FeishuClient, chatId: string, text: unknown) {
   const responses = []
-  for (const chunk of textChunks(text)) {
+  for (const chunk of textChunks(displayPathText(String(text)))) {
     assertActive(client)
     responses.push(checkResponse(await im(client).message.create({
       params: { receive_id_type: 'chat_id' },
@@ -504,20 +517,44 @@ export async function sendTextToChat(client: FeishuClient, chatId: string, text:
 export async function replyText(client: FeishuClient, messageId: string, text: unknown, deliveryKey?: Delivery) {
   const responses = []
   const options = deliveryOptions(deliveryKey)
-  const footer = options.footerData ? formatReplyFooter(options.footerData) : ''
-  const content = footer ? String(text) + '\n\n────────\n' + footer : text
-  for (const [index, chunk] of textChunks(content).entries()) {
-    assertDelivery(client, options)
-    const uuid = deliveryUuid(options.deliveryKey, key => ['text', key, messageId, index, chunk])
-    responses.push(checkResponse(await im(client).message.reply({
-      path: { message_id: messageId }, data: { msg_type: 'text', content: JSON.stringify({ text: chunk }), uuid },
-    }), '回复文本'))
+  const legacy = needsLegacyChunks(options)
+  const footer = options.footerData ? formatReplyFooter(options.footerData, 'legacy') : ''
+  const content = footer ? String(text) + '\n\n────────\n' + footer : String(text)
+  const display = legacy ? content : displayPathText(content)
+  const project = legacy ? displayPathProjection(content) : undefined
+  const sourceFingerprint = content === display ? undefined : sha256(content)
+  let start = 0
+  for (const [index, chunk] of textChunks(display).entries()) {
+    const end = start + chunk.length
+    const visible = project ? project(start, end) : chunk
+    start = end
+    if (!visible) continue
+    const uuid = deliveryUuid(options.deliveryKey, key => ['text', key, messageId, index, chunk, ...(sourceFingerprint ? [sourceFingerprint] : [])])
+    responses.push(await sendTextReply(client, messageId, visible, uuid, options))
   }
   return responses
 }
 
+function needsLegacyChunks(options: DeliveryOptions) {
+  // A result persisted before v1 may have delivered some chunks before the upgrade.
+  return options.deliveryKey !== undefined && options.displayPathVersion === undefined
+}
+
+async function sendTextReply(client: FeishuClient, messageId: string, text: string, uuid: string, options: DeliveryOptions) {
+  assertDelivery(client, options)
+  return checkResponse(await im(client).message.reply({
+    path: { message_id: messageId }, data: { msg_type: 'text', content: JSON.stringify({ text }), uuid },
+  }), '回复文本')
+}
+
+export function replyPreparedText(client: FeishuClient, messageId: string, text: string, options: DeliveryOptions) {
+  // Native delivery has already normalized and split the full text. Keep any carried-over URL literal.
+  const uuid = deliveryUuid(options.deliveryKey, key => ['text', key, messageId, 0, text])
+  return sendTextReply(client, messageId, text, uuid, options)
+}
+
 // Bound the encoded JSON as well as Unicode text and preserve surrogate pairs.
-function textChunks(text: unknown) {
+export function textChunks(text: string) {
   const chunks: string[] = []
   let chunk = '', size = 0
   for (const char of String(text)) {
@@ -620,6 +657,7 @@ export interface ProgressCard {
   closed?: boolean
 }
 
+const serializeDisplayCard = (card: unknown) => JSON.stringify(cardDisplayPaths(validateElementIds(card)))
 const snapshotPayload = (payload: ProgressPayload): ProgressPayload => payload == null ? payload : JSON.parse(JSON.stringify(payload)) as ProgressPayload
 
 export async function openCard(client: FeishuClient, messageId: string, payload?: ProgressPayload, options?: DeliveryOptions): Promise<ProgressCard> {
@@ -721,18 +759,22 @@ export function closeCard(client: FeishuClient, card: ProgressCard, payload?: Pr
   })
 }
 
-export async function replyNavigation(client: FeishuClient, messageId: string, card: unknown, uuid: string = randomUUID()) {
+export function replyNavigation(client: FeishuClient, messageId: string, card: unknown, uuid: string = randomUUID()) {
+  return sendCardReply(client, messageId, () => serializeDisplayCard(card), uuid)
+}
+
+async function sendCardReply(client: FeishuClient, messageId: string, content: () => string, uuid: string) {
   assertActive(client)
   return checkResponse(await im(client).message.reply({
     path: { message_id: messageId },
-    data: { msg_type: 'interactive', content: JSON.stringify(validateElementIds(card)), uuid },
+    data: { msg_type: 'interactive', content: content(), uuid },
   }), '回复卡片')
 }
 
 export async function refreshNavigation(client: FeishuClient, cardMessageId: string, card: unknown) {
   assertActive(client)
   return checkResponse(await im(client).message.patch({
-    path: { message_id: cardMessageId }, data: { content: JSON.stringify(validateElementIds(card)) },
+    path: { message_id: cardMessageId }, data: { content: serializeDisplayCard(card) },
   }), '更新导航卡片')
 }
 
@@ -745,7 +787,7 @@ export async function replyWorkspaceNavigation(client: FeishuClient, messageId: 
   assertActive(client)
   if (!delivery.cardId) {
     const created = checkResponse(await client.cardkit.v1.card.create({
-      data: { type: 'card_json', data: JSON.stringify(validateElementIds(card)) },
+      data: { type: 'card_json', data: serializeDisplayCard(card) },
     }), '创建工作区导航卡片')
     if (!created.data?.card_id) throw new Error('飞书没有返回卡片 ID')
     delivery.cardId = created.data.card_id
@@ -768,21 +810,30 @@ export async function updateWorkspaceNavigation(client: FeishuClient, cardId: st
   if (!Number.isSafeInteger(sequence) || sequence < 1) throw new RangeError('卡片更新序号必须是正整数')
   return checkResponse(await client.cardkit.v1.card.update({
     path: { card_id: cardId },
-    data: { sequence, uuid: randomUUID(), card: { type: 'card_json', data: JSON.stringify(validateElementIds(card)) } },
+    data: { sequence, uuid: randomUUID(), card: { type: 'card_json', data: serializeDisplayCard(card) } },
   }), '更新工作区导航卡片')
 }
 
 export async function replyResult(client: FeishuClient, messageId: string, text: unknown, deliveryKey?: Delivery) {
   const responses = []
   const options = deliveryOptions(deliveryKey)
-  const chunks = resultChunks(text)
-  const footer = options.footerData ? formatReplyFooter(options.footerData) : ''
-  if (!chunks.length && footer) chunks.push('')
+  const legacy = needsLegacyChunks(options)
+  const source = String(text)
+  const { chunks, changed } = resultDeliveryChunks(source, legacy)
+  const footer = options.footerData ? formatReplyFooter(options.footerData, 'legacy') : ''
+  const displayedFooter = displayPathText(footer)
+  const sourceFingerprint = changed ? sha256(source) : undefined
+  const footerFingerprint = !legacy && footer !== displayedFooter ? sha256(footer) : undefined
+  if (!chunks.length && footer) chunks.push({ original: '', display: '' })
   for (const [index, chunk] of chunks.entries()) {
     assertDelivery(client, options)
-    const finalFooter = index === chunks.length - 1 ? footer : ''
-    const uuid = deliveryUuid(options.deliveryKey, key => [key, messageId, index, chunk, finalFooter])
-    responses.push(await replyNavigation(client, messageId, resultCard(chunk, finalFooter), uuid))
+    const isLast = index === chunks.length - 1
+    const finalFooter = isLast ? displayedFooter : ''
+    if (!chunk.display && !finalFooter) continue
+    const sourceFooter = isLast ? footer : ''
+    const fingerprints = sourceFingerprint || (isLast && footerFingerprint) ? [sourceFingerprint, isLast ? footerFingerprint : undefined] : []
+    const uuid = deliveryUuid(options.deliveryKey, key => [key, messageId, index, chunk.original, legacy ? sourceFooter : finalFooter, ...fingerprints])
+    responses.push(await sendCardReply(client, messageId, () => JSON.stringify(validateElementIds(resultCard(chunk.display, finalFooter))), uuid))
   }
   return responses
 }

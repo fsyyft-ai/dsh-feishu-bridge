@@ -4,8 +4,9 @@
 
 import { randomUUID } from 'node:crypto'
 import { formatDisplayDateTime } from './display-time.js'
+import { displayPath } from './display-path.js'
 
-export type NavigationKind = 'workspaces' | 'workspace-confirmation' | 'sessions' | 'session-confirmation' | 'replay' | 'help'
+export type NavigationKind = 'workspaces' | 'workspace-confirmation' | 'sessions' | 'session-confirmation' | 'replay' | 'help' | 'models'
 
 export interface NavigationItem {
   id: string
@@ -182,16 +183,6 @@ const plain = (content: string) => ({ tag: 'plain_text' as const, content })
 const div = (content: string, tag: CardText['tag'] = 'plain_text'): CardTextBlock => ({ tag: 'div', text: { tag, content } })
 const sessionStatus = (item: NavigationItem): string => item.status || '空闲'
 
-function workspaceDisplayPath(path: string): string {
-  const prefix = '/System/Volumes/Data/data'
-  return path === prefix || path.startsWith(`${prefix}/`) ? `/data${path.slice(prefix.length)}` : path
-}
-
-function sessionDisplayPath(path: string): string {
-  const prefix = '/System/Volumes/Data/data/document/development'
-  return path === prefix || path.startsWith(`${prefix}/`) ? `/development${path.slice(prefix.length)}` : workspaceDisplayPath(path)
-}
-
 function greyText(text: string): CardTextBlock {
   return div(text.split(/\r\n|[\r\n]/).map(line => `<font color="grey">${escapeMarkdown(line)}</font>`).join('\n'), 'lark_md')
 }
@@ -268,7 +259,7 @@ export function navigationCard(menu: NavigationMenu, current?: string | null, is
       if (item.status) details.push(`执行状态：${item.status}`)
     }
     const location = item.path || item.cwd
-    if (location) details.push(sessions ? sessionDisplayPath(location) : workspaceDisplayPath(location))
+    if (location) details.push(displayPath(location))
     let title = `**${index + 1}. ${escapeMarkdown(item.title)}**`
     if (selected) title = sessions ? `<font color="blue">当前会话</font>：${title}` : `${title} · <font color="blue">当前</font>`
     const columns: CardColumn[] = [{

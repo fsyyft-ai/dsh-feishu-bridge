@@ -43,6 +43,24 @@ test('progress snapshots merge by event ID and keep immutable cumulative rows an
   for (const value of [1, 42, 64]) assert.equal(progressVisibleLimit(value), value)
 })
 
+test('renders progress command and result paths before clipping while retaining the tool data', () => {
+  const path = '/System/Volumes/Data/data/document/development/repo'
+  const url = `file://${path}/example`
+  const thinking = { text: `检查 ${path}` }
+  const tool = { id: 'shell', name: 'pwsh', description: `运行 ${path}`, input: { command: `cd "${path}"` }, result: { url, output: `${path}/out` } }
+  const { model, json } = createProgress({ workspace: path, thinking, tools: [tool] })
+  assert.match(json.header.title.content, /\/development\/repo$/)
+  assert.match(model.view.thinking[0].content, /检查 \/development\/repo/)
+  assert.match(model.view.tools[0].content, /运行 \/development\/repo/)
+  assert.match(model.view.tools[0].content, /```powershell\ncd "\/development\/repo"\n```/)
+  const output = model.view.tools[0].content.match(/```json\n([\s\S]+)\n```/)[1]
+  assert.deepEqual(JSON.parse(output), { url, output: '/development/repo/out' })
+  assert.deepEqual(model.data.lanes.tools[0], tool)
+  assert.equal(model.data.workspace, path)
+  const next = updateProgress(model, { tools: [{ id: tool.id, result: { output: 'x'.repeat(1450) + ` ${path}` } }] })
+  assert.match(next.actions[0].params.element.content, / \/development\/repo"/)
+})
+
 test('progress element IDs resolve a hash collision without changing IDs for earlier rows', t => {
   const realCreateHash = crypto.createHash
   const hash = (value, encoding) => realCreateHash('sha256').update(value).digest(encoding)

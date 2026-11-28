@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { displayPathText } from '../display-path.js'
 import type { Question, QuestionAnswer, QuestionCard, QuestionRecord, QuestionState } from './types.js'
 
 const maxQuestions = 20
@@ -29,6 +30,10 @@ function text(content: string): Element {
 function clip(value: string, limit: number): string {
   const chars = Array.from(value)
   return chars.length > limit ? chars.slice(0, limit - 1).join('') + '…' : value
+}
+
+function clipDisplay(value: string, limit: number): string {
+  return clip(displayPathText(value), limit)
 }
 
 function validateString(value: unknown, field: string, limit: number, allowEmpty: boolean): asserts value is string {
@@ -73,9 +78,9 @@ function card(title: string, color: string, elements: Element[]): QuestionCard {
 }
 
 function context(record: QuestionRecord, compact = false): string {
-  const title = clip(record.sessionTitle || record.sessionId || '未命名会话', compact ? 45 : 120)
-  const host = clip(record.hostname || '未知', compact ? 20 : 80)
-  const workspace = clip(record.workspace || '未知', compact ? 50 : 200)
+  const title = clipDisplay(record.sessionTitle || record.sessionId || '未命名会话', compact ? 45 : 120)
+  const host = clipDisplay(record.hostname || '未知', compact ? 20 : 80)
+  const workspace = clipDisplay(record.workspace || '未知', compact ? 50 : 200)
   return `会话：${title}\n主机：${host}\n工作区：${workspace}`
 }
 
@@ -91,7 +96,7 @@ function answerForm(record: QuestionRecord): Element {
         tag: question.multiSelect ? 'multi_select_static' : 'select_static', name: `q${index}_choice`,
         required: false, width: 'fill', placeholder: plain('请选择选项（可留空）'),
         behaviors: [{ type: 'callback', value: {} }],
-        options: options.map((option, number) => ({ text: plain(clip(option.label, 100)), value: String(number) })),
+        options: options.map((option, number) => ({ text: plain(clipDisplay(option.label, 100)), value: String(number) })),
       })
       fields.push(text(options.map((option, number) =>
         `${number + 1}. ${option.label}${option.description ? ` — ${option.description}` : ''}`).join('\n')))
@@ -107,14 +112,15 @@ function answerForm(record: QuestionRecord): Element {
 
 function review(record: QuestionRecord, label: string): Element[] {
   const elements = [text(`此问题请求${label}，不能再次提交。`)]
-  if (record.resultText) elements.push(text(clip(record.resultText, 300)))
+  if (record.resultText) elements.push(text(clipDisplay(record.resultText, 300)))
   if (record.state === 'submitting') elements.push(text('若会话尚未确认，可发送 /pending 刷新待答。'))
   const questions = record.questions.slice(0, maxQuestions)
   const budget = Math.max(50, Math.floor(1800 / Math.max(1, questions.length)))
   let truncated = record.questions.length > questions.length
   function excerpt(value: string) {
-    const shortened = clip(value, budget)
-    if (shortened !== value) truncated = true
+    const displayed = displayPathText(value)
+    const shortened = clip(displayed, budget)
+    if (shortened !== displayed) truncated = true
     return shortened
   }
   questions.forEach((question, index) => {
@@ -157,7 +163,7 @@ export function buildPendingCard(records: readonly QuestionRecord[]): QuestionCa
   const elements = [text(pending.length ? `共有 ${pending.length} 个待回答请求。点击切换会话查看问题。` : '当前没有待回答的问题。')]
   for (const record of pending.slice(0, listLimit)) {
     elements.push(text(context(record, true)))
-    if (record.questions[0]) elements.push(text(clip(record.questions[0].question, 70)))
+    if (record.questions[0]) elements.push(text(clipDisplay(record.questions[0].question, 70)))
     elements.push(button('切换到此会话', 'question-switch', record.token))
   }
   if (pending.length > listLimit) elements.push(text(`仅显示前 ${listLimit} 个请求。处理后请重新查看列表。`))

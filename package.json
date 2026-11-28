@@ -1,6 +1,6 @@
 {
   "name": "@fsyyft-ai/dsh-feishu-bridge",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Connect Feishu and Lark chats to DeepSeek Harness sessions.",
   "license": "MIT",
   "repository": {

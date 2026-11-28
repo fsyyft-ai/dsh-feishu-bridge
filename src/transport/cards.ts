@@ -4,6 +4,7 @@
 
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
+import { displayPathProjection, displayPathText } from '../display-path.js'
 
 const LANES = [['thinking', '思考摘要'], ['tools', '工具'], ['updates', '更新']] as const
 const DISPLAY_LANES = [LANES[0], LANES[1]] as const
@@ -83,13 +84,16 @@ function freeze<T>(value: T): T {
 
 const stringify = (value: unknown): string => typeof value === 'string' ? value : JSON.stringify(value ?? '')
 function bounded(value: unknown, max = 1500, lines = 15) {
-  const chars = Array.from(stringify(value))
+  return clipText(displayPathText(stringify(value)), max, lines)
+}
+function clipText(text: string, max: number, lines: number) {
+  const chars = Array.from(text)
   const head = chars.slice(0, max).join('').split('\n').slice(0, lines).join('\n')
   const omitted = chars.length - Array.from(head).length
   return head + (omitted > 0 ? `\n… [已省略 ${omitted} 字符]` : '')
 }
 const escape = (value: string | number) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
-const plain = (value: string | number) => escape(value).replace(/[*_`\[\]]/g, '')
+const plain = (value: string | number) => escape(displayPathText(String(value))).replace(/[*_`\[\]]/g, '')
 const isRowList = (value: ProgressRows | undefined): value is readonly RowInput[] => Array.isArray(value)
 const rows = (value: ProgressRows | undefined): readonly RowInput[] => isRowList(value) ? value : value ? [value] : []
 export const progressVisibleLimit = (value: unknown): number => typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 64 ? value : 10
@@ -167,8 +171,9 @@ export function formatToolResult(value: unknown) {
       structured = true
     }
   } catch { /* A truncated or non-JSON result remains readable plain text. */ }
-  const clipped = bounded(text, 1500, 30)
-  const language = structured && clipped === text ? 'json' : 'text'
+  const displayed = displayPathText(text)
+  const clipped = clipText(displayed, 1500, 30)
+  const language = structured && clipped === displayed ? 'json' : 'text'
   return codeBlock(clipped, language)
 }
 
@@ -219,7 +224,7 @@ function stateMeta(state: string) {
 function render(data: ProgressData): RenderedModel {
   const state = stateMeta(data.status)
   const ids = elementIds(data)
-  const field = (value: unknown) => typeof value === 'string' && value.trim() ? value.replace(/[\r\n\t\x00-\x1f]/g, ' ').trim().slice(0, 100) : 'X'
+  const field = (value: unknown) => typeof value === 'string' && value.trim() ? displayPathText(value).replace(/[\r\n\t\x00-\x1f]/g, ' ').trim().slice(0, 100) : 'X'
   const title = `DSH · ${state.label} · ${field(data.hostname)} · ${field(data.workspace)}`
   const view: RenderedView = {
     header: { template: state.color, title: { tag: 'plain_text', content: title } },
@@ -301,17 +306,34 @@ export function updateProgress(model: ProgressModel, payload: ProgressPayload = 
 }
 
 interface Fence { marker: string; open: string }
-// Prefer complete paragraphs and lines. Close and reopen code fences across cards.
+const originalRange = (text: string) => (start: number, end: number) => text.slice(start, end)
+
+export function resultDeliveryChunks(text: string, legacy: boolean) {
+  if (legacy) return { chunks: splitResultText(text, displayPathProjection(text)), changed: false }
+  const displayed = displayPathText(text)
+  return { chunks: splitResultText(displayed, originalRange(displayed)), changed: displayed !== text }
+}
+
 export function resultChunks(text: unknown) {
-  const chunks: string[] = []
+  return resultDeliveryChunks(String(text), false).chunks.map(chunk => chunk.display)
+}
+
+// Prefer complete paragraphs and lines. Close and reopen code fences across cards.
+function splitResultText(text: string, project: (start: number, end: number) => string) {
+  const chunks: { original: string; display: string }[] = []
   let chunk = ''
   let fence: Fence | null = null
+  let start = 0, end = 0
+  let reopening = ''
   const size = (value: string) => Buffer.byteLength(JSON.stringify(value)) - 2
   const flush = () => {
-    chunks.push(chunk + (fence ? `\n${fence.marker}` : ''))
+    const closing = fence ? `\n${fence.marker}` : ''
+    chunks.push({ original: chunk + closing, display: reopening + project(start, end) + closing })
+    reopening = fence ? `${displayPathText(fence.open)}\n` : ''
     chunk = fence ? `${fence.open}\n` : ''
+    start = end
   }
-  const lines = String(text).match(/[^\n]*\n|[^\n]+$/g) ?? []
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? []
   for (const line of lines) {
     const match = line.match(/^ {0,3}(`{3,}|~{3,})([^\n]*)/)
     const closing = fence && match && match[1][0] === fence.marker[0] && match[1].length >= fence.marker.length && !match[2].trim()
@@ -325,12 +347,13 @@ export function resultChunks(text: unknown) {
       if (chunkSize + charSize > limit) { flush(); chunkSize = size(chunk) }
       chunk += char
       chunkSize += charSize
+      end += char.length
     }
     if (closing) fence = null
     else if (opening) fence = opening
     if (!fence && /^\s*$/.test(line) && size(chunk) >= 6000) flush()
   }
-  if (chunk && !(fence && chunk === `${fence.open}\n`)) chunks.push(chunk + (fence ? `\n${fence.marker}` : ''))
+  if (chunk && !(fence && chunk === `${fence.open}\n`)) flush()
   return chunks
 }
 

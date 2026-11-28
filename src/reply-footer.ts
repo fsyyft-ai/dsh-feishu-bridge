@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { hostname } from 'node:os'
+import { displayPath, displayPathText } from './display-path.js'
 
 export interface LatestReplyUsage {
   readonly model: string | null
@@ -135,8 +136,10 @@ export async function captureReplyFooter(ctx: unknown, { sessionId, latest, sign
 }
 
 // Transport appends the footer as plain text to the final chunk.
-export function formatReplyFooter(data: unknown): string {
+export function formatReplyFooter(data: unknown, format: 'display' | 'legacy' = 'display'): string {
   const value = normalizeFooterData(data)
   const percent = value.contextPercent === null ? 'X' : `${value.contextPercent}%`
-  return [value.model ?? 'X', percent, value.cwd ?? 'X', value.hostname ?? 'X'].join(' · ')
+  const cwd = value.cwd === null ? 'X' : displayPath(value.cwd)
+  const footer = [value.model ?? 'X', percent, cwd, value.hostname ?? 'X'].join(' · ')
+  return format === 'legacy' ? footer : displayPathText(footer)
 }

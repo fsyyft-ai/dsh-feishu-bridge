@@ -754,7 +754,7 @@ function menuReply(fixture, trigger, index) {
 
 function menuEvent(fixture, trigger, index) {
   const { event, content } = menuReply(fixture, trigger, index);
-  assert.ok(content.elements);
+  assert.equal(content.schema, '2.0');
   return { ...event, buttons: cardButtons(content) };
 }
 
@@ -1196,18 +1196,27 @@ test('help tabs and read-only shortcuts keep navigation tied to the original cal
     const [{ request }] = updates;
     assert.equal(request.path.message_id, target.messageId);
     const card = JSON.parse(request.data.content);
-    assert.equal(card.schema, undefined);
+    assert.equal(card.schema, '2.0');
     assert.equal(card.header.template, 'blue');
     assert.equal(card.config.update_multi, true);
-    const tabs = cardButtonElements(card).filter(button => button.value.action === 'help-tab');
-    assert.deepEqual(tabs.map(button => button.value.id), ['sessions', 'questions', 'maintenance']);
-    assert.deepEqual(tabs.filter(button => button.type === 'primary').map(button => button.value.id), [value.id]);
+    const tabs = cardButtonElements(card).filter(button => button.behaviors[0].value.action === 'help-tab');
+    assert.deepEqual(tabs.map(button => button.behaviors[0].value.id), ['sessions', 'questions', 'maintenance']);
+    assert.deepEqual(tabs.filter(button => button.type === 'primary').map(button => button.behaviors[0].value.id), [value.id]);
     return cardButtons(card);
   };
   assert.equal((await f.bridge.onAction({ ...event, openId: 'other', value: select(buttons, 'questions') })).toast.type, 'error');
   assert.equal((await click({ ...select(buttons, 'questions'), id: 'unknown' })).toast.type, 'error');
   assert.equal((await click({ ...select(buttons, 'workspaces'), id: 'new' })).toast.type, 'error');
-  assert.ok(!buttons.some(button => button.id === 'new'));
+  assert.ok(buttons.some(button => button.action === 'help-run' && button.id === 'new'));
+  const { content } = menuReply(f, 'help-card');
+  const body = content.body.elements;
+  const markdown = body.flatMap(element => element.columns?.flatMap(column => column.elements) ?? [element])
+    .filter(element => element.tag === 'markdown').map(element => element.content);
+  assert.ok(markdown.includes('`/use <序号>`'));
+  assert.ok(markdown.includes('`/switch <序号>`'));
+  assert.ok(markdown.includes('<font color="grey">进入工作区</font>'));
+  assert.equal(body.at(-1).text_size, 'notation');
+  assert.equal(markdown.at(-1), '<font color="grey">欢迎使用 @fsyyft-ai/dsh-feishu-bridge 飞书桥接插件，有需求或问题可到</font> [https://github.com/fsyyft-ai/dsh-feishu-bridge/issues](https://github.com/fsyyft-ai/dsh-feishu-bridge/issues) <font color="grey">反馈。</font>');
   assert.equal((await click(select(buttons, 'workspaces'))).toast.type, 'success');
   assert.equal(f.replies('help-card', 'interactive').length, 2);
   assert.equal(f.replies(event.messageId, 'interactive').length, 0);
@@ -1251,6 +1260,227 @@ test('help tabs and read-only shortcuts keep navigation tied to the original cal
   const groupQuestions = await switchTab(group, select(groupButtons, 'questions'));
   await f.bridge.onAction({ ...group, value: select(groupQuestions, 'pending') });
   assert.match(f.texts(group.messageId).at(-1), /当前聊天未启用/);
+});
+
+test('help new and unbind execute their commands once and refresh the same page after ACK', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('help-mutate', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'help-mutate');
+  const click = value => f.bridge.onAction({ ...event, value });
+  const button = (items, id) => items.find(item => item.action === 'help-run' && item.id === id);
+  const latest = () => f.calls.findLast(call => call.kind === 'patch' && call.request.path.message_id === event.messageId);
+  assert.match(JSON.stringify(menuReply(f, 'help-mutate').content), /工作区「Workspace」新建并绑定/);
+  assert.match(JSON.stringify(menuReply(f, 'help-mutate').content), /解除当前飞书聊天与会话「Session」的绑定.*保留工作区「Workspace」.*新发的普通消息暂停转发/);
+
+  const create = button(buttons, 'new');
+  f.hooks.patch = () => ({ code: 722 });
+  assert.equal((await click(create)).toast.type, 'info');
+  assert.equal(latest(), undefined);
+  await f.bridge.idle();
+  assert.deepEqual(f.creations, [{ workspaceId: 'w' }]);
+  assert.match(f.texts(event.messageId)[0], /已新建并绑定会话 created-session/);
+  assert.match(f.texts(event.messageId).at(-1), /命令结果已回复，帮助卡更新失败/);
+  assert.equal((await f.readState()).chats.chat.sessionId, 'created-session');
+
+  assert.equal((await click(create)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.equal(f.creations.length, 1);
+  assert.match(f.texts(event.messageId).at(-1), /帮助卡刷新失败/);
+
+  delete f.hooks.patch;
+  assert.equal((await click(create)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.equal(f.creations.length, 1);
+  assert.match(f.texts(event.messageId).at(-1), /帮助卡已刷新，请重新确认/);
+  const unbind = button(patchedButtons(f, event.messageId), 'unbind');
+  assert.equal((await click(unbind)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.match(f.texts(event.messageId).at(-1), /已解除当前聊天的会话绑定/);
+  assert.deepEqual((({ workspaceId, sessionId }) => ({ workspaceId, sessionId }))((await f.readState()).chats.chat),
+    { workspaceId: 'w', sessionId: undefined });
+  const updatedCard = JSON.parse(latest().request.data.content);
+  assert.ok(cardButtonElements(updatedCard).some(item => item.type === 'primary' && item.behaviors[0].value.id === 'sessions'));
+  assert.match(JSON.stringify(updatedCard), /当前飞书聊天未绑定会话/);
+  assert.deepEqual(f.texts('help-mutate'), []);
+});
+
+for (const patchFails of [false, true]) {
+  test(`help reports reply delivery failure when the follow-up PATCH ${patchFails ? 'fails' : 'succeeds'}`, async t => {
+    const f = await setup(t, {
+      state: { chats: { chat: { workspaceId: 'missing-workspace', sessionId: 'missing-session' } } },
+      config: { enableFeishuCard: true },
+    });
+    await f.bridge.receive(message('help-failed-reply', '/help'));
+    const { buttons, ...event } = menuEvent(f, 'help-failed-reply');
+    const card = JSON.stringify(menuReply(f, 'help-failed-reply').content);
+    assert.match(card, /在工作区「missing-workspace」新建并绑定/);
+    assert.match(card, /会话「missing-session」的绑定/);
+    f.hooks.reply = () => ({ code: 722 });
+    if (patchFails) f.hooks.patch = () => ({ code: 722 });
+    const unbind = buttons.find(item => item.action === 'help-run' && item.id === 'unbind');
+    assert.equal((await f.bridge.onAction({ ...event, value: unbind })).toast.type, 'info');
+    await f.bridge.idle();
+    assert.equal((await f.readState()).chats.chat.sessionId, undefined);
+    const attemptedReplies = f.texts(event.messageId);
+    assert.match(attemptedReplies[0], /已解除当前聊天的会话绑定/);
+    assert.match(attemptedReplies[1], patchFails ? /结果和帮助卡均发送失败/ : /命令已处理，结果发送失败/);
+  });
+}
+
+for (const action of ['tab', 'new']) {
+  test(`help skips a pending ${action} callback after stopping during cwd lookup`, async t => {
+    const f = await setup(t, { state: { chats: { chat: { sessionId: 's' } } }, config: { enableFeishuCard: true } });
+    await f.bridge.receive(message('help-cwd-stop', '/help'));
+    const { buttons, ...event } = menuEvent(f, 'help-cwd-stop');
+    const query = f.gate();
+    f.services.sessionController.list = async () => { await query.wait(); return { items: f.sessions }; };
+    const value = buttons.find(item => item.id === (action === 'tab' ? 'sessions' : 'new'));
+    const callback = f.bridge.onAction({ ...event, value });
+    await query.entered;
+    const stopping = f.bridge.stop();
+    query.release();
+    await Promise.all([stopping, callback]);
+    assert.deepEqual(f.creations, []);
+    assert.deepEqual(f.texts(event.messageId), []);
+    assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  });
+}
+
+for (const cwd of [undefined, '/not-in-a-workspace/repo']) {
+  test(`help new ${cwd ? 'uses the current session cwd and refreshes when it changes' : 'explains a missing target'}`, async t => {
+    const f = await setup(t, { state: { chats: { chat: cwd ? { sessionId: 's' } : {} } }, config: { enableFeishuCard: true } });
+    f.sessions[0].cwd = cwd;
+    await f.bridge.receive(message('help-cwd', '/help'));
+    const { buttons, ...event } = menuEvent(f, 'help-cwd');
+    const activate = items => f.bridge.onAction({ ...event, value: items.find(item => item.action === 'help-run' && item.id === 'new') });
+    const original = JSON.stringify(menuReply(f, 'help-cwd').content);
+    if (cwd) {
+      assert.ok(original.includes(cwd));
+      f.sessions[0].cwd += '-moved';
+      assert.equal((await activate(buttons)).toast.type, 'info');
+      await f.bridge.idle();
+      assert.deepEqual(f.creations, []);
+      assert.match(f.texts(event.messageId).at(-1), /操作目标已变化.*请重新确认/);
+      assert.equal((await activate(patchedButtons(f, event.messageId))).toast.type, 'info');
+      await f.bridge.idle();
+      assert.deepEqual(f.creations, [{ cwd: `${cwd}-moved` }]);
+      assert.match(f.texts(event.messageId).at(-1), /已新建并绑定会话/);
+    } else {
+      assert.match(original, /暂无可用的新建位置/);
+      assert.equal((await activate(buttons)).toast.type, 'info');
+      await f.bridge.idle();
+      assert.deepEqual(f.creations, []);
+      assert.match(f.texts(event.messageId).at(-1), /先用 \/workspaces/);
+    }
+  });
+}
+
+for (const [name, previous, description] of [
+  ['none', undefined, /没有可恢复的切换前状态/],
+  ['unbound', { workspaceId: 'empty', workspaceTitle: 'Empty' }, /恢复切换前未绑定会话的状态.*恢复工作区「Empty」/],
+  ['bound', { sessionId: 'prior', sessionTitle: 'Prior session' }, /恢复切换前的会话「Prior session」/],
+]) {
+  test(`help back handles a ${name} previous binding`, async t => {
+    const f = await setup(t, { state: { chats: { chat: { workspaceId: 'w', sessionId: 's', questionPrevious: previous } } }, config: { enableFeishuCard: true } });
+    await f.bridge.receive(message('help-back-state', '/help', { chatType: 'p2p' }));
+    const { buttons, ...event } = menuEvent(f, 'help-back-state');
+    const click = value => f.bridge.onAction({ ...event, value });
+    const latest = () => JSON.parse(f.calls.findLast(call => call.kind === 'patch').request.data.content);
+    const back = card => cardButtonElements(card).find(item => item.behaviors[0].value.id === 'back');
+    assert.equal((await click(buttons.find(item => item.id === 'questions'))).toast.type, 'info');
+    await f.bridge.idle();
+    assert.match(JSON.stringify(latest()), description);
+    const action = back(latest());
+    assert.equal(action.disabled, !previous);
+    await click(action.behaviors[0].value);
+    await f.bridge.idle();
+    const state = (await f.readState()).chats.chat;
+    if (!previous) {
+      assert.equal(state.sessionId, 's');
+      assert.match(f.texts(event.messageId).at(-1), /没有可恢复/);
+      return;
+    }
+    assert.equal(state.sessionId, previous.sessionId);
+    assert.equal(state.workspaceId, previous.workspaceId);
+    assert.equal(state.questionPrevious, undefined);
+    assert.match(f.texts(event.messageId).at(-1), previous.sessionId ? /已返回原会话/ : /已恢复为未绑定会话/);
+    assert.equal(back(latest()).disabled, true);
+    assert.ok(cardButtonElements(latest()).some(item => item.type === 'primary' && item.behaviors[0].value.id === 'questions'));
+  });
+}
+
+test('help compact acknowledges before running and reuses the command result and busy feedback', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('help-compact', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'help-compact');
+  const click = value => f.bridge.onAction({ ...event, value });
+  await click(buttons.find(item => item.id === 'maintenance'));
+  await f.bridge.idle();
+  const patch = f.calls.findLast(call => call.kind === 'patch');
+  assert.match(JSON.stringify(JSON.parse(patch.request.data.content)), /压缩会话「Session」的历史.*会话忙碌时跳过/);
+  const compact = patchedButtons(f, event.messageId).find(item => item.id === 'compact');
+  const executing = f.gate();
+  let started = false;
+  f.services.commands = { execute: async (agent, text) => {
+    started = true;
+    assert.equal(agent, f.agent);
+    await executing.wait(text);
+    return { result: { kind: 'success', text: '压缩完成' } };
+  } };
+  assert.equal((await click(compact)).toast.type, 'info');
+  assert.equal(started, false);
+  assert.equal(await executing.entered, '/compact');
+  assert.deepEqual(f.texts(event.messageId), []);
+  executing.release();
+  await f.bridge.idle();
+  assert.deepEqual(f.texts(event.messageId), ['压缩完成']);
+  assert.equal(f.emojis(event.messageId).includes('Done'), true);
+
+  f.agent.status = 'running';
+  started = false;
+  assert.equal((await click(compact)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.equal(started, false);
+  assert.match(f.texts(event.messageId).at(-1), /未执行：当前会话忙碌，不打断当前任务/);
+  assert.deepEqual(f.calls.filter(call => call.kind === 'patch'), [patch]);
+
+  f.agent.status = 'idle';
+  f.services.commands.execute = async () => ({ result: { kind: 'error', text: '压缩失败' } });
+  await click(compact);
+  await f.bridge.idle();
+  assert.match(f.texts(event.messageId).at(-1), /处理失败：压缩失败/);
+  await f.bridge.receive(message('unbind-compact-target', '/unbind'));
+  f.services.commands.execute = async () => assert.fail('a stale compact button must not execute');
+  await click(compact);
+  await f.bridge.idle();
+  assert.match(f.texts(event.messageId).at(-1), /操作目标已变化.*请重新确认/);
+  const refreshedCard = JSON.parse(f.calls.findLast(call => call.kind === 'patch').request.data.content);
+  assert.ok(cardButtonElements(refreshedCard).some(item => item.type === 'primary' && item.behaviors[0].value.id === 'maintenance'));
+  assert.match(JSON.stringify(refreshedCard), /压缩当前绑定会话的历史/);
+  assert.deepEqual(f.texts('help-compact'), []);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('stopping during help compact suppresses the late command reply', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('help-compact-stop', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'help-compact-stop');
+  const click = value => f.bridge.onAction({ ...event, value });
+  await click(buttons.find(item => item.id === 'maintenance'));
+  await f.bridge.idle();
+  const executing = Promise.withResolvers();
+  f.services.commands = { execute: (_agent, _text, _flags, signal) => {
+    executing.resolve(signal);
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('host cancelled')), { once: true }));
+  } };
+  const compact = patchedButtons(f, event.messageId).find(item => item.id === 'compact');
+  assert.equal((await click(compact)).toast.type, 'info');
+  const signal = await executing.promise;
+  await f.bridge.stop();
+  await f.bridge.idle();
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(f.texts(event.messageId), []);
+  assert.equal(f.emojis(event.messageId).includes('Done'), false);
 });
 
 test('a failed help tab PATCH replies to the help card and the same button can retry', async t => {

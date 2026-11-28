@@ -40,7 +40,11 @@ import {
 
 import { CompactWaitTimeout, compactTimeoutSeconds, executeWithCommandTimeout } from './command-timeout.js'
 import { createNavigation, navigationCard, formatUpdatedAt, orderNavigationItems, sessionConfirmationCard, workspaceConfirmationCard, workspaceListCard } from './navigation.js'
-import { helpCard, helpText, isHelpGroup } from './help-card.js'
+import { helpActionGroup, helpCard, helpText, isHelpAction, isHelpGroup } from './help-card.js'
+import type { HelpAction, HelpContext, HelpGroup, NewSessionTarget } from './help-card.js'
+import { modelCard, modelItems, sameModel } from './model-card.js'
+import type { ModelItem, ModelMenu } from './model-card.js'
+import { displayPathText } from './display-path.js'
 import { createNativeSender } from './native-send.js'
 import { senderContext } from './sender-context.js'
 import { createReactionStates } from './reaction-state.js'
@@ -53,8 +57,8 @@ import type { QuestionAgent, QuestionAnswer, QuestionRequest, QuestionRoute } fr
 
 import type { FeishuAction, FeishuConnection, FeishuEvent } from './feishu.js'
 import type { NavigationItem, NavigationKind, NavigationMenu } from './navigation.js'
-import { arrayValues, errorCode, errorMessage, hostService, numberValue, readValue, record, requiredHostService, stringValue } from './bridge/host.js'
-import type { Attachment, BridgeConfig, BridgeContext, PromptPart, SessionListItem } from './bridge/host.js'
+import { arrayValues, errorCode, errorMessage, hostService, numberValue, readValue, record, requiredHostService, serializeModelSelection, stringValue } from './bridge/host.js'
+import type { Agent, Attachment, BridgeConfig, BridgeContext, PromptPart, SessionListItem } from './bridge/host.js'
 import { attachmentParts, restoreState } from './bridge/state.js'
 import { bridgeStoragePaths, migrateBridgeStorage } from './bridge/storage.js'
 import type { Activity, AttachmentType, BridgeCard, ChatBinding, Diagnostic, Interrupted, LiveConfig, MessageRoute, OwnedItem, PendingItem, Progress, ReactionConfig, RetainedResult, SessionSnapshot, ToolRow, WorkspaceSnapshot } from './bridge/types.js'
@@ -90,7 +94,7 @@ export function safeSummary(value: unknown, limit = 1200): string {
     return redactText(node)
   }
   const sanitized = sanitize(value ?? '')
-  const text = typeof sanitized === 'string' ? sanitized : JSON.stringify(sanitized) ?? ''
+  const text = displayPathText(typeof sanitized === 'string' ? sanitized : JSON.stringify(sanitized) ?? '')
   return text.length > limit ? text.slice(0, limit) + '…' : text
 }
 
@@ -148,6 +152,15 @@ function cardReference(card: BridgeCard | undefined): BridgeCard | undefined {
 }
 type RoutedFeishuEvent = FeishuEvent & MessageRoute
 
+type StopTarget = {
+  agent: Agent
+  session: NonNullable<Agent['session']>
+  turn: number
+  startSeq?: number
+}
+
+type StopRequest = { target: StopTarget; confirm: () => void }
+
 function packageVersion(): string {
   const manifest: unknown = createRequire(import.meta.url)('../package.json')
   const version = stringValue(record(manifest)?.version)
@@ -175,6 +188,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   let connectedKey = ''
   let questionAudience = ''
   const chats = new Map<string, ChatBinding>()
+  const bindingRevisions = new WeakMap<ChatBinding, symbol>()
+  const recentModelLists = new WeakMap<ChatBinding, { items: ModelItem[]; generation: number; bindingRevision?: symbol }>()
   const seen = new Set<string>()
   const outbox = new Map<string, RetainedResult>()
   const navigation = createNavigation()
@@ -191,6 +206,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   const knownRequests = new Map<string, string>()
   const endedTurns = new Set<string>()
   const turns = new Map<string, number>()
+  const stopRequests = new Map<string, StopRequest>()
+  const stoppedQueueEntries = new WeakSet<PendingItem>()
   const approvalNotices = new Map<string, Map<string, AbortController>>()
   const approvalGoals = new WeakMap<PendingItem, { goalId: string; claimedTurn?: number }>()
   const tasks = new Set<Promise<unknown>>()
@@ -414,6 +431,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     live.clear()
     activeOrigins.clear()
     turns.clear()
+    stopRequests.clear()
     connection = undefined
   }
 
@@ -421,20 +439,27 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   function queueChat<T>(chatId: string, run: () => Promise<T>): Promise<T> {
     const previous = chatQueues.get(chatId) ?? Promise.resolve()
-    const work = previous.catch(() => {}).then(run)
+    const work = trackReceive(previous.catch(() => {}).then(run))
     chatQueues.set(chatId, work)
-    receiving.add(work)
     work.finally(() => {
-      receiving.delete(work)
       if (chatQueues.get(chatId) === work) chatQueues.delete(chatId)
     }).catch(() => {})
+    return work
+  }
+
+  function trackReceive<T>(work: Promise<T>) {
+    receiving.add(work)
+    work.finally(() => receiving.delete(work)).catch(() => {})
     return work
   }
 
   function handleMessage(incoming: FeishuEvent) {
     const { messageId, chatId, openId = '' } = incoming
     if (!messageId || !chatId) return Promise.resolve()
-    return queueChat(chatId, () => receiveMessage({ ...incoming, messageId, chatId, openId }))
+    const event = { ...incoming, messageId, chatId, openId }
+    const text = messageText(event)
+    if (/^\/stop(?:\s|$)/i.test(text)) return trackReceive(receiveMessage(event, text))
+    return queueChat(chatId, () => receiveMessage(event))
   }
 
   function questionRoute(event: Pick<MessageRoute, 'chatId' | 'openId'> & { chatType?: string }): QuestionRoute | undefined {
@@ -455,24 +480,45 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
   }
 
-  async function receiveMessage(event: RoutedFeishuEvent) {
+  async function receiveMessage(event: RoutedFeishuEvent, stopText?: string) {
     if (stopped) return
-    await recordActivity({ kind: 'inbound', type: event.messageType, messageId: event.messageId, stage: 'received' })
-    if (event.senderType === 'app') return
-    if (event.chatType === 'group' && !liveConfig().groupReplyAll && !mentioned(event)) return
-    if (seen.has(event.messageId)) return
+    const activity = recordActivity({ kind: 'inbound', type: event.messageType, messageId: event.messageId, stage: 'received' })
+    const inbound = stopText === undefined ? activity : activity.catch(() => {})
+    if (stopText === undefined) await inbound
+    const stopConnection = connection
+    if (event.senderType === 'app' || (event.chatType === 'group' && !liveConfig().groupReplyAll && !mentioned(event)) || seen.has(event.messageId)) {
+      await inbound
+      return
+    }
     seen.add(event.messageId)
     if (seen.size > 1000) deleteOldest(seen)
-    await saveState()
+    const saved = saveState()
+    let stopSessionId: string | undefined
+    let stopTarget: StopTarget | undefined
+    try {
+      // Pin the target before the first await on the stop path. In particular,
+      // an idle session can start a new turn while the dedupe write is pending.
+      if (stopText?.toLowerCase() === '/stop' && splitIds(liveConfig().allowOpenIds).includes(event.openId)) {
+        stopSessionId = chats.get(event.chatId)?.sessionId
+        if (stopSessionId) stopTarget = currentStopTarget(stopSessionId)
+      }
+    } finally {
+      await Promise.all([inbound, saved])
+    }
     if (!new Set(splitIds(liveConfig().allowOpenIds)).has(event.openId)) {
       await recordUnauthorized(event)
       const openId = /^[a-zA-Z0-9_-]+$/.test(event.openId) ? `\`${event.openId}\`` : '（没有可用的 open_id）'
       await safeReply(event, `用户未授权。\n需要您把这个 open_id 加到插件配置 allowOpenIds：${openId}`, replyResult)
       return
     }
-    const text = messageText(event)
+    const text = stopText ?? messageText(event)
     if (stopped) return
     try {
+      if (stopText !== undefined) {
+        if (connection !== stopConnection) return
+        await stopSession(event, stopText, stopSessionId, stopTarget)
+        return
+      }
       if (text.startsWith('/')) {
         if (/^\/help(?:\s|$)/i.test(text) && liveConfig().enableFeishuCard) {
           autoWatch(event)
@@ -500,7 +546,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
   }
 
-  async function command(event: RoutedFeishuEvent, text: string) {
+  async function command(event: MenuTrigger, text: string, help?: HelpContext) {
     const [raw, ...rest] = text.trim().split(/\s+/)
     const name = raw.slice(1).toLowerCase()
     const arg = rest.join(' ').trim()
@@ -511,9 +557,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       if (name === 'back') {
         const previous = chat.questionPrevious
         if (!previous) return '没有可返回的会话。'
+        bindSession(chat, previous.sessionId ? { id: previous.sessionId, title: previous.sessionTitle } : undefined)
         Object.assign(chat, previous, { questionPrevious: undefined, sessions: [] })
         await saveState()
-        return `已返回原会话。\n${statusText(route.chatId)}`
+        return previous.sessionId ? `已返回原会话。\n${statusText(route.chatId)}` : '已恢复为未绑定会话。'
       }
       if (name === 'pending' || name === 'watching') return questionListing({ ...route, messageId: event.messageId }, name)
       const target = arg ? pick(chat.sessions, arg) : { id: chat.sessionId, title: chat.sessionTitle }
@@ -541,7 +588,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       return
     }
     if (name === 'switch' || name === 'new') {
-      const reply = await (name === 'switch' ? switchSession(event.chatId, arg) : createSession(event.chatId))
+      const reply = await (name === 'switch' ? switchSession(event.chatId, arg)
+        : createSession(event.chatId, help ? help.newTarget : await newSessionTarget(event.chatId)))
       autoWatch(event)
       return reply
     }
@@ -552,6 +600,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (name === 'sessions' || name === 'list') return listSessions(event.chatId)
     if (name === 'status') return statusText(event.chatId)
     if (name === 'unbind') return unbind(event.chatId)
+    if (name === 'models') return showModels(event)
+    if (name === 'model') return switchModelByText(event, arg)
     if (name === 'compact') return runSessionCommand(event, text)
     return '命令不可用。发送 /help 查看命令。'
   }
@@ -562,24 +612,75 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     return ['关注的会话：', ...entries.map(item => item.sessionTitle || item.sessionId)].join('\n')
   }
 
-  async function createSession(chatId: string) {
-    const chat = ensureChat(chatId)
-    const request: { workspaceId?: string; cwd?: string } = {}
-    if (chat.workspaceId) request.workspaceId = chat.workspaceId
-    else if (chat.sessionId) {
-      const current = (await visibleSessions(chat.workspaceId)).find((item) => item.sessionId === chat.sessionId)
-      if (current?.cwd) request.cwd = current.cwd
-    }
-    if (request.workspaceId === undefined && request.cwd === undefined) return '先用 /workspaces 和 /use <序号> 选择工作区，再发送 /new。'
-    const created = await requiredHostService(host, 'sessionController', 'create').create(request)
+  async function newSessionTarget(chatId: string): Promise<NewSessionTarget | undefined> {
+    const { workspaceId, sessionId } = ensureChat(chatId)
+    if (workspaceId) return { workspaceId }
+    if (!sessionId) return
+    const current = (await visibleSessions(undefined)).find((item) => item.sessionId === sessionId)
+    if (current?.cwd) return { cwd: current.cwd }
+  }
+
+  async function createSession(chatId: string, target: NewSessionTarget | undefined) {
+    if (!target) return '先用 /workspaces 和 /use <序号> 选择工作区，再发送 /new。'
+    const created = await requiredHostService(host, 'sessionController', 'create').create(target)
     const sessionId = String(created.sessionId ?? created.agent?.id ?? '')
     if (!sessionId) throw new Error('没有得到新会话编号')
-    bindSession(chat, { id: sessionId, title: 'new session' })
+    bindSession(ensureChat(chatId), { id: sessionId, title: 'new session' })
     await saveState()
     return `已新建并绑定会话 ${sessionId}。`
   }
 
-  async function runSessionCommand(event: RoutedFeishuEvent, text: string) {
+  function currentStopTarget(sessionId: string): StopTarget | undefined {
+    const agent = hostService(host, 'agents', 'get')?.get(sessionId)
+    if (agent?.status !== 'running' || !agent.session) return
+    const session = agent.session
+    const boundary = hostService(host, 'agents', 'turnBoundaryOf')?.turnBoundaryOf(session)
+    if (boundary) {
+      if (boundary.openTurnStartSeq === null) return
+      return { agent, session, turn: boundary.lastTurn, startSeq: boundary.openTurnStartSeq }
+    }
+    const turn = turns.get(sessionId)
+    if (turn !== undefined) return { agent, session, turn }
+  }
+
+  async function stopSession(event: MessageRoute, text: string, sessionId: string | undefined, target: StopTarget | undefined) {
+    if (text.toLowerCase() !== '/stop') return safeReply(event, '用法：/stop')
+    if (!sessionId) return safeReply(event, '还没有绑定会话。先发送 /workspaces，再用 /use <序号>。')
+    if (chats.get(event.chatId)?.sessionId !== sessionId) return safeReply(event, '当前绑定会话已变化，请重新发送 /stop。')
+    if (!target) return safeReply(event, '当前会话没有正在运行的轮次。')
+    const controller = hostService(host, 'sessionController', 'cancel')
+    if (!controller) return safeReply(event, '当前 DSH 不支持停止会话。')
+
+    // rc.5 cancellation and projection lookup are synchronous. Recheck the
+    // exact live Agent and open turn immediately before aborting its signal.
+    const current = currentStopTarget(sessionId)
+    if (!sameStopTarget(current, target)) return safeReply(event, '收到 /stop 时的轮次已结束或变化，请重新发送 /stop。')
+    if (sameStopTarget(stopRequests.get(sessionId)?.target, target)) {
+      return safeReply(event, '已请求停止当前轮，正在等待结束。')
+    }
+    const acknowledged = Promise.withResolvers<boolean>()
+    const request: StopRequest = { target, confirm: () => background(acknowledged.promise.then(sent => {
+      if (sent && splitIds(liveConfig().allowOpenIds).includes(event.openId)) return safeReply(event, '当前轮已停止。')
+    })) }
+    stopRequests.set(sessionId, request)
+    let accepted = false
+    try {
+      accepted = controller.cancel({ sessionId })?.accepted === true
+      if (!accepted) return await safeReply(event, 'DSH 未确认接收停止请求。')
+      const sent = await safeReply(event, '已请求停止当前轮，排队消息保留。')
+      acknowledged.resolve(sent)
+      return sent
+    } finally {
+      acknowledged.resolve(false)
+      if (!accepted && stopRequests.get(sessionId) === request) stopRequests.delete(sessionId)
+    }
+  }
+
+  function sameStopTarget(left: StopTarget | undefined, right: StopTarget) {
+    return left?.agent === right.agent && left.session === right.session && left.turn === right.turn && left.startSeq === right.startSeq
+  }
+
+  async function runSessionCommand(event: MessageRoute, text: string) {
     const options = liveConfig()
     reactionStates.set(event.messageId, 'ack', options.ackEmoji)
     let succeeded = false
@@ -594,7 +695,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
   }
 
-  async function executeSessionCommand(event: RoutedFeishuEvent, text: string, options: LiveConfig) {
+  async function executeSessionCommand(event: MessageRoute, text: string, options: LiveConfig) {
     const binding = chats.get(event.chatId)
     if (!binding?.sessionId) return '还没有绑定会话。先发送 /workspaces，再用 /use <序号>。'
     const commands = hostService(host, 'commands', 'execute')
@@ -651,7 +752,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (liveConfig().logLevel !== 'DEBUG') return undefined
     const traceId = randomUUID()
     const started = performance.now()
-    const knownActions = ['help-tab', 'help-back', 'help-open', 'watch', 'unwatch', 'replay', 'refresh', 'page', 'use', 'switch', 'new', 'reselect', 'workspace-sessions']
+    const knownActions = ['help-tab', 'help-back', 'help-open', 'help-run', 'watch', 'unwatch', 'replay', 'refresh', 'page', 'use', 'switch', 'new', 'reselect', 'workspace-sessions']
     return (stage: string, details?: Record<string, string | number | boolean | undefined>) => {
       void appendRotated('debug.log', {
         at: new Date().toISOString(), level: 'DEBUG', traceId, source, stage,
@@ -720,8 +821,20 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       pending.set(requestId, item)
       knownRequests.set(requestId, sessionId)
       await saveState()
-      if (![...pending.values()].some(other => other !== item && other.sessionId === sessionId && other.dispatched)) await submitOwned(item)
-      else acknowledge(item)
+      const earlier = [...pending.values()].find(other => other !== item && other.sessionId === sessionId && other.dispatched)
+      if (!earlier) await submitOwned(item)
+      else {
+        acknowledge(item)
+        // A cancelled desktop turn can leave an unclaimed Feishu prompt in the
+        // Host inbox. A new message wakes it via the oldest bridge-queued item.
+        if (stoppedQueueEntries.delete(earlier)) {
+          const next = [...pending.values()].find(other => other.sessionId === sessionId && !other.dispatched)
+          if (next) {
+            await submitOwned(next)
+            if (next.finished && !earlier.started) stoppedQueueEntries.add(earlier)
+          }
+        }
+      }
       if (stopped) return
       if (!item.finished && options.enableFeishuCard && options.progressStyle !== 'none' && connection) {
         const client = connection.client
@@ -876,6 +989,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   function claimOrigin(item: PendingItem, turn: number | undefined) {
     if (item.muted || item.generation !== (generations.get(item.sessionId) ?? 0)) return
+    stoppedQueueEntries.delete(item)
     activeOrigins.set(item.sessionId, item)
     item.latestTurn = turn
     if (turn === undefined || !Number.isInteger(turn)) return
@@ -1003,7 +1117,9 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       return
     }
     const turn = numberValue(data?.turn)
+    const stopRequest = stopRequests.get(sessionId)
     if (event.type === 'turn/start') {
+      if (stopRequest && (stopRequest.target.session !== session || stopRequest.target.turn !== turn)) stopRequests.delete(sessionId)
       if (turn !== undefined) turns.set(sessionId, turn)
       return
     }
@@ -1077,6 +1193,15 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       return
     }
     if (event.type !== 'turn/end') return
+    if (stopRequest && stopRequest.target.session === session && stopRequest.target.turn === turn) {
+      stopRequests.delete(sessionId)
+      if (isUserAbort(data?.reason)) {
+        for (const item of pending.values()) {
+          if (item.sessionId === sessionId && item.dispatched && !item.started) stoppedQueueEntries.add(item)
+        }
+        stopRequest.confirm()
+      }
+    }
     const key = `${sessionId}:${turn}`
     if (endedTurns.has(key)) return
     const owners = ownedFor(sessionId, turn)
@@ -1107,13 +1232,15 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   async function finishOwned(owned: OwnedItem, reason: unknown) {
     const kind = record(reason)?.kind
     const failed = kind !== 'completed'
+    const failureText = isUserAbort(reason) ? '当前轮已停止。' : '处理未完成：' + safeSummary(kind || 'unknown', 80)
     if (failed && activeOrigins.get(owned.sessionId)?.latestTurn === owned.turn) clearReaction(owned.messageId)
     owned.progress.status = failed ? '处理未完成' : '结果待送达'
     for (const tool of owned.progress.tools) if (tool.status === '运行中') tool.status = failed ? '取消 / 未报告结果' : '未报告结果'
     // Result delivery must not wait for an in-flight progress card creation.
     if (owned.card?.timer) { clearTimeout(owned.card.timer); owned.card.timer = undefined }
     const summary = structuredClone(owned.progress)
-    const result: RetainedResult = { taskCompleted: owned.taskCompleted === true, originRequestId: owned.originRequestId, turn: owned.turn, requestId: owned.requestId, messageId: owned.messageId, chatId: owned.chatId, openId: owned.openId, sessionId: owned.sessionId, text: failed ? [owned.text, '处理未完成：' + safeSummary(kind || 'unknown', 80)].filter(Boolean).join('\n\n') : owned.text || '本轮结束，等待后续进展。', outputs: owned.outputs, sentAttachments: [], resultSent: false, config: owned.config, failed, summary, card: cardReference(owned.card) }
+    const result: RetainedResult = { taskCompleted: owned.taskCompleted === true, originRequestId: owned.originRequestId, turn: owned.turn, requestId: owned.requestId, messageId: owned.messageId, chatId: owned.chatId, openId: owned.openId, sessionId: owned.sessionId, text: failed ? [owned.text, failureText].filter(Boolean).join('\n\n') : owned.text || '本轮结束，等待后续进展。', outputs: owned.outputs, sentAttachments: [], resultSent: false, config: owned.config, failed, summary, card: cardReference(owned.card) }
+    result.displayPathVersion = 1
     // Freeze the turn's answer/status before asynchronous metadata permits another turn.
     result.footerData = await captureReplyFooter(host, { sessionId: owned.sessionId, latest: owned.latestReplyUsage, signal: footerLifecycle.signal })
     if (stopped || !connection || owned.muted || owned.generation !== (generations.get(owned.sessionId) ?? 0)) return
@@ -1136,7 +1263,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     try {
       if (stopped || !connection || record.isMuted?.()) return
       if (!record.resultSent) {
-        await (record.config.enableFeishuCard ? replyResult : replyText)(connection.client, record.messageId, record.text, { deliveryKey: record.requestId, isActive: () => !stopped && !record.isMuted?.(), footerData: record.footerData })
+        await (record.config.enableFeishuCard ? replyResult : replyText)(connection.client, record.messageId, record.text, {
+          deliveryKey: record.requestId, isActive: () => !stopped && !record.isMuted?.(),
+          footerData: record.footerData, displayPathVersion: record.displayPathVersion,
+        })
         record.resultSent = true
         await saveState()
       }
@@ -1182,6 +1312,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       record.resultSent = false
       record.delivered = false
       record.requestId = randomUUID()
+      record.displayPathVersion = 1
       await saveState()
     }
     await sendResult(record)
@@ -1318,8 +1449,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const previousWorkspaceId = trace && safeLogId(chat.workspaceId)
     const workspaceId = trace && safeLogId(workspace.id)
     trace?.('workspace-save-start', { previousWorkspaceId, workspaceId })
-    chat.sessionId = undefined
-    chat.sessionTitle = undefined
+    bindSession(chat)
     chat.sessions = []
     chat.workspaceId = workspace.id
     chat.workspaceTitle = workspace.title
@@ -1367,9 +1497,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     await saveState()
   }
 
-  function bindSession(chat: ChatBinding, session: ChatBinding['sessions'][number]) {
-    chat.sessionId = session.id
-    chat.sessionTitle = session.title
+  function bindSession(chat: ChatBinding, session?: { id: string; title?: string }) {
+    if (chat.sessionId !== session?.id) bindingRevisions.set(chat, Symbol())
+    chat.sessionId = session?.id
+    chat.sessionTitle = session?.title
   }
 
   function statusText(chatId: string) {
@@ -1387,8 +1518,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function unbind(chatId: string) {
     const chat = ensureChat(chatId)
-    chat.sessionId = undefined
-    chat.sessionTitle = undefined
+    bindSession(chat)
     await saveState()
     return '已解除当前聊天的会话绑定。工作区选择还在。'
   }
@@ -1521,9 +1651,239 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     return sent
   }
 
+  async function readHelpContext(event: MenuTrigger, group: HelpGroup): Promise<HelpContext> {
+    const chat = ensureChat(event.chatId)
+    const workspace = (id?: string, title?: string) => id ? { id, title: title || workspaceSnapshot.find(item => item.id === id)?.title || id } : undefined
+    const session = (id?: string, title?: string) => id ? { id, title: title || sessionSnapshot.find(item => item.sessionId === id)?.title || id } : undefined
+    const previous = questionRoute(event) ? chat.questionPrevious : undefined
+    const newTarget = group === 'sessions' ? await newSessionTarget(event.chatId) : undefined
+    return {
+      newTarget,
+      workspace: workspace(chat.workspaceId, chat.workspaceTitle),
+      session: session(chat.sessionId, chat.sessionTitle),
+      bindingRevision: bindingRevisions.get(chat),
+      back: previous && { workspace: workspace(previous.workspaceId, previous.workspaceTitle), session: session(previous.sessionId, previous.sessionTitle) },
+    }
+  }
+
+  type HelpPage = { group: HelpGroup; context: HelpContext; revision: string }
+  type HelpMenu = NavigationMenu & { help: HelpPage }
+
+  function isHelpMenu(menu: NavigationMenu): menu is HelpMenu {
+    return menu.kind === 'help'
+  }
+
+  async function renderHelp(event: MenuTrigger, menu: HelpMenu, group: HelpGroup, context: HelpContext, trace?: NavigationTrace, acknowledge?: () => void) {
+    if (!navigation.isCurrent(menu)) return false
+    const revision = randomUUID()
+    const sent = await sendMenu(event, menu, helpCard(menu.token, group, context, revision), menu.cardId ? undefined : helpText(), trace, acknowledge)
+    if (sent) menu.help = { group, context, revision }
+    return sent
+  }
+
   async function showHelp(event: MenuTrigger, trace?: NavigationTrace) {
-    const menu = issueMenu(event, 'help', [], 0)
-    await sendMenu(event, menu, helpCard(menu.token, 'sessions'), helpText(), trace)
+    const menu = Object.assign(issueMenu(event, 'help', [], 0), { help: { group: 'sessions', context: {}, revision: '' } } satisfies { help: HelpPage })
+    await renderHelp(event, menu, 'sessions', await readHelpContext(event, 'sessions'), trace)
+  }
+
+  async function showModels(event: MenuTrigger, trace?: NavigationTrace) {
+    const binding = ensureChat(event.chatId)
+    const sessionId = binding.sessionId
+    if (!sessionId) return '当前聊天未绑定会话，请先选择会话。'
+    if (!liveConfig().enableFeishuCard) return '请启用飞书卡片后，再发送 /models。'
+    const generation = navigation.generation
+    const catalog = hostService(host, 'sessionController', 'modelCatalog')
+    if (!catalog) return '当前 DSH 不支持读取可用模型。'
+    try {
+      const agent = await agentFor(sessionId)
+      if (agent.status === 'running') return '会话正在运行，请等本轮结束后再切换模型。'
+      if (!agent.model || agent.session?.header?.origin === 'subagent') return '当前会话不支持切换模型。'
+      const items = modelItems(await catalog.modelCatalog())
+      if (generation !== navigation.generation) return
+      if (!items.length) return '暂无可用模型。'
+      const sessionTitle = binding.sessionTitle || sessionSnapshot.find(item => item.sessionId === sessionId)?.title || sessionId
+      const menu: ModelMenu = Object.assign(issueMenu(event, 'models', items, 0), {
+        items, model: { sessionId, sessionTitle, bindingRevision: bindingRevisions.get(binding), current: agent.model.current() },
+      })
+      if (!await sendMenu(event, menu, modelCard(menu), undefined, trace)) return '模型选择卡发送失败，请重试。'
+      recentModelLists.set(binding, { items, generation, bindingRevision: menu.model.bindingRevision })
+    } catch {
+      return '无法打开模型选择卡，请重试。'
+    }
+  }
+
+  async function switchModelByText(event: MenuTrigger, arg: string) {
+    if (!arg) return '用法：/model <模型名称或序号>。发送 /models 查看可用模型。'
+    const binding = ensureChat(event.chatId)
+    const sessionId = binding.sessionId
+    if (!sessionId) return '当前聊天未绑定会话，请先选择会话。'
+    const generation = navigation.generation
+    let target: ModelItem | undefined
+    if (/^\d+$/.test(arg)) {
+      const recent = recentModelLists.get(binding)
+      if (!recent || recent.generation !== generation || recent.bindingRevision !== bindingRevisions.get(binding)) {
+        return '请先发送 /models 查看当前会话的模型序号。'
+      }
+      target = recent.items[Number(arg) - 1]
+      if (!target) return '没有这个模型序号。发送 /models 查看可用模型。'
+    } else {
+      const catalog = hostService(host, 'sessionController', 'modelCatalog')
+      if (!catalog) return '当前 DSH 不支持读取可用模型。'
+      try {
+        const items = modelItems(await catalog.modelCatalog())
+        const normalized = (name: string) => name.trim().replace(/\s+/g, ' ').toLowerCase()
+        const route = ({ selection }: ModelItem) => `${selection.provider}/${selection.model}`
+        const query = normalized(arg)
+        const qualified = items.filter(item => normalized(route(item)) === query)
+        const matches = qualified.length ? qualified : items.filter(item => [item.name, item.selection.model, item.title].some(name => normalized(name) === query))
+        if (matches.length > 1) return ['匹配到多个模型，请使用以下命令之一：', ...matches.map(item => `/model ${route(item)}`)].join('\n')
+        target = matches[0]
+        if (!target) return '没有找到这个模型。发送 /models 查看可用模型。'
+      } catch {
+        return '无法读取可用模型，请重试。'
+      }
+    }
+    const result = await selectSessionModel(sessionId, target, config => {
+      if (generation !== navigation.generation || !splitIds(config.allowOpenIds).includes(event.openId)) return '当前无权操作，请重试。'
+    })
+    if (typeof result === 'string') return result
+    return result.alreadyCurrent ? `当前已使用 ${target.title}。` : `已切换到 ${target.title}。`
+  }
+
+  async function selectSessionModel(sessionId: string, target: ModelItem, checkAccess: (config: LiveConfig) => string | undefined) {
+    const list = hostService(host, 'llm', 'listModels')
+    const llm = hostService(host, 'llm', 'resolveCallConfig')
+    const busy = '会话正在运行，请等本轮结束后再切换模型。'
+    try {
+      const agent = await agentFor(sessionId)
+      if (agent.status === 'running') return busy
+      const model = agent.model
+      if (!model || agent.session?.header?.origin === 'subagent' || !llm || !list) return '当前会话不支持切换模型。'
+      return await serializeModelSelection(host, agent, async () => {
+        const models = await list.listModels(target.selection.provider)
+        if (!models.some(model => model.id === target.selection.model)) return '该模型已不可用，请重新发送 /models。'
+        await llm.resolveCallConfig(target.selection)
+        const feedback = checkAccess(liveConfig())
+        if (feedback) return feedback
+        if (requiredHostService(host, 'agents', 'get').get(sessionId) !== agent) return '会话状态已变化，请重新发送 /models。'
+        if (agent.status === 'running') return busy
+        const alreadyCurrent = sameModel(model.current(), target.selection)
+        // The controller's selectModel also saves the profile default. Record this choice on the Agent only.
+        if (!alreadyCurrent) model.select(target.selection)
+        return { alreadyCurrent }
+      })
+    } catch {
+      return '模型切换失败，请重试。'
+    }
+  }
+
+  async function useModelMenu(event: FeishuAction, trigger: MenuTrigger, menu: ModelMenu, acknowledge: () => void, trace?: NavigationTrace) {
+    const modelError = (content: string) => ({ toast: { type: 'error', content } })
+    const stale = '当前绑定的会话已变更，请重新发送 /models。'
+    const { sessionId, bindingRevision } = menu.model
+    if (!liveConfig().enableFeishuCard) return modelError('请启用飞书卡片后，再发送 /models。')
+    const binding = ensureChat(menu.chatId)
+    if (bindingRevisions.get(binding) !== bindingRevision) return modelError(stale)
+    const target = menu.items.find(item => item.id === event.option)
+    if (!target || sameModel(target.selection, menu.model.current)) return modelError('操作不可用。')
+    if (menu.model.selected && menu.model.selected !== target) return modelError('模型已选择，请重新发送 /models。')
+    acknowledge()
+    await setImmediate()
+    if (!menu.model.selected) {
+      const result = await selectSessionModel(sessionId, target, config => {
+        if (!config.enableFeishuCard || navigation.validate(event, new Set(splitIds(config.allowOpenIds))) !== menu) return '菜单已过期或无权操作，请重新发送 /models。'
+      })
+      if (typeof result === 'string') return modelError(result)
+      menu.model.selected = target
+    } else {
+      const live = hostService(host, 'agents', 'get')?.get(sessionId)
+      if (!sameModel(live?.model?.current(), target.selection)) return modelError('当前模型已变化，请重新发送 /models。')
+    }
+    if (!await sendMenu(trigger, menu, modelCard(menu), undefined, trace, acknowledge)) {
+      return modelError('模型已切换，卡片更新失败，请重试。')
+    }
+  }
+
+  function helpActionTarget(action: HelpAction, context: HelpContext) {
+    const session = context.session?.id
+    const workspace = context.workspace?.id
+    if (action === 'new') return [context.newTarget, session]
+    if (action === 'unbind') return [session, workspace]
+    if (action === 'back') return [session, workspace, context.back]
+    return [session]
+  }
+
+  async function refreshHelpAction(trigger: MenuTrigger, menu: HelpMenu, group: HelpGroup, context: HelpContext, acknowledge: () => void, trace?: NavigationTrace) {
+    const refreshed = await renderHelp(trigger, menu, group, context, trace, acknowledge)
+    return { toast: { type: 'error', content: refreshed ? '操作目标已变化，帮助卡已刷新，请重新确认后点击。' : '帮助卡刷新失败，请重试。' } }
+  }
+
+  async function runHelpStop(event: FeishuAction, trigger: MenuTrigger, menu: HelpMenu, acknowledge: () => void, trace?: NavigationTrace) {
+    const sessionId = menu.help.context.session?.id
+    const matchesPage = () => {
+      const { group, revision, context } = menu.help
+      const chat = ensureChat(menu.chatId)
+      return group === 'maintenance' && revision === event.value.revision
+        && chat.sessionId === sessionId && bindingRevisions.get(chat) === context.bindingRevision
+    }
+    const canUseMenu = () => {
+      const config = liveConfig()
+      return config.enableFeishuCard && navigation.validate(event, new Set(splitIds(config.allowOpenIds))) === menu
+    }
+    if (!canUseMenu()) return { toast: { type: 'error', content: '菜单已过期或无权操作，请重新发送命令。' } }
+
+    // The stop callback bypasses the chat queue. Capture the turn before acknowledging the click.
+    const matchedOnClick = matchesPage()
+    const target = matchedOnClick && sessionId ? currentStopTarget(sessionId) : undefined
+    acknowledge()
+    await setImmediate()
+    if (!canUseMenu()) return
+    if (!matchedOnClick || !matchesPage()) {
+      return queueChat(menu.chatId, async () => {
+        if (!canUseMenu()) return
+        const { group } = menu.help
+        const context = await readHelpContext(trigger, group)
+        if (canUseMenu()) return refreshHelpAction(trigger, menu, group, context, acknowledge, trace)
+      })
+    }
+    const delivered = await stopSession({ ...trigger, messageId: event.messageId }, '/stop', sessionId, target)
+    if (!delivered) return { toast: { type: 'error', content: '命令已处理，结果发送失败。' } }
+  }
+
+  async function runHelpAction(event: FeishuAction, trigger: MenuTrigger, menu: HelpMenu, action: HelpAction, acknowledge: () => void, trace?: NavigationTrace) {
+    if (action === 'stop') return runHelpStop(event, trigger, menu, acknowledge, trace)
+    const shown = menu.help
+    acknowledge()
+    await setImmediate()
+    const context = await readHelpContext(trigger, shown.group)
+    if (!navigation.isCurrent(menu)) return
+    if (shown.group !== helpActionGroup(action) || shown.revision !== event.value.revision
+      || JSON.stringify(helpActionTarget(action, shown.context)) !== JSON.stringify(helpActionTarget(action, context))) {
+      return refreshHelpAction(trigger, menu, shown.group, context, acknowledge, trace)
+    }
+    if (action === 'back' && !context.back) return { toast: { type: 'error', content: '没有可恢复的切换前状态。' } }
+
+    const replyEvent = { ...trigger, messageId: event.messageId }
+    // Invalidate the clicked button even if the command only partly succeeds or the PATCH fails.
+    if (action !== 'compact') shown.revision = randomUUID()
+    let reply: string | undefined
+    try {
+      reply = await command(replyEvent, `/${action}`, context)
+      if (reply !== undefined) await recordActivity({ kind: 'reply', openId: menu.owner, chatId: menu.chatId, text: reply.slice(0, 500) })
+    } catch (error) {
+      const message = errorMessage(error)
+      await recordActivity({ kind: 'error', openId: menu.owner, chatId: menu.chatId, text: `/${action}`, error: message })
+      reply = `处理失败：${message}`
+    }
+    if (reply === undefined || !navigation.isCurrent(menu)) return
+    const delivered = await safeReply(replyEvent, reply)
+    if (action !== 'compact' && navigation.isCurrent(menu)) {
+      const updated = await renderHelp(trigger, menu, shown.group, await readHelpContext(trigger, shown.group), trace, acknowledge)
+      if (!updated) return { toast: { type: 'error', content: delivered
+        ? '命令结果已回复，帮助卡更新失败，点击旧按钮可刷新。'
+        : '命令已处理，结果和帮助卡均发送失败，点击旧按钮可刷新。' } }
+    }
+    if (!delivered) return { toast: { type: 'error', content: '命令已处理，结果发送失败。' } }
   }
 
   async function showNavigation(event: MenuTrigger, kind: 'workspaces' | 'sessions', page = 0, previous?: NavigationMenu, trace?: NavigationTrace, acknowledge?: () => void, delivery?: NavigationReply) {
@@ -1534,7 +1894,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const fallback = kind === 'workspaces' ? await listWorkspaces(event.chatId) : await listSessions(event.chatId)
     const chat = ensureChat(event.chatId)
     const items = kind === 'workspaces' ? chat.workspaces : chat.sessions
-    // The help card uses Card 1.0. Open either CardKit list in a new message.
+    // Open the CardKit list as a separate reply so the help card remains available.
     const menu = issueMenu(event, kind, items, page, previous?.kind === 'help' ? undefined : previous)
     menu.workspaceId = chat.workspaceId
     menu.fromHelp = previous?.kind === 'help' || previous?.fromHelp === true
@@ -1573,9 +1933,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       waiting.resolve({ toast: { type: 'info', content: '正在处理，请稍候。' } })
     }
     const generation = navigation.generation
-    const work = queueChat(event.chatId, async () => {
-      if (generation === navigation.generation) return receiveAction(event, acknowledge, trace)
-    })
+    const work = action === 'help-run' && event.value.id === 'stop'
+      ? trackReceive(receiveAction(event, acknowledge, trace))
+      : queueChat(event.chatId, async () => {
+        if (generation === navigation.generation) return receiveAction(event, acknowledge, trace)
+      })
     const timer = setTimeout(acknowledge, 2400)
     try {
       const response = await Promise.race([work, waiting.promise])
@@ -1601,21 +1963,29 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const page = numberValue(event.value?.page)
     try {
       const route = questionRoute(trigger)
-      if (action === 'help-tab' && menu.kind === 'help' && isHelpGroup(id)) {
-        const sent = await sendMenu(trigger, menu, helpCard(menu.token, id), undefined, trace, acknowledge)
+      if (action === 'help-tab' && isHelpMenu(menu) && isHelpGroup(id)) {
+        const sent = await renderHelp(trigger, menu, id, await readHelpContext(trigger, id), trace, acknowledge)
         if (!sent) {
           return { toast: { type: 'error', content: '帮助卡切换失败，请重试。' } }
         }
+      } else if (action === 'help-run' && isHelpMenu(menu) && isHelpAction(id)) {
+        return await runHelpAction(event, trigger, menu, id, acknowledge, trace)
       } else if (action === 'help-back' && menu.fromHelp) {
         await showHelp(trigger, trace)
       } else if (action === 'help-open' && menu.kind === 'help') {
         if (id === 'workspaces' || id === 'sessions') await showNavigation(trigger, id, 0, menu, trace)
-        else if (id === 'status') await safeReply(event, statusText(menu.chatId))
+        else if (id === 'model') {
+          const feedback = await showModels(trigger, trace)
+          if (feedback) await safeReply(event, feedback)
+        } else if (id === 'status') await safeReply(event, statusText(menu.chatId))
         else if (id === 'pending' || id === 'watching') {
           const messageId = event.messageId
           const reply = route ? await questionListing({ ...route, messageId }, id) : '当前聊天未启用待答功能。'
           await safeReply({ messageId }, reply)
         } else return { toast: { type: 'error', content: '操作不可用。' } }
+      } else if (action === 'model-select' && menu.kind === 'models') {
+        const response = await useModelMenu(event, trigger, menu as ModelMenu, acknowledge, trace)
+        if (response) return response
       } else if ((action === 'watch' || action === 'unwatch') && menu.kind === 'sessions' && route) {
         const target = menu.items.find(item => item.id === id)
         if (!target) return { toast: { type: 'error', content: '操作不可用。' } }
@@ -1691,7 +2061,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         }
         navigation.confirmSession(menu, target)
       } else if (action === 'new' && menu.kind === 'sessions') {
-        await createSession(menu.chatId)
+        await createSession(menu.chatId, await newSessionTarget(menu.chatId))
         autoWatch(trigger)
         await showNavigation(trigger, 'sessions', 0, menu, trace, acknowledge)
       } else return { toast: { type: 'error', content: '操作不可用。' } }
@@ -1764,6 +2134,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       return false
     }
   }
+}
+
+function isUserAbort(reason: unknown) {
+  const cause = record(reason)
+  return cause?.kind === 'aborted' && record(cause.reason)?.kind === 'user'
 }
 
 function credentialKey(current: LiveConfig) {

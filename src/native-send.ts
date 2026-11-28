@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 import { createHash } from 'node:crypto'
-import { replyText, sendFile, sendImage } from './feishu.js'
+import { replyPreparedText, sendFile, sendImage, textChunks } from './feishu.js'
+import { displayPathText } from './display-path.js'
 import type { FeishuClient } from './feishu.js'
 
 const MAX_BYTES = 20 * 1024 * 1024
@@ -157,7 +158,7 @@ export function createNativeSender({ route, client, persist, now = Date.now }: {
       if (typeof args.text !== 'string' || !args.text.trim()) fail('TEXT_REQUIRED')
       const payload = Buffer.from(args.text)
       if (payload.length > 1024 * 1024) fail('TEXT_TOO_LARGE')
-      return { action, payload, chunks: textChunks(args.text) }
+      return { action, payload, chunks: textChunks(displayPathText(args.text)) }
     }
     if (!(args.bytes instanceof Uint8Array)) fail('VALIDATED_BYTES_REQUIRED')
     if (!args.bytes.byteLength || args.bytes.byteLength > MAX_BYTES) fail('FILE_SIZE_INVALID')
@@ -238,7 +239,7 @@ export function createNativeSender({ route, client, persist, now = Date.now }: {
           const options = { deliveryKey: `native:${row.deliveryId}:${row.sentParts}`, isActive: () => active(sessionId, row, signal) }
           const currentClient = client()
           if (!currentClient) fail('TRANSPORT_ERROR')
-          if (content.action === 'message') await replyText(currentClient, origin.messageId, content.chunks[row.sentParts], options)
+          if (content.action === 'message') await replyPreparedText(currentClient, origin.messageId, content.chunks[row.sentParts], options)
           else {
             const transport = content.action === 'image' ? sendImage : sendFile
             await transport(currentClient, origin.messageId, content.payload, content.name, options)
@@ -269,22 +270,4 @@ export function createNativeSender({ route, client, persist, now = Date.now }: {
   }
 
   return { send, status, snapshot, restore, idle: () => Promise.allSettled([...running.values()]) }
-}
-
-function textChunks(text: string): string[] {
-  const chunks: string[] = []
-  let chunk = ''
-  let size = 0
-  for (const char of text) {
-    const bytes = Buffer.byteLength(JSON.stringify(char)) - 2
-    if (size + bytes > 8000) {
-      chunks.push(chunk)
-      chunk = ''
-      size = 0
-    }
-    chunk += char
-    size += bytes
-  }
-  chunks.push(chunk)
-  return chunks
 }

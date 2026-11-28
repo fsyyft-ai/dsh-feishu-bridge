@@ -4,6 +4,7 @@
 
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
 import test from 'node:test'
@@ -430,6 +431,17 @@ test('callback scalars retain verified identity, bound field lengths, and discar
   assert.deepEqual(normalizeNotice('p2p-entered', { event: { chat_id: 'c', operator: { open_id: 'o', user_id: 'u', union_id: 'un' }, name: 'bot' } }), { kind: 'p2p-entered', chatId: 'c', openId: 'o', userId: 'u', unionId: 'un', name: 'bot' })
 })
 
+test('single-select callbacks keep the selected option separate from callback metadata', () => {
+  const value = { token: 'menu-token', action: 'model-select', id: 'forged' }
+  const action = { tag: 'select_static', value, option: '2' }
+  const normalized = normalizeAction({ event: { action } })
+  assert.equal(normalized.option, '2')
+  assert.deepEqual(normalized.value, value)
+  assert.equal(normalizeAction({ action: { ...action, option: 'x'.repeat(2100) } }).option.length, 2048)
+  assert.equal(normalizeAction({ action: { ...action, option: { id: '2' } } }).option, undefined)
+  assert.equal(normalizeAction({ action: { ...action, tag: 'button' } }).option, undefined)
+})
+
 test('chat text and replies preserve UTF-8 and JSON budgets and stable delivery keys', async () => {
   const { client, calls, im } = fakeClient({ flat: true })
   const text = '😀字"\\'.repeat(1700)
@@ -681,6 +693,118 @@ test('permanent card failures persist safe diagnostics and refuse identical repl
   fixture.card.batchUpdate = original
   await updateCard(client, card, 'next')
   assert.equal(card.unsent, undefined)
+})
+
+test('plain and result deliveries normalize across split boundaries and preserve historical reply UUIDs', async () => {
+  const { client, calls } = fakeClient()
+  const root = '/System/Volumes/Data/data'
+  const lead = 'x'.repeat(7959) + ' '
+  const prefix = `${root}/document/development`
+  const text = `${lead}${prefix}/repo`
+  const historicalFooter = '/System/Volumes/Data/data/model · X · /development · HOST'
+  const footerData = { model: `${root}/model`, cwd: prefix, hostname: 'HOST' }
+  const uuid = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32)
+  const bodies = () => calls.splice(0).map(({ request }) => ({ uuid: request.data.uuid, body: JSON.parse(request.data.content) }))
+
+  await sendTextToChat(client, 'chat', text)
+  assert.deepEqual(bodies().map(call => call.body.text), [`${lead}/development/repo`])
+  await replyText(client, 'origin', text, { deliveryKey: 'historical' })
+  assert.deepEqual(bodies(), [{ uuid: uuid(['text', 'historical', 'origin', 0, text.slice(0, 8000)]), body: { text: `${lead}/development` } },
+    { uuid: uuid(['text', 'historical', 'origin', 1, text.slice(8000)]), body: { text: '/repo' } }])
+  await replyText(client, 'origin', lead + prefix, { deliveryKey: 'historical' })
+  assert.equal(bodies().length, 1, 'skip a trailing historical fragment entirely removed by the replacement')
+
+  await replyResult(client, 'origin', text, { deliveryKey: 'historical', footerData })
+  const results = bodies()
+  assert.equal(results[0].uuid, uuid(['historical', 'origin', 0, text.slice(0, 7968), '']))
+  assert.equal(results[1].uuid, uuid(['historical', 'origin', 1, text.slice(7968), historicalFooter]))
+  assert.equal(results.map(call => call.body.body.elements[0].content).join(''), `${lead}/development/repo`)
+  assert.equal(results[1].body.body.elements[2].text.content, '/data/model · X · /development · HOST')
+
+  const freshLead = 'x'.repeat(7949) + ' '
+  const freshText = `${freshLead}${prefix}/repo`
+  await replyResult(client, 'origin', freshText, { deliveryKey: 'new', displayPathVersion: 1 })
+  const fresh = bodies()
+  assert.equal(fresh.length, 1)
+  assert.equal(fresh[0].body.body.elements[0].content, `${freshLead}/development/repo`)
+  await replyResult(client, 'origin', freshText, { deliveryKey: 'new', displayPathVersion: 1 })
+  assert.deepEqual(bodies(), fresh)
+  await replyResult(client, 'origin', text, { deliveryKey: 'new', displayPathVersion: 1 })
+  const multiple = bodies()
+  assert.equal(multiple.length, 2)
+  assert.equal(multiple.map(call => call.body.body.elements[0].content).join(''), `${lead}/development/repo`)
+  const modernOptions = { deliveryKey: 'modern', displayPathVersion: 1, footerData }
+  await replyText(client, 'origin', `${prefix}/repo`, modernOptions)
+  const modernText = bodies()[0]
+  assert.equal(modernText.body.text, '/development/repo\n\n────────\n/data/model · X · /development · HOST')
+  await replyText(client, 'origin', '/development/repo', modernOptions)
+  assert.notEqual(bodies()[0].uuid, modernText.uuid)
+  await replyResult(client, 'origin', 'unchanged', modernOptions)
+  assert.equal(bodies()[0].body.body.elements.at(-1).text.content, '/data/model · X · /development · HOST')
+  const emptyTail = 'x'.repeat(7939) + ' ' + prefix
+  await replyResult(client, 'origin', emptyTail, 'historical')
+  assert.equal(bodies().length, 1, 'skip the historical card whose projected payload and footer are empty')
+  await replyResult(client, 'origin', emptyTail, { deliveryKey: 'historical', footerData })
+  const footered = bodies()
+  assert.equal(footered[1].uuid, uuid(['historical', 'origin', 1, emptyTail.slice(7968), historicalFooter]))
+  assert.equal(footered[1].body.body.elements[0].content, '')
+  const urlLead = 'https://example.test/' + 'x'.repeat(7947)
+  await replyResult(client, 'origin', `${urlLead}${root}/repo`)
+  assert.deepEqual(bodies().map(call => call.body.body.elements[0].content), [urlLead, `${root}/repo`])
+})
+
+test('projects visible card texts and callback feedback while leaving identifiers and links intact', async () => {
+  const root = '/System/Volumes/Data/data'
+  const visible = `${root}/repo`
+  const text = content => ({ tag: 'plain_text', content })
+  const input = { schema: '2.0', config: { summary: { content: visible } }, header: { title: text(visible), subtitle: null }, body: { elements: [
+    { tag: 'markdown', element_id: 'output', content: `[${visible}](${visible})` },
+    { tag: 'select_static', name: visible, placeholder: text(visible), options: [{ text: text(visible), value: visible }] },
+    { tag: 'button', text: text(visible), behaviors: [{ type: 'open_url', default_url: `file://${visible}` }, { type: 'callback', value: { text: text(visible) } }] },
+  ] } }
+  const original = structuredClone(input)
+  const expected = structuredClone(input)
+  expected.config.summary.content = '/data/repo'
+  expected.header.title.content = '/data/repo'
+  const [markdown, select, button] = expected.body.elements
+  markdown.content = `[/data/repo](${visible})`
+  select.placeholder.content = select.options[0].text.content = button.text.content = '/data/repo'
+  const { client, calls } = fakeClient()
+  await replyNavigation(client, visible, input, visible)
+  await refreshNavigation(client, visible, input)
+  await replyWorkspaceNavigation(client, visible, input)
+  await updateWorkspaceNavigation(client, visible, input, 2)
+  const { request: reply } = calls[0]
+  assert.equal(reply.path.message_id, visible)
+  assert.equal(reply.data.uuid, visible)
+  for (const payload of [reply.data.content, calls[1].request.data.content, calls[2].request.data.data, calls[4].request.data.card.data]) {
+    assert.deepEqual(JSON.parse(payload), expected)
+  }
+  const response = { toast: { type: 'success', content: visible }, card: { type: 'raw', data: input } }
+  const { sdk, dispatchers } = fakeSdk()
+  const connection = await connectFeishu(connectionOptions(sdk, { onAction: () => response }))
+  try {
+    assert.deepEqual(await dispatchers[0][eventNames.action]({}), { toast: { type: 'success', content: '/data/repo' }, card: { type: 'raw', data: expected } })
+    assert.equal(response.toast.content, visible)
+    assert.deepEqual(input, original)
+  } finally { await connection.stop() }
+})
+
+test('CardKit replays the original serialized queued body and projects only the subsequent update', async () => {
+  const { client, calls } = fakeClient()
+  const path = '/System/Volumes/Data/data/repo'
+  const card = await openCard(client, 'source')
+  const model = createProgress().model
+  const oldActions = JSON.stringify([{ action: 'update_element', params: { element_id: 'old', element: { tag: 'markdown', element_id: 'old', content: path } } }])
+  const request = { path: { card_id: card.cardId }, data: { sequence: 5, uuid: 'legacy-uuid', actions: oldActions } }
+  card.sequence = 5
+  card.unsent = { model, request }
+  await updateCard(client, card, `错误 ${path}`)
+  assert.strictEqual(calls[2].request, request)
+  assert.equal(calls[2].request.data.actions, oldActions)
+  assert.equal(calls[3].request.data.sequence, 6)
+  assert.match(calls[3].request.data.actions, /错误 \/data\/repo/)
+  assert.equal(card.model.data.lanes.thinking[0].text, `错误 ${path}`)
 })
 
 test('attachments clean staging streams and use stable reply UUIDs despite fresh upload keys', async () => {

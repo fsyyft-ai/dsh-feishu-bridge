@@ -8,6 +8,24 @@ SPDX-License-Identifier: MIT
 
 本文件记录项目的主要变更，格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.6]
+
+### 新增
+
+- **停止会话本轮运行。** 发送 `/stop` 或点击帮助卡「维护与恢复」中的「停止」。会话空闲时提示没有正在运行的轮次。运行中先回执已请求停止，待 DSH 确认取消后再回复已停止，排队消息保留。
+- **在飞书切换会话模型。** 会话已绑定且空闲时，发送 `/models` 或点击帮助卡上的「模型」打开独立选择卡。可用模型按 DSH 客户端的提供方顺序列在同一个带序号的下拉框中，点选后原选择卡显示结果。也可发 `/model <模型名称>` 直接切换，或用 `/model <序号>` 选择该聊天为当前会话最近打开的列表中的一项。同名模型可用 `/model <提供方ID>/<模型ID>` 指定，切换仅影响当前会话的后续请求。 [使用说明](README.md#飞书导航与帮助)
+
+### 变更
+
+- **帮助卡增加会话快捷操作。** `/help` 卡片升级为飞书卡片 JSON 2.0，将命令及其参数合在同一段行内代码中，弱化说明文字，并增加「新建」「解除」「返回」「压缩」按钮。卡片显示操作目标，目标变更时刷新提示。「返回」在没有可恢复的状态时置灰。
+- **启动通知和帮助卡增加反馈入口。** 两张卡片底部显示欢迎语，并链接到项目的 GitHub Issues。
+- **飞书消息统一缩写显示路径。** 本机开发目录前缀优先显示为 `/development`，数据目录前缀显示为 `/data`。缩写适用于飞书可见的文本、代码块、工具输出、进度卡和回复页脚。链接仍指向原地址。
+
+### 修复
+
+- **返回未绑定状态时给出准确提示。** 从待答卡临时切入会话后，如果原来没有绑定会话，执行 `/back` 或点击「返回」会提示已恢复为未绑定状态。
+- **升级后重试已有回复时保留原投递标识。** 文本分段和进度卡批次沿用已有标识，避免路径显示变化导致重复投递。
+
 ## [0.1.5]
 
 ### 新增
@@ -84,7 +102,8 @@ SPDX-License-Identifier: MIT
 
 - 首次发布可安装的 DSH Host 插件基础结构，提供图标和中英文元数据。
 
-[未发布]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.5...develop
+[未发布]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.6...develop
+[0.1.6]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.2...v0.1.3

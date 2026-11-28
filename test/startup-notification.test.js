@@ -39,7 +39,7 @@ function mockBuiltin(t, target, method, implementation) {
   t.after(() => { mock.mock.restore(); syncBuiltinESMExports() })
 }
 
-const rows = card => Object.fromEntries(card.elements.map(row => row.columns.map(cell => cell.elements[0].text.content)))
+const rows = card => Object.fromEntries(card.elements.filter(row => row.tag === 'column_set').map(row => row.columns.map(cell => cell.elements[0].text.content)))
 const failure = code => Object.assign(new Error('private system detail'), { code })
 
 function mockProcess(t, lookup) {
@@ -64,7 +64,13 @@ function inspectWindows(record) {
 const collect = (runtime, options = {}) => startupFacts(currentTime, { runtime, report: message => processReports.push(message), delay: async () => {}, ...options })
 
 test('uses actual package version and pure text, preserving independent process and system times', () => {
-  const data = rows(startupCard({ ...fixtureFacts, hostname: '', dshPid: 42, dshStartedAt: 0 }, NaN, '2.3.4-pre.r005'))
+  const card = startupCard({ ...fixtureFacts, hostname: '', dshPid: 42, dshStartedAt: 0 }, NaN, '2.3.4-pre.r005')
+  const data = rows(card)
+  const issues = 'https://github.com/fsyyft-ai/dsh-feishu-bridge/issues'
+  assert.deepEqual(card.elements.slice(-2), [
+    { tag: 'hr' },
+    { tag: 'note', elements: [{ tag: 'lark_md', content: `欢迎使用 @fsyyft-ai/dsh-feishu-bridge 飞书桥接插件，有需求或问题可到 [${issues}](${issues}) 反馈。` }] },
+  ])
   assert.equal(data['插件版本'], '2.3.4-pre.r005')
   assert.equal(data['主机'], '未确认')
   assert.equal(data['DSH 桌面 PID'], '42')
