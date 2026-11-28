@@ -801,25 +801,22 @@ test('navigation paginates, refreshes in place, and enforces owner, card, chat, 
   assert.equal((await f.bridge.onAction({ ...event, value: { ...next, page: '1' } })).toast.content, '操作不可用。');
   assert.equal((await f.bridge.onAction({ ...event, value: { ...next, action: 'switch' } })).toast.content, '操作不可用。');
   assert.deepEqual(workspaceUpdates(f, entityId), []);
-  assert.equal((await f.bridge.onAction({ ...event, value: next })).toast.type, 'success');
+  assert.equal((await f.bridge.onAction({ ...event, value: next })).toast.type, 'info');
+  await f.bridge.idle();
   const secondPage = cardButtons(workspaceUpdates(f, entityId).at(-1).card);
   assert.ok(secondPage.some(button => button.id === 'w6'));
   const previous = secondPage.find(button => button.action === 'page');
-  assert.equal((await f.bridge.onAction({ ...event, value: previous })).toast.type, 'success');
+  assert.equal((await f.bridge.onAction({ ...event, value: previous })).toast.type, 'info');
+  await f.bridge.idle();
   const firstPage = cardButtons(workspaceUpdates(f, entityId).at(-1).card);
   const refresh = firstPage.find(button => button.action === 'refresh');
-  assert.equal((await f.bridge.onAction({ ...event, value: refresh })).toast.type, 'success');
+  assert.equal((await f.bridge.onAction({ ...event, value: refresh })).toast.type, 'info');
+  await f.bridge.idle();
   const refreshed = cardButtons(workspaceUpdates(f, entityId).at(-1).card);
   const enter = refreshed.find(button => button.id === '1');
   assert.equal((await f.bridge.onAction({ ...event, value: { ...enter, id: 'missing' } })).toast.type, 'error');
-  const update = f.gate();
-  f.hooks.cardUpdate = async request => { await update.wait(request); return ok(); };
-  const selection = f.bridge.onAction({ ...event, value: enter });
-  const replacing = await Promise.race([update.entered, selection]);
-  assert.deepEqual(replacing.path, { card_id: entityId });
-  assert.equal(await Promise.race([selection.then(() => false), new Promise(resolve => setImmediate(resolve, true))]), true);
-  update.release();
-  assert.deepEqual(await selection, { toast: { type: 'success', content: '已更新' } });
+  assert.equal((await f.bridge.onAction({ ...event, value: enter })).toast.type, 'info');
+  await f.bridge.idle();
   const updates = workspaceUpdates(f, entityId);
   assert.deepEqual(updates.map(({ sequence }) => sequence), [2, 3, 4, 5]);
   const confirmation = updates.at(-1).card;
@@ -856,11 +853,12 @@ test('navigation paginates, refreshes in place, and enforces owner, card, chat, 
   const entries = debug.trim().split('\n').map(JSON.parse);
   const saved = entries.find(row => row.stage === 'workspace-saved' && row.action === 'use');
   const trace = entries.filter(row => row.traceId === saved.traceId);
-  assert.deepEqual(trace.map(row => row.stage), ['callback-received', 'callback-accepted', 'workspace-save-start', 'workspace-saved', 'card-send-start', 'card-send-result', 'callback-response']);
+  assert.deepEqual(trace.map(row => row.stage), ['callback-received', 'callback-accepted', 'workspace-save-start', 'workspace-saved', 'callback-response', 'card-send-start', 'card-send-result']);
   assert.equal(trace[3].workspaceId, '1');
-  assert.equal(trace[4].operation, 'cardkit-update');
-  assert.equal(trace[5].businessCode, 0);
-  assert.equal(trace[6].toast, 'success');
+  assert.equal(trace[4].toast, 'info');
+  assert.equal(trace[4].deferred, true);
+  assert.equal(trace[5].operation, 'cardkit-update');
+  assert.equal(trace[6].businessCode, 0);
   await f.bridge.stop();
   assert.equal(await f.bridge.onAction({ ...event, value: switchButton }), undefined);
 });
@@ -2428,6 +2426,7 @@ test('updates the original workspace card after a slow selection has acknowledge
   t.mock.timers.tick(2400);
   assert.deepEqual((await result).toast, { type: 'info', content: '正在处理，请稍候。' });
   assert.deepEqual(workspaceUpdates(f, entityId), []);
+  t.mock.timers.reset();
   listing.release();
   await f.bridge.idle();
   const [update] = workspaceUpdates(f, entityId);
@@ -2441,7 +2440,8 @@ async function confirmWorkspace(f, id = 'empty') {
   await f.bridge.receive(message('workspace-list', '/workspaces'));
   const { event, entityId, buttons } = workspaceMenu(f, 'workspace-list');
   const select = buttons.find(button => button.action === 'use' && button.id === id);
-  assert.equal((await f.bridge.onAction({ ...event, value: select })).toast.type, 'success');
+  assert.equal((await f.bridge.onAction({ ...event, value: select })).toast.type, 'info');
+  await f.bridge.idle();
   const [reselect, sessions] = cardButtons(workspaceUpdates(f, entityId).at(-1).card);
   return { event, entityId, reselect, sessions, click: value => f.bridge.onAction({ ...event, value }) };
 }
@@ -2455,7 +2455,8 @@ function assertDisabledWorkspaceButtons(f, entityId, sequences = [2, 3]) {
 test('workspace reselect replies with a fresh CardKit list and consumes the confirmation', async t => {
   const f = await setup(t, { config: { enableFeishuCard: true } });
   const { event, entityId, reselect, sessions, click } = await confirmWorkspace(f);
-  assert.equal((await click(reselect)).toast.type, 'success');
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
   const list = workspaceMenu(f, event.messageId);
   assert.notEqual(list.entityId, entityId);
   assert.notEqual(list.buttons[0].token, reselect.token);
@@ -2471,7 +2472,8 @@ test('workspace session management replies with a fresh session list for the sel
   questionSessions(f);
   f.sessions.push({ sessionId: 'outside', title: 'Outside the workspace', cwd: '/empty' });
   const { event, entityId, sessions, click } = await confirmWorkspace(f, 'w');
-  assert.equal((await click(sessions)).toast.type, 'success');
+  assert.equal((await click(sessions)).toast.type, 'info');
+  await f.bridge.idle();
   const list = menuEvent(f, event.messageId);
   assert.notEqual(list.buttons[0].token, sessions.token);
   assert.deepEqual(list.buttons.filter(button => button.action === 'switch').map(button => button.id), ['s', 't']);
@@ -2494,7 +2496,8 @@ test('concurrent confirmation clicks send only the winning list', async t => {
   assert.equal(workspaceUpdates(f, entityId).length, 1);
   const second = click(reselect);
   delivery.release();
-  await Promise.all([first, second]);
+  assert.deepEqual((await Promise.all([first, second])).map(result => result.toast.type), ['info', 'success']);
+  await f.bridge.idle();
   const list = menuEvent(f, event.messageId);
   assert.ok(list.buttons.some(button => button.action === 'new'));
   assertDisabledWorkspaceButtons(f, entityId);
@@ -2508,7 +2511,8 @@ test('workspace session management rejects a stale confirmation after changing w
   assert.deepEqual((await click(sessions)).toast, { type: 'error', content: '工作区已切换，请从最新确认卡进入会话管理。' });
   assert.equal(f.replies(event.messageId, 'interactive').length, 0);
   assert.equal(workspaceUpdates(f, entityId).length, 1);
-  assert.equal((await click(reselect)).toast.type, 'success');
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
   assert.match(JSON.stringify(workspaceMenu(f, event.messageId).card), /当前工作区.*Workspace.*当前/);
 });
 
@@ -2521,7 +2525,8 @@ test('workspace confirmation retries a failed list reply before disabling its bu
   assert.equal(workspaceUpdates(f, entityId).length, 1);
   assert.deepEqual(f.texts(event.messageId), []);
   delete f.hooks.reply;
-  assert.equal((await click(reselect)).toast.type, 'success');
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
   const replies = f.replies(event.messageId, 'interactive');
   assert.equal(replies.length, 2);
   assert.equal(replies[0].request.data.uuid, replies[1].request.data.uuid);
@@ -2534,11 +2539,14 @@ test('workspace confirmation retries failed button disabling without replying wi
   const f = await setup(t, { config: { enableFeishuCard: true } });
   const { event, entityId, reselect, sessions, click } = await confirmWorkspace(f);
   f.hooks.cardUpdate = () => ({ code: 722 });
-  assert.deepEqual((await click(sessions)).toast, { type: 'info', content: '列表已发送，按钮状态更新失败。' });
+  assert.deepEqual((await click(sessions)).toast, { type: 'info', content: '正在处理，请稍候。' });
+  await f.bridge.idle();
   assert.equal(f.replies(event.messageId, 'interactive').length, 1);
+  assert.deepEqual(f.texts(event.messageId), ['列表已发送，按钮状态更新失败。']);
   assertDisabledWorkspaceButtons(f, entityId);
   delete f.hooks.cardUpdate;
-  assert.equal((await click(reselect)).toast.type, 'success');
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
   assert.equal(f.replies(event.messageId, 'interactive').length, 1);
   assertDisabledWorkspaceButtons(f, entityId, [2, 3, 4]);
 });
@@ -2550,7 +2558,8 @@ test('workspace confirmation replies with text when interactive lists are disabl
       const confirmation = await confirmWorkspace(f);
       const { event, entityId, click } = confirmation;
       f.config.enableFeishuCard = false;
-      assert.equal((await click(confirmation[action])).toast.type, 'success');
+      assert.equal((await click(confirmation[action])).toast.type, 'info');
+      await f.bridge.idle();
       await f.bridge.receive(message('list-text', command));
       assert.equal(f.texts(event.messageId).length, 1);
       assert.deepEqual(f.texts(event.messageId), f.texts('list-text'));
@@ -2560,21 +2569,27 @@ test('workspace confirmation replies with text when interactive lists are disabl
   }
 });
 
-test('workspace confirmation acknowledges a CardKit interaction lock before retrying', async t => {
+test('workspace confirmation returns its callback before the first CardKit PUT and waits again before retrying a lock', async t => {
   const f = await setup(t, { config: { enableFeishuCard: true } });
   await f.bridge.receive(message('workspace-locked', '/workspaces'));
-  const { buttons, event } = workspaceMenu(f, 'workspace-locked');
+  const { buttons, event, entityId } = workspaceMenu(f, 'workspace-locked');
   const value = buttons.find(button => button.action === 'use' && button.id === 'empty');
-  const retry = f.gate();
-  f.hooks.cardUpdate = async request => {
+  const starts = [];
+  f.hooks.cardUpdate = request => {
+    starts.push(performance.now());
     if (request.data.sequence === 2) throw Object.assign(new Error('locked'), { response: { data: { code: 200810 } } });
-    await retry.wait();
     return ok();
   };
-  assert.equal((await f.bridge.onAction({ ...event, value })).toast.type, 'info');
-  await retry.entered;
-  retry.release();
-  assert.deepEqual(f.calls.filter(call => call.kind === 'cardUpdate').map(call => call.request.data.sequence), [2, 3]);
+  const response = await f.bridge.onAction({ ...event, value });
+  const returnedAt = performance.now();
+  assert.deepEqual(response.toast, { type: 'info', content: '正在处理，请稍候。' });
+  assert.deepEqual(starts, [], 'the callback has returned before the transport starts the first PUT');
+  await f.bridge.idle();
+  const updates = workspaceUpdates(f, entityId);
+  assert.deepEqual(updates.map(update => update.sequence), [2, 3]);
+  assert.deepEqual(updates[0].card, updates[1].card);
+  assert.ok(starts[0] - returnedAt >= 450, 'the first PUT waits about 500 ms after the callback');
+  assert.ok(starts[1] - starts[0] >= 300, 'the retry waits another 350 ms after the lock');
 });
 
 test('a failed workspace confirmation update keeps the original Enter action retryable', async t => {
@@ -2583,10 +2598,13 @@ test('a failed workspace confirmation update keeps the original Enter action ret
   const { buttons, event } = workspaceMenu(f, 'workspace-confirmation-failed');
   const value = buttons.find(button => button.action === 'use' && button.id === 'empty');
   f.hooks.cardUpdate = () => ({ code: 722 });
-  assert.equal((await f.bridge.onAction({ ...event, value })).toast.content, '工作区已切换，卡片更新失败，请重试。');
+  assert.deepEqual((await f.bridge.onAction({ ...event, value })).toast, { type: 'info', content: '正在处理，请稍候。' });
+  await f.bridge.idle();
   assert.equal((await f.readState()).chats.chat.workspaceId, 'empty');
+  assert.deepEqual(f.texts(event.messageId), ['工作区已切换，卡片更新失败，请重试。']);
   delete f.hooks.cardUpdate;
-  assert.equal((await f.bridge.onAction({ ...event, value })).toast.type, 'success');
+  assert.equal((await f.bridge.onAction({ ...event, value })).toast.type, 'info');
+  await f.bridge.idle();
   assert.deepEqual(f.calls.filter(call => call.kind === 'cardUpdate').map(call => call.request.data.sequence), [2, 3]);
 });
 

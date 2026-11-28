@@ -1448,19 +1448,23 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       trace?.('card-send-skipped', { stopped, connected: Boolean(connection) })
       return false
     }
+    const client = connection.client
+    // A PUT during the callback can return success while Feishu keeps the old card.
+    if (menu.workspaceCard && acknowledge) {
+      acknowledge()
+      await delay(500)
+    }
     const started = trace ? performance.now() : 0
     const operation = menu.workspaceCard ? 'cardkit-update' : menu.kind === 'workspaces' ? 'cardkit-reply' : menu.cardId ? 'patch' : 'reply'
     trace?.('card-send-start', { operation, cardId: safeLogId(menu.cardId), kind: menu.kind })
     try {
       if (menu.workspaceCard) {
         const entity = menu.workspaceCard
-        const client = connection.client
         try {
           await updateWorkspaceNavigation(client, entity.id, card, ++entity.sequence)
         } catch (error) {
           const responseCode = record(record(record(error)?.response)?.data)?.code
           if (String(responseCode ?? errorCode(error, 'TRANSPORT_ERROR')) !== '200810') throw error
-          acknowledge?.()
           await delay(350)
           await updateWorkspaceNavigation(client, entity.id, card, ++entity.sequence)
         }
@@ -1544,6 +1548,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const timer = setTimeout(acknowledge, 2400)
     try {
       const response = await Promise.race([work, waiting.promise])
+      if (deferred) background(work)
       trace?.('callback-response', { toast: response?.toast.type, deferred })
       return response
     } finally { clearTimeout(timer) }
@@ -1595,7 +1600,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         if (!navigation.isCurrent(menu)) return
         autoWatch(trigger)
         if (!await sendMenu(trigger, menu, workspaceConfirmationCard(menu.token, workspace.title), undefined, trace, acknowledge)) {
-          return { toast: { type: 'error', content: '工作区已切换，卡片更新失败，请重试。' } }
+          await safeReply(event, '工作区已切换，卡片更新失败，请重试。')
+          return
         }
         navigation.confirmWorkspace(menu, workspace)
       } else if (menu.confirmation && (action === 'reselect' || action === 'workspace-sessions')) {
@@ -1624,7 +1630,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         }
         if (!confirmation.buttonsDisabled) {
           confirmation.buttonsDisabled = await sendMenu(trigger, menu, workspaceConfirmationCard(menu.token, confirmation.title, true), undefined, trace, acknowledge)
-          if (!confirmation.buttonsDisabled) return { toast: { type: 'info', content: '列表已发送，按钮状态更新失败。' } }
+          if (!confirmation.buttonsDisabled) {
+            await safeReply(event, '列表已发送，按钮状态更新失败。')
+            return
+          }
         }
       } else if (action === 'switch' && menu.kind === 'sessions' && id !== undefined && menu.items.some(item => item.id === id)) {
         ensureChat(menu.chatId).sessions = menu.items
