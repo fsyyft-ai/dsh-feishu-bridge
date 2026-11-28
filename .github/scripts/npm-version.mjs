@@ -10,7 +10,7 @@ export function releaseVersion(base, stable, runNumber, published = []) {
 
   if (!stable) {
     if (!/^[1-9][0-9]*$/.test(runNumber)) throw new Error('Expected a positive GitHub Actions run number')
-    return `${base}-pre.${runNumber}`
+    return `${base}-pre.r${String(runNumber).padStart(3, '0')}`
   }
 
   const latest = published.reduce((highest, version) => {

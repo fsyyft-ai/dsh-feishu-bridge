@@ -4,9 +4,11 @@ import { releaseVersion } from '../.github/scripts/npm-version.mjs'
 
 const base = '0.0.1'
 
-test('non-develop pushes use an unpadded prerelease sequence', () => {
-  assert.equal(releaseVersion(base, false, '1'), '0.0.1-pre.1')
-  assert.equal(releaseVersion(base, false, '123', ['0.0.5']), '0.0.1-pre.123')
+test('non-develop pushes pad the prerelease sequence to at least three digits', () => {
+  assert.equal(releaseVersion(base, false, '2'), '0.0.1-pre.r002')
+  assert.equal(releaseVersion(base, false, '12'), '0.0.1-pre.r012')
+  assert.equal(releaseVersion(base, false, '123', ['0.0.5']), '0.0.1-pre.r123')
+  assert.equal(releaseVersion(base, false, '1000'), '0.0.1-pre.r1000')
   assert.throws(() => releaseVersion(base, false, '001'), /run number/)
   assert.throws(() => releaseVersion(base, false), /run number/)
 })
