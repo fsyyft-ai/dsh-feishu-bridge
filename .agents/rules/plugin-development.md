@@ -8,14 +8,14 @@
 
 ## CI 与 npm 发布
 
-发布流程见 [CI 工作流](../../.github/workflows/ci.yml)，版本分配见 [版本脚本](../../.github/scripts/npm-version.mjs)。分支推送通过 CI 后排队发布到官方 npm registry。Pull Request 和手动运行只执行 CI。
+发布流程见 [CI 工作流](../../.github/workflows/ci.yml)，版本分配见 [版本脚本](../../.github/scripts/npm-version.mjs)。分支推送和正式 Git tag 推送通过 CI 后排队发布到官方 npm registry。Pull Request 和手动运行只执行 CI。
 
-| 分支 | 版本规则 | npm dist-tag |
+| 触发方式 | 版本规则 | npm dist-tag |
 | --- | --- | --- |
-| `develop` | 清单版本高于所有已发布稳定版时使用清单版本，否则在最高稳定版上递增补丁号 | `latest` |
-| 其他分支 | 清单版本加 `-pre.r<GitHub Actions 运行编号>`。编号不足三位时左侧补零，例如 `0.1.1-pre.r002` | `pre` |
+| 分支推送，包括 `develop` | 每个清单版本独立从 `pre.r001` 计数，例如 `0.1.0-pre.r004` 之后切到 `0.1.1`，首个预发布是 `0.1.1-pre.r001` | `pre` |
+| 推送 Git tag `vX.Y.Z` | tag 必须与所指提交里的清单版本一致，例如 `v0.1.1` 发布 `0.1.1` | `latest` |
 
-发布版本只写入 Actions 工作目录。重跑已发布的预发布构建会跳过发布，重跑稳定版发布会分配新的补丁号。
+切换规则前以全局编号发布的版本保留在 npm 上。新序列跳过已占用的版本号。预发布序号只写入 Actions 工作目录，重跑已发布的同一预发布任务或正式版本会跳过。打正式 tag 前，确认目标提交已包含当前发布工作流。
 
 ### 配置发布凭据
 
