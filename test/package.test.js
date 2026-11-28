@@ -23,6 +23,7 @@ const publishedResources = [
   'assets/icon.svg',
   'cordis.patch.yml',
   'docs/feishu-bot-setup.md',
+  'docs/feishu-send.md',
   'locale/en.json',
   'locale/zh.json',
   'package.json',
@@ -168,9 +169,14 @@ for (const locale of ['en', 'zh']) {
   assert.ok(meta.description.trim());
 }
 assert.match(exportedFile('icon', 'assets/icon.svg'), /<svg(?:\s|>)/i);
-const guidePath = 'docs/feishu-bot-setup.md';
-assert.match(exportedFile(guidePath, guidePath), /^# 飞书机器人创建与权限配置$/m);
-assert.ok(readFileSync(new URL(${JSON.stringify(`./node_modules/${packageName}/README.md`)}, import.meta.url), 'utf8').includes('](' + guidePath + ')'));
+const readme = readFileSync(new URL(${JSON.stringify(`./node_modules/${packageName}/README.md`)}, import.meta.url), 'utf8');
+for (const [guidePath, title] of [
+  ['docs/feishu-bot-setup.md', /^# 飞书机器人创建与权限配置$/m],
+  ['docs/feishu-send.md', /^# 通过飞书会话桥发送消息和附件$/m],
+]) {
+  assert.match(exportedFile(guidePath, guidePath), title);
+  assert.ok(readme.includes('](' + guidePath + ')'), guidePath);
+}
 `);
   run(process.execPath, [probe], consumer);
 

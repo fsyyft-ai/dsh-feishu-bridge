@@ -16,12 +16,14 @@
     "./client": "./dist/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./assets/icon.svg",
-    "./docs/feishu-bot-setup.md": "./docs/feishu-bot-setup.md"
+    "./docs/feishu-bot-setup.md": "./docs/feishu-bot-setup.md",
+    "./docs/feishu-send.md": "./docs/feishu-send.md"
   },
   "files": [
     "dist/",
     "cordis.patch.yml",
     "docs/feishu-bot-setup.md",
+    "docs/feishu-send.md",
     "locale/*.json",
     "assets/icon.svg"
   ],
