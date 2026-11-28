@@ -43,7 +43,7 @@ export interface NavigationMenu<Item extends NavigationItem = NavigationItem> {
   fromHelp?: boolean
 }
 
-export const pageSize = 6
+const pageSize = 6
 
 // Tokens belong to this process and reconnecting clears outstanding menus.
 export function createNavigation<Item extends NavigationItem = NavigationItem>({ now = Date.now, ttl = 10 * 60_000, limit = 100 } = {}) {

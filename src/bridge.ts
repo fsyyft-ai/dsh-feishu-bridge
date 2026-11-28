@@ -39,7 +39,7 @@ import {
 } from './feishu.js'
 
 import { CompactWaitTimeout, compactTimeoutSeconds, executeWithCommandTimeout } from './command-timeout.js'
-import { createNavigation, navigationCard, formatUpdatedAt, orderNavigationItems, pageSize, sessionConfirmationCard, workspaceConfirmationCard, workspaceListCard } from './navigation.js'
+import { createNavigation, navigationCard, formatUpdatedAt, orderNavigationItems, sessionConfirmationCard, workspaceConfirmationCard, workspaceListCard } from './navigation.js'
 import { helpActionGroup, helpCard, helpText, isHelpAction, isHelpGroup } from './help-card.js'
 import type { HelpAction, HelpContext, HelpGroup, NewSessionTarget } from './help-card.js'
 import { modelCard, modelItems, sameModel } from './model-card.js'
@@ -1709,25 +1709,14 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
   }
 
-  async function useModelMenu(event: FeishuAction, trigger: MenuTrigger, menu: ModelMenu, page: number | undefined, acknowledge: () => void, trace?: NavigationTrace) {
+  async function useModelMenu(event: FeishuAction, trigger: MenuTrigger, menu: ModelMenu, acknowledge: () => void, trace?: NavigationTrace) {
     const modelError = (content: string) => ({ toast: { type: 'error', content } })
     const stale = '当前绑定的会话已变更，请重新发送 /model。'
     const { sessionId, bindingRevision } = menu.model
     if (!liveConfig().enableFeishuCard) return modelError('请启用飞书卡片后，再发送 /model。')
     const binding = ensureChat(menu.chatId)
     if (bindingRevisions.get(binding) !== bindingRevision) return modelError(stale)
-    if (event.value.action === 'model-page') {
-      const pages = Math.ceil(menu.items.length / pageSize)
-      if (menu.model.selected || page === undefined || !Number.isInteger(page) || page < 0 || page >= pages) return modelError('操作不可用。')
-      const previousPage = menu.page
-      menu.page = page
-      if (!await sendMenu(trigger, menu, modelCard(menu), undefined, trace, acknowledge)) {
-        menu.page = previousPage
-        return modelError('模型列表更新失败，请重试。')
-      }
-      return
-    }
-    const target = menu.items.slice(menu.page * pageSize, (menu.page + 1) * pageSize).find(item => item.id === event.option)
+    const target = menu.items.find(item => item.id === event.option)
     if (!target || sameModel(target.selection, menu.model.current)) return modelError('操作不可用。')
     if (menu.model.selected && menu.model.selected !== target) return modelError('模型已选择，请重新发送 /model。')
     acknowledge()
@@ -1946,8 +1935,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
           const reply = route ? await questionListing({ ...route, messageId }, id) : '当前聊天未启用待答功能。'
           await safeReply({ messageId }, reply)
         } else return { toast: { type: 'error', content: '操作不可用。' } }
-      } else if ((action === 'model-select' || action === 'model-page') && menu.kind === 'models') {
-        const response = await useModelMenu(event, trigger, menu as ModelMenu, page, acknowledge, trace)
+      } else if (action === 'model-select' && menu.kind === 'models') {
+        const response = await useModelMenu(event, trigger, menu as ModelMenu, acknowledge, trace)
         if (response) return response
       } else if ((action === 'watch' || action === 'unwatch') && menu.kind === 'sessions' && route) {
         const target = menu.items.find(item => item.id === id)

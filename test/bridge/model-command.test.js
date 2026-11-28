@@ -159,7 +159,7 @@ async function openModel(fixture, origin = 'model-command') {
   return cards[0];
 }
 
-test('the model picker renders one static dropdown and keeps pagination as buttons', async t => {
+test('the model picker renders all candidates in one static dropdown without pagination', async t => {
   const f = await setup(t);
   const { content } = await openModel(f);
   const elements = cardElements(content.body);
@@ -170,7 +170,16 @@ test('the model picker renders one static dropdown and keeps pagination as butto
   assert.equal(typeof value?.token, 'string');
   assert.ok(value.token);
   assert.deepEqual(dropdown.behaviors, [{ type: 'callback', value: { action: 'model-select', token: value.token } }]);
-  assert.deepEqual(dropdown.options.map(option => option.value), ['0', '1', '2', '3', '4', '5']);
+  assert.deepEqual(dropdown.options.map(option => option.value), ['0', '1', '2', '3', '4', '5', '6']);
+  assert.deepEqual(dropdown.options.map(option => option.text.content), [
+    'Primary Provider / First Model（当前）',
+    'Primary Provider / Second Model',
+    'Primary Provider / Third Model',
+    'Primary Provider / Fourth Model',
+    'Primary Provider / Fifth Model',
+    'Primary Provider / Sixth Model',
+    'Secondary Provider / Seventh Model',
+  ]);
   for (const option of dropdown.options) {
     assert.equal(option.text?.tag, 'plain_text');
     assert.equal(typeof option.text.content, 'string');
@@ -181,8 +190,33 @@ test('the model picker renders one static dropdown and keeps pagination as butto
   const renderedButtons = elements.filter(element => element.tag === 'button');
   assert.ok(renderedButtons.every(element => !element.behaviors?.some(behavior =>
     behavior.type === 'callback' && behavior.value?.action === 'model-select')));
-  const pageButtons = renderedButtons.filter(element => callbackValue(element)?.action === 'model-page');
-  assert.deepEqual(pageButtons.map(element => [callbackValue(element).page, element.disabled]), [[-1, true], [1, false]]);
+  assert.ok(elements.every(element => callbackValue(element)?.action !== 'model-page'));
+  assert.doesNotMatch(JSON.stringify(content), /上一页|下一页|1 \/ 2/);
+});
+
+test('the model dropdown follows the DSH provider and model order and labels DeepSeek account models', async t => {
+  const f = await setup(t, { models: { groups: [
+    catalog.groups[1],
+    { id: 'deepseek-official', name: 'DeepSeek Official', models: [{ id: 'official', name: 'Official Model' }] },
+    { ...catalog.groups[0], models: [catalog.groups[0].models[1], catalog.groups[0].models[0]] },
+    { id: 'deepseek-account', name: 'Original Account', models: [
+      { id: 'account-v2', name: 'Account V2' },
+      { id: 'account-v1', name: 'Account V1' },
+    ] },
+  ] } });
+  const { content } = await openModel(f);
+  const dropdowns = cardElements(content.body).filter(element => element.tag === 'select_static');
+  assert.equal(dropdowns.length, 1);
+  const [dropdown] = dropdowns;
+  assert.deepEqual(dropdown.options.map(option => option.text.content), [
+    'DeepSeek 账号 / Account V2',
+    'DeepSeek 账号 / Account V1',
+    'DeepSeek Official / Official Model',
+    'Secondary Provider / Seventh Model',
+    'Primary Provider / Second Model',
+    'Primary Provider / First Model（当前）',
+  ]);
+  assert.equal(dropdown.initial_option, dropdown.options[5].value);
 });
 
 test('/model selects only on the bound session and refreshes its card after acknowledging', async t => {
@@ -212,38 +246,44 @@ test('/model selects only on the bound session and refreshes its card after ackn
 
   const another = actions(content, 'model-select').find(value => value.id === '2');
   assert.equal((await f.click(messageId, another)).toast.type, 'error');
-  assert.equal((await f.click(messageId, actions(content, 'model-page').find(value => value.page === 1))).toast.type, 'error');
+  assert.equal((await f.click(messageId, { action: 'model-page', token: select.token, page: 1 })).toast.type, 'error');
   await f.click(messageId, select);
   await f.bridge.idle();
   assert.deepEqual(f.selections, [secondModel], 'a repeated click does not write the same model again');
 });
 
-test('the model picker displays six candidates per page and selects across provider groups', async t => {
+test('the model picker selects a different provider directly from the original dropdown', async t => {
   const f = await setup(t);
   const { messageId, content } = await openModel(f);
-  assert.match(JSON.stringify(content), /Sixth Model/);
-  assert.doesNotMatch(JSON.stringify(content), /Seventh Model/);
-  const next = actions(content, 'model-page').find(value => value.page === 1);
-  assert.ok(next?.token);
-  const response = await f.click(messageId, next);
-  assert.notEqual(response.toast.type, 'error');
-  assert.deepEqual(f.patches, [], 'the pagination PATCH starts after the callback returns');
-  await f.bridge.idle();
-  assert.deepEqual(f.patches.map(patch => patch.messageId), [messageId]);
-  const pageTwo = f.patches[0].content;
-  assert.match(JSON.stringify(pageTwo), /Seventh Model/);
-  assert.doesNotMatch(JSON.stringify(pageTwo), /Sixth Model/);
-  const pageTwoDropdowns = cardElements(pageTwo.body).filter(element => element.tag === 'select_static');
-  assert.equal(pageTwoDropdowns.length, 1);
-  assert.equal(pageTwoDropdowns[0].initial_option, undefined);
-  const choices = actions(pageTwo, 'model-select');
-  assert.deepEqual(choices.map(value => value.id), ['6']);
-  const firstPageChoice = actions(content, 'model-select').find(value => value.id === '1');
-  assert.equal((await f.click(messageId, firstPageChoice)).toast.type, 'error');
+  const dropdowns = cardElements(content.body).filter(element => element.tag === 'select_static');
+  assert.equal(dropdowns.length, 1);
+  const [dropdown] = dropdowns;
+  assert.match(dropdown.options.find(option => option.value === '5')?.text.content ?? '', /Sixth Model/);
+  assert.match(dropdown.options.find(option => option.value === '6')?.text.content ?? '', /Seventh Model/);
+  assert.equal(dropdown.initial_option, '0');
   assert.deepEqual(f.selections, []);
-  await f.click(messageId, choices[0]);
+  assert.deepEqual(f.patches, []);
+
+  const select = actions(content, 'model-select').find(value => value.id === '6');
+  assert.ok(select?.token);
+  const priorValidationCount = f.validations.length;
+  const priorLookupCount = f.providerLookups.length;
+  const response = await f.click(messageId, select);
+  assert.notEqual(response.toast.type, 'error');
+  assert.deepEqual(f.patches, [], 'the model card PATCH starts after the callback returns');
   await f.bridge.idle();
-  assert.deepEqual(f.selections, [{ provider: 'secondary', model: 'seventh' }]);
+  const selection = { provider: 'secondary', model: 'seventh' };
+  assert.deepEqual(f.selections, [selection]);
+  assert.deepEqual(f.validations.slice(priorValidationCount), [selection]);
+  assert.ok(f.providerLookups.slice(priorLookupCount).includes('secondary'));
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [messageId]);
+  assert.match(JSON.stringify(f.patches[0].content), /已切换.*Seventh Model/);
+
+  const another = actions(content, 'model-select').find(value => value.id === '1');
+  assert.equal((await f.click(messageId, another)).toast.type, 'error');
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [selection]);
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [messageId]);
 });
 
 test('the help model shortcut explains why the picker cannot open', async t => {
@@ -307,9 +347,10 @@ test('the help model shortcut sends a separate picker and keeps the original hel
   assert.deepEqual(f.patches.map(patch => patch.messageId), [help.messageId]);
 });
 
-test('a single-page picker omits page controls', async t => {
+test('a picker with one provider includes all its models and omits page controls', async t => {
   const f = await setup(t, { models: { groups: [catalog.groups[0]] } });
   const { content } = await openModel(f);
+  assert.equal(cardElements(content.body).filter(element => element.tag === 'select_static').length, 1);
   assert.equal(actions(content, 'model-select').length, 6);
   assert.deepEqual(actions(content, 'model-page'), []);
 });
@@ -375,20 +416,16 @@ test('the picker stays stale after the chat unbinds and then returns to the same
   assert.deepEqual(f.patches.map(patch => patch.messageId), [fresh.messageId]);
 });
 
-test('the picker rejects out-of-range page and model ids', async t => {
+test('the picker rejects legacy pagination events and invalid model choices', async t => {
   const f = await setup(t);
   const { messageId, content } = await openModel(f);
-  const [select] = actions(content, 'model-select');
-  const next = actions(content, 'model-page').find(value => value.page === 1);
-  assert.equal((await f.click(messageId, { ...next, page: -1 })).toast.type, 'error');
-  assert.equal((await f.click(messageId, { ...next, page: 99 })).toast.type, 'error');
-  assert.equal((await f.click(messageId, { ...next, page: 0.5 })).toast.type, 'error');
-  assert.equal((await f.click(messageId, { ...next, page: undefined })).toast.type, 'error');
-  assert.equal((await f.click(messageId, { ...select, id: '99' })).toast.type, 'error');
-  const validChoice = actions(content, 'model-select').find(value => value.id === '1');
-  assert.equal((await f.click(messageId, validChoice, { value: validChoice, option: undefined })).toast.type, 'error');
-  const current = actions(content, 'model-select').find(value => value.id === '0');
+  const [current, validChoice] = actions(content, 'model-select');
   const priorValidationCount = f.validations.length;
+  for (const page of [0, 1, -1, 99, 0.5, undefined]) {
+    assert.equal((await f.click(messageId, { action: 'model-page', token: current.token, page })).toast.type, 'error');
+  }
+  assert.equal((await f.click(messageId, { ...current, id: '99' })).toast.type, 'error');
+  assert.equal((await f.click(messageId, validChoice, { value: validChoice, option: undefined })).toast.type, 'error');
   assert.equal((await f.click(messageId, current)).toast.type, 'error');
   await f.bridge.idle();
   assert.equal(f.validations.length, priorValidationCount);
@@ -405,7 +442,7 @@ for (const [label, initial, expected] of [
     const { content } = await openModel(f);
     assert.match(JSON.stringify(content), expected);
     const candidates = buttons(content).filter(button => button.value?.action === 'model-select');
-    assert.equal(candidates.length, 6);
+    assert.equal(candidates.length, 7);
     assert.ok(candidates.every(button => !button.disabled));
   });
 }
@@ -425,19 +462,28 @@ test('the picker rejects a model removed by its provider after rendering', async
   assert.deepEqual(f.patches, []);
 });
 
-test('a failed pagination PATCH leaves the original page selectable', async t => {
+test('a rejected legacy pagination event leaves the original dropdown selectable', async t => {
   const f = await setup(t);
   const { messageId, content } = await openModel(f);
-  const next = actions(content, 'model-page').find(value => value.page === 1);
-  f.hooks.patch = () => ({ code: 10001, msg: 'temporary Feishu failure' });
-  const response = await f.click(messageId, next);
-  await f.bridge.idle();
-  assert.match([response.toast.content, ...f.texts(messageId)].join('\n'), /更新失败/);
   const select = actions(content, 'model-select').find(value => value.id === '1');
+  assert.ok(select?.token);
+  f.hooks.patch = () => ({ code: 10001, msg: 'temporary Feishu failure' });
+  const priorReplyCount = f.replies.length;
+  const priorValidationCount = f.validations.length;
+  const response = await f.click(messageId, { action: 'model-page', token: select.token, page: 1 });
+  assert.equal(response.toast.type, 'error');
+  assert.equal(response.card, undefined);
+  await f.bridge.idle();
+  assert.equal(f.replies.length, priorReplyCount);
+  assert.equal(f.validations.length, priorValidationCount);
+  assert.deepEqual(f.patches, []);
+  assert.deepEqual(f.selections, []);
+
   delete f.hooks.patch;
-  await f.click(messageId, select);
+  assert.notEqual((await f.click(messageId, select)).toast.type, 'error');
   await f.bridge.idle();
   assert.deepEqual(f.selections, [secondModel]);
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [messageId]);
 });
 
 test('a repeated model click retries a failed card PATCH without selecting again', async t => {
@@ -478,17 +524,17 @@ test('a stale PATCH retry is rejected after the current model changes through an
   assert.deepEqual(f.patches.map(patch => patch.messageId), [messageId]);
 });
 
-test('disabling cards after the picker opens prevents selecting or turning the page', async t => {
+test('disabling cards after the picker opens blocks selection and rejects legacy pagination', async t => {
   const f = await setup(t);
   const { messageId, content } = await openModel(f);
   const select = actions(content, 'model-select').find(value => value.id === '1');
-  const next = actions(content, 'model-page').find(value => value.page === 1);
   f.config.enableFeishuCard = false;
-  for (const action of [select, next]) {
-    const response = await f.click(messageId, action);
-    await f.bridge.idle();
-    assert.match([response.toast.content, ...f.texts(messageId)].join('\n'), /卡片/);
-  }
+  const response = await f.click(messageId, select);
+  await f.bridge.idle();
+  assert.match([response.toast.content, ...f.texts(messageId)].join('\n'), /卡片/);
+  const legacy = await f.click(messageId, { action: 'model-page', token: select.token, page: 1 });
+  assert.equal(legacy.toast.type, 'error');
+  await f.bridge.idle();
   assert.deepEqual(f.selections, []);
   assert.deepEqual(f.patches, []);
 });
