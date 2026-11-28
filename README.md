@@ -19,6 +19,10 @@ SPDX-License-Identifier: MIT
 
 安装后，可在已安装插件列表中查看 `dsh-feishu-bridge`。当前版本无需填写飞书凭据。
 
+## 飞书机器人配置
+
+后续版本的机器人创建与权限配置说明将补充到[飞书机器人创建与权限配置](docs/feishu-bot-setup.md)。
+
 ## 许可证
 
 本项目采用 [MIT 许可证](LICENSE)，允许商用。分发副本或软件的重要部分时，须保留版权声明和许可证文本。

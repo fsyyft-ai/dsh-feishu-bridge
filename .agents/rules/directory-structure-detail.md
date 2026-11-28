@@ -33,6 +33,7 @@ SPDX-License-Identifier: MIT
 | 共享脚本 | `.agents/scripts/` |
 | 本地初始化脚本 | `.agents/scripts/init-project/`，参见[项目初始化](../scripts/init-project/README.md) |
 | 插件静态资源 | 根目录 `assets/`，例如 [插件图标](../../assets/icon.svg) |
+| 用户指南 | 根目录 `docs/`，例如[飞书机器人创建与权限配置](../../docs/feishu-bot-setup.md)。随插件发布的指南逐项加入 [npm 打包清单](../../package.json) |
 | Python 临时执行入口 | `.agents/scripts/tmp/{yyMMdd-pid}/<name>.py` |
 | Python 环境与依赖清单 | 根目录 `.venv/`；需要共享 Python 依赖时维护根目录 `requirements.txt`，详见 `.agents/rules/python-environment.md` |
 | 归档与记忆 | `docs/archive/`、`docs/memory/`；按相应技能管理 |

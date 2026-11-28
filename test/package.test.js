@@ -24,6 +24,7 @@ const publishedFiles = [
   'cordis.patch.yml',
   'dist/index.d.ts',
   'dist/index.js',
+  'docs/feishu-bot-setup.md',
   'locale/en.json',
   'locale/zh.json',
   'package.json',
@@ -111,6 +112,9 @@ for (const locale of ['en', 'zh']) {
   assert.ok(meta.description.trim());
 }
 assert.match(exportedFile('icon', 'assets/icon.svg'), /<svg(?:\s|>)/i);
+const guidePath = 'docs/feishu-bot-setup.md';
+assert.match(exportedFile(guidePath, guidePath), /^# 飞书机器人创建与权限配置$/m);
+assert.ok(readFileSync(new URL(${JSON.stringify(`./node_modules/${packageName}/README.md`)}, import.meta.url), 'utf8').includes('](' + guidePath + ')'));
 `);
   run(process.execPath, [probe], consumer);
 

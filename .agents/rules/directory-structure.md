@@ -39,6 +39,8 @@ dsh-feishu-bridge/
 │   └── workflows/ci.yml                      # 类型检查、打包测试与 npm 发布
 ├── assets/
 │   └── icon.svg                              # DSH 插件图标，由 Git LFS 管理
+├── docs/
+│   └── feishu-bot-setup.md                   # 面向用户的机器人创建与权限说明
 ├── locale/
 │   ├── en.json                               # 英文插件元数据
 │   └── zh.json                               # 中文插件元数据
