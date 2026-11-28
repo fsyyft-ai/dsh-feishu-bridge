@@ -1,6 +1,6 @@
 {
   "name": "@fsyyft-ai/dsh-feishu-bridge",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A DeepSeek Harness Host plugin scaffold for a Feishu bridge.",
   "license": "MIT",
   "repository": {
