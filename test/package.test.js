@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -51,16 +51,20 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
     '--userconfig', join(scratch, 'user.npmrc'),
     '--globalconfig', join(scratch, 'global.npmrc'),
     '--offline',
-    '--ignore-scripts',
   ], cwd);
 
   const project = JSON.parse(await readFile(join(workspace, 'package.json'), 'utf8'));
   const { version } = project;
   const projectLock = JSON.parse(await readFile(join(workspace, 'package-lock.json'), 'utf8'));
 
-  // npm test builds before invoking this suite. Pack from outside the workspace
-  // so npm writes the tarball to scratch, not into the project.
-  const packs = JSON.parse(npm(['pack', workspace, '--json'], scratch));
+  // Run the actual prepack hook in isolation so coverage keeps the readable build.
+  const release = join(scratch, 'release');
+  const buildInputs = ['src', 'tsconfig.json', 'tsconfig.client.json', '.github/scripts/minify-dist.mjs'];
+  for (const path of [...publishedResources, ...buildInputs]) {
+    await cp(join(workspace, path), join(release, path), { recursive: path === 'src' });
+  }
+  await symlink(join(workspace, 'node_modules'), join(release, 'node_modules'), 'junction');
+  const packs = JSON.parse(npm(['pack', release, '--json'], scratch));
   assert.equal(packs.length, 1);
   const [packed] = packs;
   assert.equal(packed.name, packageName);
@@ -100,9 +104,23 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
   await writeFile(join(consumer, 'package.json'), JSON.stringify(consumerManifest));
   await writeFile(join(consumer, 'package-lock.json'), JSON.stringify(consumerLock));
   // npm ci primes the tarballs in the configured cache. The consumer uses them offline.
-  npm(['ci', '--no-audit', '--no-fund'], consumer);
+  npm(['ci', '--ignore-scripts', '--no-audit', '--no-fund'], consumer);
 
   const installed = join(consumer, 'node_modules', packageName);
+  for (const path of compiledFiles) {
+    const original = await readFile(join(workspace, path));
+    const packaged = await readFile(join(installed, path));
+    if (path.endsWith('.d.ts')) {
+      assert.deepEqual(packaged, original, path);
+    } else {
+      const mainScripts = ['dist/index.js', 'dist/client.js', 'dist/bridge.js'];
+      assert.ok(mainScripts.includes(path) ? packaged.length < original.length : packaged.length <= original.length, path);
+      const code = packaged.toString('utf8');
+      assert.match(code, /Copyright \(c\) 2027 fsyyft-ai/, path);
+      assert.match(code, /Licensed under the MIT License\./, path);
+      assert.match(code, /SPDX-License-Identifier: MIT/, path);
+    }
+  }
   const manifest = JSON.parse(await readFile(join(installed, 'package.json'), 'utf8'));
   assert.equal(manifest.name, packageName);
   assert.equal(manifest.version, version);

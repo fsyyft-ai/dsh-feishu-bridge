@@ -33,7 +33,7 @@
     "build": "tsc --project tsconfig.json && tsc --project tsconfig.client.json",
     "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.client.json --noEmit",
     "test": "npm run build && c8 --all --src dist --include \"dist/**/*.js\" --100 --per-file node --test \"test/**/*.test.js\"",
-    "prepack": "npm run build"
+    "prepack": "npm run build && node .github/scripts/minify-dist.mjs"
   },
   "dsh": {
     "bundle": {
@@ -55,6 +55,7 @@
     "@types/node": "24.19.4",
     "c8": "10.1.3",
     "semver": "7.8.6",
+    "terser": "5.51.4",
     "typescript": "5.9.3",
     "yaml": "2.9.1"
   },
