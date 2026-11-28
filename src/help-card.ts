@@ -16,7 +16,8 @@ const groups = {
       ['/switch <序号>', '切换会话'],
       ['/new', '新建会话', 'new'],
       ['/unbind', '解除绑定', 'unbind'],
-      ['/model', '切换当前会话的模型', 'model'],
+      ['/models', '查看可用模型并点选切换', 'model'],
+      ['/model <模型名称或序号>', '直接切换当前会话的模型'],
     ],
   },
   questions: {

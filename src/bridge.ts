@@ -43,7 +43,7 @@ import { createNavigation, navigationCard, formatUpdatedAt, orderNavigationItems
 import { helpActionGroup, helpCard, helpText, isHelpAction, isHelpGroup } from './help-card.js'
 import type { HelpAction, HelpContext, HelpGroup, NewSessionTarget } from './help-card.js'
 import { modelCard, modelItems, sameModel } from './model-card.js'
-import type { ModelMenu } from './model-card.js'
+import type { ModelItem, ModelMenu } from './model-card.js'
 import { displayPathText } from './display-path.js'
 import { createNativeSender } from './native-send.js'
 import { senderContext } from './sender-context.js'
@@ -189,6 +189,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   let questionAudience = ''
   const chats = new Map<string, ChatBinding>()
   const bindingRevisions = new WeakMap<ChatBinding, symbol>()
+  const recentModelLists = new WeakMap<ChatBinding, { items: ModelItem[]; generation: number; bindingRevision?: symbol }>()
   const seen = new Set<string>()
   const outbox = new Map<string, RetainedResult>()
   const navigation = createNavigation()
@@ -599,7 +600,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (name === 'sessions' || name === 'list') return listSessions(event.chatId)
     if (name === 'status') return statusText(event.chatId)
     if (name === 'unbind') return unbind(event.chatId)
-    if (name === 'model') return showModels(event)
+    if (name === 'models') return showModels(event)
+    if (name === 'model') return switchModelByText(event, arg)
     if (name === 'compact') return runSessionCommand(event, text)
     return '命令不可用。发送 /help 查看命令。'
   }
@@ -1688,7 +1690,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const binding = ensureChat(event.chatId)
     const sessionId = binding.sessionId
     if (!sessionId) return '当前聊天未绑定会话，请先选择会话。'
-    if (!liveConfig().enableFeishuCard) return '请启用飞书卡片后，再发送 /model。'
+    if (!liveConfig().enableFeishuCard) return '请启用飞书卡片后，再发送 /models。'
     const generation = navigation.generation
     const catalog = hostService(host, 'sessionController', 'modelCatalog')
     if (!catalog) return '当前 DSH 不支持读取可用模型。'
@@ -1704,52 +1706,98 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         items, model: { sessionId, sessionTitle, bindingRevision: bindingRevisions.get(binding), current: agent.model.current() },
       })
       if (!await sendMenu(event, menu, modelCard(menu), undefined, trace)) return '模型选择卡发送失败，请重试。'
+      recentModelLists.set(binding, { items, generation, bindingRevision: menu.model.bindingRevision })
     } catch {
       return '无法打开模型选择卡，请重试。'
     }
   }
 
+  async function switchModelByText(event: MenuTrigger, arg: string) {
+    if (!arg) return '用法：/model <模型名称或序号>。发送 /models 查看可用模型。'
+    const binding = ensureChat(event.chatId)
+    const sessionId = binding.sessionId
+    if (!sessionId) return '当前聊天未绑定会话，请先选择会话。'
+    const generation = navigation.generation
+    let target: ModelItem | undefined
+    if (/^\d+$/.test(arg)) {
+      const recent = recentModelLists.get(binding)
+      if (!recent || recent.generation !== generation || recent.bindingRevision !== bindingRevisions.get(binding)) {
+        return '请先发送 /models 查看当前会话的模型序号。'
+      }
+      target = recent.items[Number(arg) - 1]
+      if (!target) return '没有这个模型序号。发送 /models 查看可用模型。'
+    } else {
+      const catalog = hostService(host, 'sessionController', 'modelCatalog')
+      if (!catalog) return '当前 DSH 不支持读取可用模型。'
+      try {
+        const items = modelItems(await catalog.modelCatalog())
+        const normalized = (name: string) => name.trim().replace(/\s+/g, ' ').toLowerCase()
+        const route = ({ selection }: ModelItem) => `${selection.provider}/${selection.model}`
+        const query = normalized(arg)
+        const qualified = items.filter(item => normalized(route(item)) === query)
+        const matches = qualified.length ? qualified : items.filter(item => [item.name, item.selection.model, item.title].some(name => normalized(name) === query))
+        if (matches.length > 1) return ['匹配到多个模型，请使用以下命令之一：', ...matches.map(item => `/model ${route(item)}`)].join('\n')
+        target = matches[0]
+        if (!target) return '没有找到这个模型。发送 /models 查看可用模型。'
+      } catch {
+        return '无法读取可用模型，请重试。'
+      }
+    }
+    const result = await selectSessionModel(sessionId, target, config => {
+      if (generation !== navigation.generation || !splitIds(config.allowOpenIds).includes(event.openId)) return '当前无权操作，请重试。'
+    })
+    if (typeof result === 'string') return result
+    return result.alreadyCurrent ? `当前已使用 ${target.title}。` : `已切换到 ${target.title}。`
+  }
+
+  async function selectSessionModel(sessionId: string, target: ModelItem, checkAccess: (config: LiveConfig) => string | undefined) {
+    const list = hostService(host, 'llm', 'listModels')
+    const llm = hostService(host, 'llm', 'resolveCallConfig')
+    const busy = '会话正在运行，请等本轮结束后再切换模型。'
+    try {
+      const agent = await agentFor(sessionId)
+      if (agent.status === 'running') return busy
+      const model = agent.model
+      if (!model || agent.session?.header?.origin === 'subagent' || !llm || !list) return '当前会话不支持切换模型。'
+      return await serializeModelSelection(host, agent, async () => {
+        const models = await list.listModels(target.selection.provider)
+        if (!models.some(model => model.id === target.selection.model)) return '该模型已不可用，请重新发送 /models。'
+        await llm.resolveCallConfig(target.selection)
+        const feedback = checkAccess(liveConfig())
+        if (feedback) return feedback
+        if (requiredHostService(host, 'agents', 'get').get(sessionId) !== agent) return '会话状态已变化，请重新发送 /models。'
+        if (agent.status === 'running') return busy
+        const alreadyCurrent = sameModel(model.current(), target.selection)
+        // The controller's selectModel also saves the profile default. Record this choice on the Agent only.
+        if (!alreadyCurrent) model.select(target.selection)
+        return { alreadyCurrent }
+      })
+    } catch {
+      return '模型切换失败，请重试。'
+    }
+  }
+
   async function useModelMenu(event: FeishuAction, trigger: MenuTrigger, menu: ModelMenu, acknowledge: () => void, trace?: NavigationTrace) {
     const modelError = (content: string) => ({ toast: { type: 'error', content } })
-    const stale = '当前绑定的会话已变更，请重新发送 /model。'
+    const stale = '当前绑定的会话已变更，请重新发送 /models。'
     const { sessionId, bindingRevision } = menu.model
-    if (!liveConfig().enableFeishuCard) return modelError('请启用飞书卡片后，再发送 /model。')
+    if (!liveConfig().enableFeishuCard) return modelError('请启用飞书卡片后，再发送 /models。')
     const binding = ensureChat(menu.chatId)
     if (bindingRevisions.get(binding) !== bindingRevision) return modelError(stale)
     const target = menu.items.find(item => item.id === event.option)
     if (!target || sameModel(target.selection, menu.model.current)) return modelError('操作不可用。')
-    if (menu.model.selected && menu.model.selected !== target) return modelError('模型已选择，请重新发送 /model。')
+    if (menu.model.selected && menu.model.selected !== target) return modelError('模型已选择，请重新发送 /models。')
     acknowledge()
     await setImmediate()
     if (!menu.model.selected) {
-      const list = hostService(host, 'llm', 'listModels')
-      const llm = hostService(host, 'llm', 'resolveCallConfig')
-      try {
-        const agent = await agentFor(sessionId)
-        const busy = '会话正在运行，请等本轮结束后再切换模型。'
-        if (agent.status === 'running') return modelError(busy)
-        const model = agent.model
-        if (!model || agent.session?.header?.origin === 'subagent' || !llm || !list) return modelError('当前会话不支持切换模型。')
-        const feedback = await serializeModelSelection(host, agent, async () => {
-          const models = await list.listModels(target.selection.provider)
-          if (!models.some(model => model.id === target.selection.model)) return '该模型已不可用，请重新发送 /model。'
-          await llm.resolveCallConfig(target.selection)
-          const config = liveConfig()
-          if (!config.enableFeishuCard || navigation.validate(event, new Set(splitIds(config.allowOpenIds))) !== menu) return '菜单已过期或无权操作，请重新发送 /model。'
-          const agents = requiredHostService(host, 'agents', 'get')
-          if (agents.get(sessionId) !== agent) return '会话状态已变化，请重新发送 /model。'
-          if (agent.status === 'running') return busy
-          // The controller's selectModel also saves the profile default. Record this choice on the Agent only.
-          model.select(target.selection)
-          menu.model.selected = target
-        })
-        if (feedback) return modelError(feedback)
-      } catch {
-        return modelError('模型切换失败，请重试。')
-      }
+      const result = await selectSessionModel(sessionId, target, config => {
+        if (!config.enableFeishuCard || navigation.validate(event, new Set(splitIds(config.allowOpenIds))) !== menu) return '菜单已过期或无权操作，请重新发送 /models。'
+      })
+      if (typeof result === 'string') return modelError(result)
+      menu.model.selected = target
     } else {
       const live = hostService(host, 'agents', 'get')?.get(sessionId)
-      if (!sameModel(live?.model?.current(), target.selection)) return modelError('当前模型已变化，请重新发送 /model。')
+      if (!sameModel(live?.model?.current(), target.selection)) return modelError('当前模型已变化，请重新发送 /models。')
     }
     if (!await sendMenu(trigger, menu, modelCard(menu), undefined, trace, acknowledge)) {
       return modelError('模型已切换，卡片更新失败，请重试。')

@@ -94,7 +94,10 @@ async function setup(t, { bound = true, cards = true, models = catalog, initial 
     },
   } } } };
   await writeFile(statePath, JSON.stringify({
-    chats: bound ? { chat: { workspaceId: 'workspace', sessionId, sessionTitle: savedTitle } } : {},
+    chats: bound ? {
+      chat: { workspaceId: 'workspace', sessionId, sessionTitle: savedTitle },
+      'other-chat': { workspaceId: 'workspace', sessionId },
+    } : {},
   }));
   const config = { enableFeishuCard: cards, allowOpenIds: 'owner, other' };
   const bridge = createBridge(host, config, { statePath, connection });
@@ -108,8 +111,8 @@ async function setup(t, { bound = true, cards = true, models = catalog, initial 
   await bridge.start();
   return {
     agent, bridge, config, hooks, host, services, patches, replies, selections, validations, providerLookups,
-    receive: (messageId, text = '/model') => bridge.receive({
-      messageId, chatId: 'chat', chatType: 'p2p', openId: 'owner', senderType: 'user', messageType: 'text', content: { text },
+    receive: (messageId, text = '/models', chatId = 'chat') => bridge.receive({
+      messageId, chatId, chatType: 'p2p', openId: 'owner', senderType: 'user', messageType: 'text', content: { text },
     }),
     click: (messageId, value, overrides = {}) => {
       const event = { messageId, chatId: 'chat', openId: 'owner', value };
@@ -159,6 +162,161 @@ async function openModel(fixture, origin = 'model-command') {
   return cards[0];
 }
 
+async function textModel(fixture, origin, command, chatId) {
+  await fixture.receive(origin, command, chatId);
+  await fixture.bridge.idle();
+  assert.deepEqual(fixture.cards(origin), []);
+  const texts = fixture.texts(origin);
+  assert.equal(texts.length, 1);
+  return texts[0];
+}
+
+test('/model without arguments replies with usage without opening a picker', async t => {
+  const f = await setup(t);
+  assert.equal(await textModel(f, 'model-usage', '/model'),
+    '用法：/model <模型名称或序号>。发送 /models 查看可用模型。');
+  assert.deepEqual(f.selections, []);
+});
+
+test('/model switches by a display name with spaces without a picker or enabled cards', async t => {
+  const f = await setup(t, { cards: false });
+  assert.equal(await textModel(f, 'direct-name', '/model Second Model'),
+    '已切换到 Primary Provider / Second Model。');
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.deepEqual(f.validations, [secondModel]);
+
+  assert.equal(await textModel(f, 'same-model', '/model Second Model'),
+    '当前已使用 Primary Provider / Second Model。');
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.deepEqual(f.patches, []);
+});
+
+test('/model reports ambiguous names with provider/model IDs and accepts a qualified ID', async t => {
+  const f = await setup(t, { models: { groups: [
+    catalog.groups[0],
+    { ...catalog.groups[1], models: [{ id: 'seventh', name: 'Second Model' }] },
+  ] } });
+  const feedback = await textModel(f, 'ambiguous-name', '/model Second Model');
+  assert.match(feedback, /\/model primary\/second\b/);
+  assert.match(feedback, /\/model secondary\/seventh\b/);
+  assert.deepEqual(f.selections, []);
+
+  assert.equal(await textModel(f, 'qualified-id', '/model secondary/seventh'),
+    '已切换到 Secondary Provider / Second Model。');
+  assert.deepEqual(f.selections, [{ provider: 'secondary', model: 'seventh' }]);
+});
+
+test('/model guides unknown names and invalid or unlisted numbers to /models', async t => {
+  const f = await setup(t);
+  assert.match(await textModel(f, 'unknown-name', '/model No Such Model'), /\/models\b/);
+  assert.match(await textModel(f, 'missing-list', '/model 2'), /\/models\b/);
+  await openModel(f);
+  assert.match(await textModel(f, 'zero-index', '/model 0'), /\/models\b/);
+  assert.match(await textModel(f, 'out-of-range', '/model 8'), /\/models\b/);
+  assert.deepEqual(f.selections, []);
+});
+
+test('/model uses the last successfully sent numbers for the current chat', async t => {
+  const f = await setup(t);
+  await openModel(f, 'first-picker');
+  const group = catalog.groups[0];
+  f.hooks.catalog = () => ({ groups: [catalog.groups[1], group] });
+  f.hooks.reply = request => {
+    if (request.data.msg_type === 'interactive') throw new Error('temporary Feishu failure');
+  };
+  await f.receive('failed-picker');
+  await f.bridge.idle();
+  assert.deepEqual(f.cards('failed-picker'), []);
+  assert.match(f.texts('failed-picker').join('\n'), /发送失败/);
+  delete f.hooks.reply;
+
+  assert.match(await textModel(f, 'other-chat-number', '/model 2', 'other-chat'), /\/models\b/);
+  assert.deepEqual(f.selections, []);
+  assert.equal(await textModel(f, 'first-list-number', '/model 2'),
+    '已切换到 Primary Provider / Second Model。');
+
+  await openModel(f, 'second-picker');
+  assert.equal(await textModel(f, 'second-list-number', '/model 2'),
+    '已切换到 Primary Provider / First Model。');
+  assert.deepEqual(f.selections, [secondModel, currentModel]);
+});
+
+test('/model maps the numbers from the picker opened through /help', async t => {
+  const f = await setup(t);
+  await openModel(f, 'previous-picker');
+  f.hooks.catalog = () => ({ groups: [catalog.groups[1], catalog.groups[0]] });
+  await f.receive('help-list', '/help');
+  const [help] = f.cards('help-list');
+  assert.ok(help);
+  const shortcut = actions(help.content, 'help-open').find(value => value.id === 'model');
+  assert.ok(shortcut);
+  assert.notEqual((await f.click(help.messageId, shortcut)).toast.type, 'error');
+  await f.bridge.idle();
+  const [original, picker] = f.cards('help-list');
+  assert.equal(original, help);
+  assert.ok(picker);
+  const dropdown = cardElements(picker.content.body).find(element => element.tag === 'select_static');
+  assert.equal(dropdown?.options[0].text.content, '1. Secondary Provider / Seventh Model');
+  assert.equal(await textModel(f, 'help-list-number', '/model 1'),
+    '已切换到 Secondary Provider / Seventh Model。');
+  assert.deepEqual(f.selections, [{ provider: 'secondary', model: 'seventh' }]);
+});
+
+test('/model skips an unavailable numbered candidate without renumbering the list', async t => {
+  const f = await setup(t);
+  await openModel(f);
+  const [group, other] = catalog.groups;
+  const remaining = group.models.filter(model => model.id !== 'second');
+  f.hooks.catalog = () => ({ groups: [{ ...group, models: remaining }, other] });
+  f.hooks.listModels = provider => provider === group.id ? remaining : other.models;
+  assert.equal(await textModel(f, 'removed-number', '/model 2'),
+    '该模型已不可用，请重新发送 /models。');
+  assert.deepEqual(f.selections, []);
+
+  assert.equal(await textModel(f, 'preserved-number', '/model 3'),
+    '已切换到 Primary Provider / Third Model。');
+  assert.deepEqual(f.selections, [{ provider: 'primary', model: 'third' }]);
+});
+
+test('/model requires a new list after the chat unbinds and rebinds to the same session', async t => {
+  const f = await setup(t);
+  await openModel(f);
+  await f.receive('unbind-text-number', '/unbind');
+  await f.receive('rebind-text-number', '/switch 1');
+  await f.bridge.idle();
+  assert.match(f.texts('rebind-text-number').join('\n'), /会话：Bound Session/);
+  assert.match(await textModel(f, 'stale-text-number', '/model 2'), /\/models\b/);
+  assert.deepEqual(f.selections, []);
+
+  await openModel(f, 'rebound-picker');
+  assert.equal(await textModel(f, 'rebound-text-number', '/model 2'),
+    '已切换到 Primary Provider / Second Model。');
+  assert.deepEqual(f.selections, [secondModel]);
+});
+
+for (const [label, options, prepare, expected] of [
+  ['the chat has no bound session', { bound: false }, () => {}, /绑定.*会话/],
+  ['the host lacks the catalog API', {}, f => { delete f.host.sessionController.modelCatalog; }, /不支持.*读取.*模型/],
+  ['the host catalog fails', {}, f => {
+    f.hooks.catalog = () => { throw new Error('private diagnostic from host'); };
+  }, /无法读取.*模型/],
+  ['the owner loses access during validation', {}, f => {
+    f.hooks.validate = () => { f.config.allowOpenIds = 'other'; };
+  }, /无权/],
+  ['the session starts running during validation', {}, f => {
+    f.hooks.validate = () => { f.agent.status = 'running'; };
+  }, /正在运行/],
+]) {
+  test(`/model leaves the session unchanged when ${label}`, async t => {
+    const f = await setup(t, options);
+    prepare(f);
+    const feedback = await textModel(f, 'direct-model-error', '/model Second Model');
+    assert.match(feedback, expected);
+    assert.doesNotMatch(feedback, /private diagnostic/);
+    assert.deepEqual(f.selections, []);
+  });
+}
+
 test('the model picker renders all candidates in one static dropdown without pagination', async t => {
   const f = await setup(t);
   const { content } = await openModel(f);
@@ -172,13 +330,13 @@ test('the model picker renders all candidates in one static dropdown without pag
   assert.deepEqual(dropdown.behaviors, [{ type: 'callback', value: { action: 'model-select', token: value.token } }]);
   assert.deepEqual(dropdown.options.map(option => option.value), ['0', '1', '2', '3', '4', '5', '6']);
   assert.deepEqual(dropdown.options.map(option => option.text.content), [
-    'Primary Provider / First Model（当前）',
-    'Primary Provider / Second Model',
-    'Primary Provider / Third Model',
-    'Primary Provider / Fourth Model',
-    'Primary Provider / Fifth Model',
-    'Primary Provider / Sixth Model',
-    'Secondary Provider / Seventh Model',
+    '1. Primary Provider / First Model（当前）',
+    '2. Primary Provider / Second Model',
+    '3. Primary Provider / Third Model',
+    '4. Primary Provider / Fourth Model',
+    '5. Primary Provider / Fifth Model',
+    '6. Primary Provider / Sixth Model',
+    '7. Secondary Provider / Seventh Model',
   ]);
   for (const option of dropdown.options) {
     assert.equal(option.text?.tag, 'plain_text');
@@ -209,17 +367,17 @@ test('the model dropdown follows the DSH provider and model order and labels Dee
   assert.equal(dropdowns.length, 1);
   const [dropdown] = dropdowns;
   assert.deepEqual(dropdown.options.map(option => option.text.content), [
-    'DeepSeek 账号 / Account V2',
-    'DeepSeek 账号 / Account V1',
-    'DeepSeek Official / Official Model',
-    'Secondary Provider / Seventh Model',
-    'Primary Provider / Second Model',
-    'Primary Provider / First Model（当前）',
+    '1. DeepSeek 账号 / Account V2',
+    '2. DeepSeek 账号 / Account V1',
+    '3. DeepSeek Official / Official Model',
+    '4. Secondary Provider / Seventh Model',
+    '5. Primary Provider / Second Model',
+    '6. Primary Provider / First Model（当前）',
   ]);
   assert.equal(dropdown.initial_option, dropdown.options[5].value);
 });
 
-test('/model selects only on the bound session and refreshes its card after acknowledging', async t => {
+test('/models selects only on the bound session and refreshes its card after acknowledging', async t => {
   const f = await setup(t);
   const { messageId, content } = await openModel(f);
   assert.match(JSON.stringify(content), /First Model/);
@@ -367,6 +525,8 @@ test('long provider and model names fit within the Feishu option text limit', as
   const choices = buttons(content).filter(button => button.value?.action === 'model-select');
   assert.equal(choices.length, 2);
   assert.ok(choices.every(button => button.text.content.length <= 100));
+  assert.match(choices[0].text.content, /^1\. /);
+  assert.match(choices[1].text.content, /^2\. /);
   assert.equal(choices[0].disabled, true);
   assert.match(choices[0].text.content, /当前/);
 });
@@ -557,7 +717,7 @@ for (const [label, options, status, feedback] of [
   ['the model catalog is empty', { models: { groups: [] } }, 'idle', /没有.*模型|暂无.*模型|无可用模型/],
   ['interactive cards are disabled', { cards: false }, 'idle', /卡片/],
 ]) {
-  test(`/model explains why it cannot open the picker when ${label}`, async t => {
+  test(`/models explains why it cannot open the picker when ${label}`, async t => {
     const f = await setup(t, options);
     f.agent.status = status;
     await f.receive('model-unavailable');
@@ -581,7 +741,7 @@ for (const [label, fail, feedback] of [
     };
   }, /失败|重试/],
 ]) {
-  test(`/model explains the failure when ${label}`, async t => {
+  test(`/models explains the failure when ${label}`, async t => {
     const f = await setup(t);
     fail(f);
     await f.receive('model-error');
