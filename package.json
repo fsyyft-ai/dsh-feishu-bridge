@@ -1,6 +1,6 @@
 {
   "name": "@fsyyft-ai/dsh-feishu-bridge",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A DeepSeek Harness Host plugin scaffold for a Feishu bridge.",
   "license": "MIT",
   "repository": {
@@ -14,13 +14,15 @@
       "default": "./dist/index.js"
     },
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./assets/icon.svg",
+    "./docs/feishu-bot-setup.md": "./docs/feishu-bot-setup.md"
   },
   "files": [
     "dist/",
     "cordis.patch.yml",
+    "docs/feishu-bot-setup.md",
     "locale/*.json",
-    "icon.svg"
+    "assets/icon.svg"
   ],
   "engines": {
     "node": ">=24",

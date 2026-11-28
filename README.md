@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 
 # dsh-feishu-bridge
 
-面向飞书桥接的 DeepSeek Harness（DSH）插件。当前版本可以安装到 DSH，目前尚未接入飞书。
+面向飞书桥接的 DeepSeek Harness（DSH）Host 插件。当前版本提供可安装的插件骨架，飞书接入将在后续版本实现。
 
 ## 安装
 
@@ -18,6 +18,22 @@ SPDX-License-Identifier: MIT
 | 预发布版 | `@fsyyft-ai/dsh-feishu-bridge@pre` |
 
 安装后，可在已安装插件列表中查看 `dsh-feishu-bridge`。当前版本无需填写飞书凭据。
+
+## 飞书机器人配置
+
+[飞书机器人创建与权限配置](docs/feishu-bot-setup.md)已整理应用创建、权限、事件、回调和发布设置，供后续接入时参考。当前版本安装后即可查看插件，无需创建或配置飞书机器人。
+
+## 从源码开发
+
+克隆仓库后，按[项目初始化说明](.agents/scripts/init-project/README.md)建立本地 Agent 入口和 Python 环境。准备 Node.js 24 或更新版本及 Git LFS，获取 LFS 资源后，在仓库根目录安装依赖并运行检查。构建、本地挂载和发布步骤见[插件开发规则](.agents/rules/plugin-development.md)。
+
+```bash
+git lfs install
+git lfs pull
+npm ci
+npm run typecheck
+npm test
+```
 
 ## 许可证
 

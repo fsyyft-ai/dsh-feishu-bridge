@@ -14,7 +14,7 @@ SPDX-License-Identifier: MIT
 
 ## 目录规则
 
-新增、修改或删除 Agent 相关文件时，先阅读 `.agents/rules/directory-structure.md`。
+调整 Agent 文件、项目目录或资源存放位置时，先阅读 `.agents/rules/directory-structure.md`。
 
 ## Python 脚本与依赖
 

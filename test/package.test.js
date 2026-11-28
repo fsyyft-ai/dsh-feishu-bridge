@@ -20,10 +20,11 @@ const pluginName = 'dsh-feishu-bridge';
 const publishedFiles = [
   'LICENSE',
   'README.md',
+  'assets/icon.svg',
   'cordis.patch.yml',
   'dist/index.d.ts',
   'dist/index.js',
-  'icon.svg',
+  'docs/feishu-bot-setup.md',
   'locale/en.json',
   'locale/zh.json',
   'package.json',
@@ -110,7 +111,10 @@ for (const locale of ['en', 'zh']) {
   assert.equal(meta.title, name);
   assert.ok(meta.description.trim());
 }
-assert.match(exportedFile('icon', 'icon.svg'), /<svg(?:\s|>)/i);
+assert.match(exportedFile('icon', 'assets/icon.svg'), /<svg(?:\s|>)/i);
+const guidePath = 'docs/feishu-bot-setup.md';
+assert.match(exportedFile(guidePath, guidePath), /^# 飞书机器人创建与权限配置$/m);
+assert.ok(readFileSync(new URL(${JSON.stringify(`./node_modules/${packageName}/README.md`)}, import.meta.url), 'utf8').includes('](' + guidePath + ')'));
 `);
   run(process.execPath, [probe], consumer);
 

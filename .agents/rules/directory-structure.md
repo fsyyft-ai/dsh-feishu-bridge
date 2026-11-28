@@ -6,26 +6,69 @@ SPDX-License-Identifier: MIT
 
 # 目录规则（写入指引）
 
-本文件仅在新增、修改或删除 Agent 相关文件时生效，常规读取时可忽略。
+调整 Agent 文件、项目目录或资源存放位置时查阅本文件。
 
 ## 规则
 
 1. Agent 定义、配置、命令、规则、技能及其实现统一维护在实际目录 `.agents/`；归档、记忆等产出按技能约定放在 `docs/`。
 2. 本机的 `.claude`、`.dsh` 均为整体指向 `.agents` 的目录符号链接；修改使用 `.agents/` 真实路径，不在工具入口重复维护副本。
-3. 根目录 `AGENTS.md` 指向 `.agents/AGENTS.md`。
+3. 根目录 `AGENTS.md` 是指向 `.agents/AGENTS.md` 的本地软链接。新检出后按[项目初始化说明](../scripts/init-project/README.md)建立本地入口及 Python 环境。
 4. 技能专用脚本及资料放在对应技能目录内，共享脚本放在 `.agents/scripts/`；Python 临时执行入口放在 `.agents/scripts/tmp/{yyMMdd-pid}/`，执行与依赖管理遵循 `.agents/rules/python-environment.md`。
 5. `.agents/AGENTS.md` 仅保留最简通用要求及「触发场景 → 规则路径」索引；具体约束和技能入口写入 `.agents/rules/`，按需读取，不全量展开。
 
-## 目录结构
+## 仓库目录总览
 
-```
-.agents/                # Agent 配置与实现的实际存放地
-├── AGENTS.md
-└── rules/
-.claude                # 本机符号链接 → .agents
-.dsh                   # 本机符号链接 → .agents
-AGENTS.md              # 符号链接 → .agents/AGENTS.md
-.venv/                 # 项目共享 Python 环境（不入库）
+```text
+dsh-feishu-bridge/
+├── .agents/                                  # 项目 Agent 指引、规则和辅助脚本
+│   ├── AGENTS.md                             # 按场景索引规则
+│   ├── rules/
+│   │   ├── agent-orchestration.md            # 主会话与子 Agent 协作
+│   │   ├── directory-structure.md            # 目录总览与存放规则
+│   │   ├── directory-structure-detail.md     # 文件归属、LFS 和忽略规则
+│   │   ├── plugin-development.md             # 插件开发、验收与发布
+│   │   ├── python-environment.md             # Python 脚本与依赖管理
+│   │   └── user-preferences.md               # 用户沟通偏好
+│   └── scripts/init-project/
+│       ├── README.md                         # 初始化说明
+│       ├── init-unix.sh                     # macOS／Linux 入口
+│       ├── init-windows.ps1                  # Windows PowerShell 入口
+│       └── initialize.py                     # 软链接和虚拟环境的共享实现
+├── .github/
+│   ├── scripts/npm-version.mjs               # npm 发布版本与标签分配
+│   └── workflows/ci.yml                      # 类型检查、打包测试与 npm 发布
+├── assets/
+│   └── icon.svg                              # DSH 插件图标，由 Git LFS 管理
+├── docs/
+│   └── feishu-bot-setup.md                   # 面向用户的机器人创建与权限说明
+├── locale/
+│   ├── en.json                               # 英文插件元数据
+│   └── zh.json                               # 中文插件元数据
+├── src/
+│   └── index.ts                              # DSH Host 插件入口
+├── test/
+│   ├── npm-version.test.js                   # 发布版本与标签规则测试
+│   └── package.test.js                       # npm 归档及离线安装测试
+├── .editorconfig                             # 编码、换行和缩进约定
+├── .gitattributes                            # Git LFS 等路径属性
+├── .gitignore                                # 本地入口、依赖和产物忽略规则
+├── cordis.patch.yml                          # DSH bundle 的插件注册配置
+├── package.json                              # npm 清单、DSH bundle 和资源导出
+├── package-lock.json                         # npm 依赖锁文件
+├── tsconfig.json                             # TypeScript 编译配置
+├── README.md                                 # 面向插件使用者的安装说明
+└── LICENSE                                   # MIT 许可证
 ```
 
-需要链接映射、文件归属或运行期文件说明时，再阅读 `.agents/rules/directory-structure-detail.md`。
+## 本地入口和生成文件
+
+| 路径 | 用途 |
+| --- | --- |
+| `AGENTS.md` | 初始化脚本创建的软链接，指向 `.agents/AGENTS.md` |
+| `.claude`、`.dsh` | 初始化脚本创建的目录软链接，指向 `.agents/` |
+| `.venv/` | 初始化脚本创建或复用的 Python 虚拟环境 |
+| `node_modules/` | npm 安装的本地依赖 |
+| `dist/` | TypeScript 构建输出的 ESM 文件和类型声明 |
+| `*.tgz` | `npm pack` 生成的发布归档 |
+
+上表路径均受 Git 忽略规则约束。软链接映射、按需创建的目录和 Git LFS 约定见[目录规则详情](directory-structure-detail.md)。
