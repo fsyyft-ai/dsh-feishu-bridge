@@ -53,7 +53,7 @@ import { createQuestionHub } from './questions/question-hub.js'
 import type { QuestionAgent, QuestionAnswer, QuestionRequest, QuestionRoute } from './questions/types.js'
 
 import type { FeishuAction, FeishuConnection, FeishuEvent } from './feishu.js'
-import type { NavigationKind, NavigationMenu } from './navigation.js'
+import type { NavigationItem, NavigationKind, NavigationMenu } from './navigation.js'
 import { arrayValues, errorCode, errorMessage, hostService, numberValue, readValue, record, requiredHostService, stringValue } from './bridge/host.js'
 import type { Attachment, BridgeConfig, BridgeContext, PromptPart, SessionListItem } from './bridge/host.js'
 import { attachmentParts, restoreState } from './bridge/state.js'
@@ -484,10 +484,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
           autoWatch(event)
           await showNavigation(event, /^\/(sessions|list)(?:\s|$)/i.test(text) ? 'sessions' : 'workspaces'); return
         }
+        const generation = navigation.generation
         const reply = await command(event, text)
         if (reply === undefined) return
         await recordActivity({ kind: 'reply', openId: event.openId, chatId: event.chatId, text: String(reply).slice(0, 500) })
-        await safeReply(event, reply)
+        if (generation === navigation.generation) await safeReply(event, reply)
         return
       }
       autoWatch(event)
@@ -522,9 +523,26 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       await saveState()
       return `${name === 'watch' ? '已关注' : '已取消关注'}：${target.title || target.id}。`
     }
-    if (name === 'use' || name === 'switch' || name === 'new') {
-      const reply = await (name === 'use' ? useWorkspace(event.chatId, arg)
-        : name === 'switch' ? switchSession(event.chatId, arg) : createSession(event.chatId))
+    if (name === 'use') {
+      const chat = ensureChat(event.chatId)
+      if (!chat.workspaces.length) await listWorkspaces(event.chatId)
+      const workspace = pick(chat.workspaces, arg)
+      if (!workspace) {
+        autoWatch(event)
+        return '没有这个工作区。先发送 /workspaces。'
+      }
+      const trace = navigationTrace('command', event.messageId, name)
+      const generation = navigation.generation
+      const fallback = await useWorkspace(event.chatId, workspace, trace)
+      autoWatch(event)
+      if (!liveConfig().enableFeishuCard) return fallback
+      if (generation !== navigation.generation) return
+      const menu = issueMenu(event, 'workspace-confirmation', [], 0)
+      if (!await showWorkspaceConfirmation(event, menu, workspace, trace)) return fallback
+      return
+    }
+    if (name === 'switch' || name === 'new') {
+      const reply = await (name === 'switch' ? switchSession(event.chatId, arg) : createSession(event.chatId))
       autoWatch(event)
       return reply
     }
@@ -1296,28 +1314,25 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     return ['会话：', ...chat.sessions.map((item, index) => `${index + 1}. ${item.title}\n${item.cwd || item.id} · ${formatUpdatedAt(item.updatedAt)}`), '', '发送 /switch <序号> 继续该会话。'].join('\n')
   }
 
-  async function useWorkspace(chatId: string, arg: string, byId = false, trace?: NavigationTrace) {
+  async function useWorkspace(chatId: string, workspace: NavigationItem, trace?: NavigationTrace) {
     const chat = ensureChat(chatId)
-    if (!chat.workspaces.length) await listWorkspaces(chatId)
-    const found = pick(chat.workspaces, arg, byId)
-    if (!found) return '没有这个工作区。先发送 /workspaces。'
     const previousWorkspaceId = trace && safeLogId(chat.workspaceId)
-    const workspaceId = trace && safeLogId(found.id)
+    const workspaceId = trace && safeLogId(workspace.id)
     trace?.('workspace-save-start', { previousWorkspaceId, workspaceId })
     chat.sessionId = undefined
     chat.sessionTitle = undefined
     chat.sessions = []
-    chat.workspaceId = found.id
-    chat.workspaceTitle = found.title
+    chat.workspaceId = workspace.id
+    chat.workspaceTitle = workspace.title
     await saveState()
     trace?.('workspace-saved', { previousWorkspaceId, workspaceId })
     const sessions = await listSessions(chatId)
     if (chat.sessions.length === 1) {
       bindSession(chat, chat.sessions[0])
       await saveState()
-      return `已使用工作区 ${found.title}，并绑定唯一会话。\n${statusText(chatId)}`
+      return `已使用工作区 ${workspace.title}，并绑定唯一会话。\n${statusText(chatId)}`
     }
-    return `已使用工作区 ${found.title}。\n${sessions}`
+    return `已使用工作区 ${workspace.title}。\n${sessions}`
   }
 
   async function switchSession(chatId: string, arg: string) {
@@ -1457,7 +1472,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       if (generation !== navigation.generation) return false
     }
     const started = trace ? performance.now() : 0
-    const usesCardKit = menu.kind === 'workspaces' || menu.kind === 'sessions'
+    const usesCardKit = menu.kind === 'workspaces' || menu.kind === 'sessions' || menu.kind === 'workspace-confirmation'
     const operation = menu.workspaceCard ? 'cardkit-update' : usesCardKit ? 'cardkit-reply' : menu.cardId ? 'patch' : 'reply'
     trace?.('card-send-start', { operation, cardId: safeLogId(menu.cardId), kind: menu.kind })
     try {
@@ -1499,6 +1514,12 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       if (fallback !== undefined) await safeReply(event, fallback)
       return false
     }
+  }
+
+  async function showWorkspaceConfirmation(event: MenuTrigger, menu: NavigationMenu, workspace: NavigationItem, trace?: NavigationTrace, acknowledge?: () => void) {
+    const sent = await sendMenu(event, menu, workspaceConfirmationCard(menu.token, workspace.title), undefined, trace, acknowledge)
+    if (sent) navigation.confirmWorkspace(menu, workspace)
+    return sent
   }
 
   async function showHelp(event: MenuTrigger, group: HelpGroup = 'sessions', previous?: NavigationMenu, trace?: NavigationTrace) {
@@ -1608,15 +1629,14 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         const workspace = menu.items.find(item => item.id === id)
         if (!workspace) return { toast: { type: 'error', content: '操作不可用。' } }
         ensureChat(menu.chatId).workspaces = menu.items
-        await useWorkspace(menu.chatId, workspace.id, true, trace)
+        await useWorkspace(menu.chatId, workspace, trace)
         // A reconnect invalidates menu tokens and may replace the connected bot.
         if (!navigation.isCurrent(menu)) return
         autoWatch(trigger)
-        if (!await sendMenu(trigger, menu, workspaceConfirmationCard(menu.token, workspace.title), undefined, trace, acknowledge)) {
+        if (!await showWorkspaceConfirmation(trigger, menu, workspace, trace, acknowledge)) {
           await safeReply(event, '工作区已切换，卡片更新失败，请重试。')
           return
         }
-        navigation.confirmWorkspace(menu, workspace)
       } else if (menu.confirmation && (action === 'reselect' || (action === 'workspace-sessions' && menu.kind === 'workspace-confirmation'))) {
         const confirmation = menu.confirmation
         const sessionConfirmation = menu.kind === 'session-confirmation'
@@ -1753,8 +1773,7 @@ function mentioned(event: FeishuEvent) {
   return (event.mentions ?? []).length > 0
 }
 
-function pick<T extends { id: string; title: string }>(items: T[], arg: string, byId = false) {
-  if (byId) return items.find(item => item.id === arg)
+function pick<T extends { id: string; title: string }>(items: T[], arg: string) {
   if (!arg) return undefined
   const number = Number(arg)
   if (Number.isInteger(number) && number >= 1 && number <= items.length) return items[number - 1]

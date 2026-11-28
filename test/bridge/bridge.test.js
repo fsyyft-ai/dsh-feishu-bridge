@@ -858,7 +858,7 @@ test('navigation paginates, refreshes in place, and enforces owner, card, chat, 
   const debug = await readFile(join(f.dir, 'debug.log'), 'utf8');
   assert.ok(!debug.includes(refreshed.find(button => button.id === '1').token));
   const entries = debug.trim().split('\n').map(JSON.parse);
-  const saved = entries.find(row => row.stage === 'workspace-saved' && row.action === 'use');
+  const saved = entries.find(row => row.source === 'callback' && row.stage === 'workspace-saved' && row.action === 'use');
   const trace = entries.filter(row => row.traceId === saved.traceId);
   assert.deepEqual(trace.map(row => row.stage), ['callback-received', 'callback-accepted', 'workspace-save-start', 'workspace-saved', 'callback-response', 'card-send-start', 'card-send-result']);
   assert.equal(trace[3].workspaceId, '1');
@@ -2755,6 +2755,132 @@ function assertDisabledWorkspaceButtons(f, entityId, sequences = [2, 3]) {
   assert.deepEqual(updates.map(update => update.sequence), sequences);
   assert.deepEqual(cardButtonElements(updates.at(-1).card).map(button => button.disabled), [true, true]);
 }
+
+test('/use replies with the Enter confirmation card and supports both follow-up actions', async t => {
+  const initialState = { chats: { chat: { workspaceId: 'empty' } } };
+  const options = { state: initialState, config: { enableFeishuCard: true } };
+  const reference = await setup(t, options);
+  const entered = await confirmWorkspace(reference, 'w');
+  const enteredCard = cardKitUpdates(reference, entered.entityId).at(-1).card;
+  const withoutTokens = card => JSON.parse(JSON.stringify(card, (key, value) => key === 'token' ? undefined : value));
+
+  for (const [target, action] of [['2', 'reselect'], ['Workspace', 'workspace-sessions']]) {
+    await t.test(action, async t => {
+      const f = await setup(t, options);
+      if (action === 'workspace-sessions') questionSessions(f);
+      f.sessions.push({ sessionId: 'outside', title: 'Outside the workspace', cwd: '/empty' });
+      if (target === '2') await f.bridge.receive(message('listed-workspaces', '/workspaces'));
+
+      await f.bridge.receive(message('use-command', `/use ${target}`));
+      await f.bridge.idle();
+      const { event, entityId, card, buttons } = cardKitMenu(f, 'use-command');
+      assert.deepEqual(f.texts('use-command'), []);
+      assert.deepEqual(cardKitUpdates(f, entityId), []);
+      assert.deepEqual(buttons.map(button => button.action), ['reselect', 'workspace-sessions']);
+      assert.deepEqual(cardButtonElements(card).map(button => button.text.content), ['重新选择', '会话管理']);
+      assert.notEqual(buttons[0].token, entered.reselect.token);
+      assert.deepEqual(withoutTokens(card), withoutTokens(enteredCard));
+      const chat = (await f.readState()).chats.chat;
+      assert.equal(chat.workspaceId, 'w');
+      assert.equal(chat.sessionId, action === 'reselect' ? 's' : undefined);
+
+      const value = buttons.find(button => button.action === action);
+      assert.equal((await f.bridge.onAction({ ...event, value })).toast.type, 'info');
+      await f.bridge.idle();
+      const list = cardKitMenu(f, event.messageId);
+      assert.notEqual(list.entityId, entityId);
+      if (action === 'reselect') {
+        assert.match(JSON.stringify(list.card), /选择工作区.*当前工作区.*Workspace/);
+      } else {
+        assert.match(JSON.stringify(list.card), /选择会话.*当前工作区.*Workspace/);
+        assert.deepEqual(list.buttons.filter(button => button.action === 'switch').map(button => button.id), ['s', 't']);
+      }
+      assertDisabledWorkspaceButtons(f, entityId, [2]);
+      assert.equal((await f.bridge.onAction({ ...event, value })).toast.type, 'success');
+      assert.equal(f.replies(event.messageId, 'interactive').length, 1);
+    });
+  }
+});
+
+test('/use replies with the existing error for an unknown workspace when cards are enabled', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('unknown-workspace', '/use missing'));
+  assert.deepEqual(f.texts('unknown-workspace'), ['没有这个工作区。先发送 /workspaces。']);
+  assert.equal(f.replies('unknown-workspace', 'interactive').length, 0);
+  assert.equal(f.calls.some(call => call.kind === 'card'), false);
+  const chat = (await f.readState()).chats.chat;
+  assert.equal(chat.workspaceId, 'w');
+  assert.equal(chat.sessionId, 's');
+});
+
+test('/use preserves the text result when confirmation cards are disabled or delivery fails', async t => {
+  for (const failure of ['disabled', 'create', 'reply']) {
+    await t.test(failure, async t => {
+      const f = await setup(t, { config: { enableFeishuCard: failure !== 'disabled' } });
+      if (failure === 'create') f.hooks.card = () => ({ code: 722 });
+      if (failure === 'reply') {
+        f.hooks.reply = request => request.data.msg_type === 'interactive'
+          ? { code: 722 }
+          : ok({ message_id: `reply-${f.calls.length}` });
+      }
+      await f.bridge.receive(message('use-text', '/use Empty'));
+      assert.deepEqual(f.texts('use-text'), ['已使用工作区 Empty。\n这个范围内没有可继续的会话。']);
+      assert.equal(f.calls.filter(call => call.kind === 'card').length, failure === 'disabled' ? 0 : 1);
+      assert.equal(f.replies('use-text', 'interactive').length, failure === 'reply' ? 1 : 0);
+      const chat = (await f.readState()).chats.chat;
+      assert.equal(chat.workspaceId, 'empty');
+      assert.equal(chat.sessionId, undefined);
+    });
+  }
+});
+
+test('/use does not send a late text fallback through a replacement connection', async t => {
+  const config = { appId: 'test-app', appSecret: 'first-secret', allowOpenIds: 'owner', enableFeishuCard: true };
+  let connections = 0;
+  const f = await setup(t, {
+    start: false,
+    makeExtras: ({ connection: _unused, ...extras }) => ({
+      ...extras,
+      readConfig: () => config,
+      async connectFeishu() { connections++; return f.newConnection(); },
+    }),
+  });
+  await f.bridge.start();
+  const pendingReply = f.gate();
+  f.hooks.reply = async request => {
+    if (request.data.msg_type === 'interactive') {
+      await pendingReply.wait();
+      return { code: 722 };
+    }
+    return ok();
+  };
+  const command = f.bridge.receive(message('use-before-reconnect', '/use Empty'));
+  await pendingReply.entered;
+  config.appSecret = 'second-secret';
+  await f.bridge.reconfigure();
+  assert.equal(connections, 2);
+  pendingReply.release();
+  await command;
+  assert.equal(f.replies('use-before-reconnect', 'interactive').length, 1);
+  assert.deepEqual(f.texts('use-before-reconnect'), []);
+});
+
+test('/use skips confirmation delivery when shutdown interrupts session listing', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const listing = f.gate();
+  f.services.sessionController.list = async () => {
+    await listing.wait();
+    return { items: f.sessions };
+  };
+  const command = f.bridge.receive(message('use-before-stop', '/use Empty'));
+  await listing.entered;
+  const stop = f.bridge.stop();
+  listing.release();
+  await Promise.all([command, stop]);
+  assert.equal(f.calls.some(call => call.kind === 'card'), false);
+  assert.equal(f.replies('use-before-stop', 'interactive').length, 0);
+  assert.deepEqual(f.texts('use-before-stop'), []);
+});
 
 test('workspace reselect replies with a fresh CardKit list and consumes the confirmation', async t => {
   const f = await setup(t, { config: { enableFeishuCard: true } });
