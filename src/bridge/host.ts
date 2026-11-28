@@ -64,6 +64,7 @@ interface HostServiceMethods {
     create(request: { workspaceId?: string; cwd?: string }): Promise<{ sessionId?: string; agent?: Agent }>
     list(request: Record<string, never>, signal: AbortSignal): Promise<{ items: SessionListItem[] } | SessionListItem[] | undefined>
     prompt(request: { sessionId: string; requestId: string; content: PromptPart[]; mode: 'queue'; clientTimeZone: string }, signal: AbortSignal): Promise<unknown>
+    state(request: { sessionId: string }, signal: AbortSignal): Promise<{ pendingInput: readonly string[] }>
   }
   agents: { get(sessionId: string): Agent | undefined }
   fileUploads: {

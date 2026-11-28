@@ -27,6 +27,7 @@ type Im = {
 export interface FeishuClient {
   im: { v1: Im } | Im
   cardkit: { v1: { card: Pick<SdkCard, 'create' | 'update' | 'batchUpdate'> } }
+  request?: LarkClient['request']
 }
 
 export interface FeishuConnectionStatus {
@@ -330,9 +331,13 @@ function assertDelivery(client: FeishuClient, options?: DeliveryOptions) {
   if (options?.isActive && !options.isActive()) throw new Error('DELIVERY_REVOKED')
 }
 
+function assertOpenId(openId: string) {
+  if (!/^ou_[A-Za-z0-9]+$/.test(openId)) throw permanentError('INVALID_OPEN_ID', 'INVALID_OPEN_ID')
+}
+
 async function sendInteractiveCard(client: FeishuClient, receiverType: 'open_id' | 'chat_id', receiverId: string, card: unknown, uuid: string, operation: string) {
   assertActive(client)
-  if (receiverType === 'open_id' && !/^ou_[A-Za-z0-9]+$/.test(receiverId)) throw new Error('INVALID_OPEN_ID')
+  if (receiverType === 'open_id') assertOpenId(receiverId)
   return checkResponse(await im(client).message.create({
     params: { receive_id_type: receiverType },
     data: { receive_id: receiverId, msg_type: 'interactive', content: JSON.stringify(validateElementIds(card)), uuid },
@@ -349,6 +354,27 @@ export function sendQuestionPrivate(client: FeishuClient, openId: string, card: 
 
 export function sendQuestionCard(client: FeishuClient, chatId: string, card: unknown, uuid: string = randomUUID()) {
   return sendInteractiveCard(client, 'chat_id', chatId, card, uuid, '发送待答卡片')
+}
+
+export interface ApprovalNoticeRequest {
+  uuid: string
+  signal: AbortSignal
+}
+
+/** Send a short approval notice privately to the original request sender. */
+export async function sendApprovalNotice(client: FeishuClient, openId: string, text: string, options?: ApprovalNoticeRequest) {
+  assertActive(client)
+  assertOpenId(openId)
+  options?.signal.throwIfAborted()
+  const request = {
+    params: { receive_id_type: 'open_id' },
+    data: { receive_id: openId, msg_type: 'text', content: JSON.stringify({ text }), uuid: options?.uuid ?? randomUUID() },
+  } as const
+  // The generated message.create wrapper discards AbortSignal. Client.request forwards it to Axios.
+  const response = client.request
+    ? await client.request<Awaited<ReturnType<SdkIm['message']['create']>>>({ method: 'POST', url: 'open-apis/im/v1/messages', ...request, signal: options?.signal })
+    : await im(client).message.create(request)
+  return checkResponse(response, '发送审批通知')
 }
 
 export async function sendTextToChat(client: FeishuClient, chatId: string, text: unknown) {

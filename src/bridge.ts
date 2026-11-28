@@ -9,6 +9,7 @@ import { appendFile, mkdir, readFile, writeFile, rename, stat }  from 'node:fs/p
 import { createRequire } from 'node:module'
 import { homedir, hostname } from 'node:os'
 import { dirname, join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import {
   closeCard,
   stopSending,
@@ -27,6 +28,7 @@ import {
   replyNavigation,
   refreshNavigation,
   getConnectionStatus,
+  sendApprovalNotice,
   sendStartupPrivate,
   sendQuestionCard,
   sendQuestionPrivate,
@@ -44,6 +46,7 @@ import { createReactionStates } from './reaction-state.js'
 import { progressVisibleLimit } from './transport/cards.js'
 import { captureReplyFooter, latestReplyUsage } from './reply-footer.js'
 import { createStartupNotification } from './startup-notification.js'
+import { runApprovalNotification, waitForApprovalPending } from './approval-notification.js'
 import { createQuestionHub } from './questions/question-hub.js'
 import type { QuestionAgent, QuestionAnswer, QuestionRequest, QuestionRoute } from './questions/types.js'
 
@@ -186,6 +189,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   const knownRequests = new Map<string, string>()
   const endedTurns = new Set<string>()
   const turns = new Map<string, number>()
+  const approvalNotices = new Map<string, Map<string, AbortController>>()
+  const approvalGoals = new WeakMap<PendingItem, { goalId: string; claimedTurn?: number }>()
   const tasks = new Set<Promise<unknown>>()
   const reactionStates = createReactionStates({
     add: async (messageId, emoji) => {
@@ -266,9 +271,15 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     onEvent,
     onClaimed(agent: unknown, message: unknown, turn: unknown) {
       if (stopped) return
-      const requestId = stringValue(record(record(message)?.source)?.rpcId)
+      const sessionId = sessionIdOf(agent)
+      if (!sessionId || typeof turn !== 'number' || !Number.isInteger(turn)) return
+      const source = record(record(message)?.source)
+      const requestId = stringValue(source?.rpcId)
       const item = requestId === undefined ? undefined : pending.get(requestId)
-      if (item && item.sessionId === sessionIdOf(agent) && typeof turn === 'number' && Number.isInteger(turn)) claimOrigin(item, turn)
+      if (item?.sessionId === sessionId) claimOrigin(item, turn)
+      const origin = activeOrigins.get(sessionId)
+      const goal = origin && approvalGoals.get(origin)
+      if (goal && source?.kind === 'goal' && source.goalId === goal.goalId) goal.claimedTurn = turn
     },
     onAction: handleAction,
     diagnostics: () => ({ ...diagnostic, configured: Boolean(liveConfig().appId && liveConfig().appSecret), credentialsVerified: false, connection: getConnectionStatus(connection).state || 'unknown', online: getConnectionStatus(connection).online === true, pending: pending.size, retainedResults: outbox.size }),
@@ -354,6 +365,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       return
     }
     if (connection) {
+      for (const sessionId of approvalNotices.keys()) cancelApprovalNotices(sessionId)
       stopSending(connection.client)
       for (const item of pending.values()) { if (item.card?.timer) clearTimeout(item.card.timer); item.card = undefined }
       await connection.stop().catch(() => {})
@@ -382,6 +394,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function stop() {
     stopped = true
+    for (const sessionId of approvalNotices.keys()) cancelApprovalNotices(sessionId)
     startupNotice.stop()
     questions.stop()
     footerLifecycle.abort()
@@ -794,6 +807,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   function revokeOrigin(sessionId: string) {
+    cancelApprovalNotices(sessionId)
     generations.set(sessionId, (generations.get(sessionId) ?? 0) + 1)
     const origin = activeOrigins.get(sessionId)
     if (origin) reactionStates.clear(origin.messageId, true)
@@ -869,12 +883,74 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     for (const item of ownedFor(sessionId, numberValue(frame.turn))) beginOwned(item)
   }
 
+  function approvalOwner(sessionId: string): PendingItem | undefined {
+    const origin = activeOrigins.get(sessionId)
+    const turn = turns.get(sessionId)
+    const key = `${sessionId}:${turn}`
+    const owner = live.get(key)
+    if (!origin || !owner || origin.muted || owner.muted || contaminated.has(key) || owner.originRequestId !== origin.requestId) return
+    if (pending.get(origin.requestId) === owner || approvalGoals.get(origin)?.claimedTurn === turn) return origin
+  }
+
+  function cancelApprovalNotices(sessionId: string) {
+    for (const controller of approvalNotices.get(sessionId)?.values() ?? []) controller.abort()
+    approvalNotices.delete(sessionId)
+  }
+
+  function observeApproval(sessionId: string, type: 'approval/asked' | 'approval/decided', data: Record<string, unknown> | undefined) {
+    const id = stringValue(data?.id)
+    if (!id) return
+    const existing = approvalNotices.get(sessionId)
+    if (type === 'approval/decided') {
+      existing?.get(id)?.abort()
+      return
+    }
+    const conn = connection
+    const owner = approvalOwner(sessionId)
+    const sessionState = hostService(host, 'sessionController', 'state')
+    if (!conn || !owner || !sessionState || existing?.has(id)) return
+    const notices = existing ?? new Map<string, AbortController>()
+    const controller = new AbortController()
+    const { signal } = controller
+    notices.set(id, controller)
+    if (!existing) approvalNotices.set(sessionId, notices)
+    const turn = turns.get(sessionId)
+    const isEligible = () => !stopped && connection === conn && turns.get(sessionId) === turn &&
+      approvalOwner(sessionId) === owner && splitIds(liveConfig().allowOpenIds).includes(owner.openId)
+    const isPending = async (probeSignal: AbortSignal) => {
+      const state = await sessionState.state({ sessionId }, probeSignal)
+      return state.pendingInput.includes('approval')
+    }
+    const sessionLabel = /^[A-Za-z0-9-]{1,128}$/.test(sessionId) ? `（${sessionId.slice(-12)}）` : ''
+    const text = `DSH 会话${sessionLabel}有待处理的权限审批，请打开对应会话查看。`
+    // The audit event precedes the approval route. Wait for the Host to report pending input.
+    background(setImmediate().then(async () => {
+      if (signal.aborted || !isEligible() || !await waitForApprovalPending(isPending, signal)) return
+      try {
+        await runApprovalNotification({
+          uuid: randomUUID(), signal, isEligible,
+          send: async request => {
+            if (await isPending(request.signal) && !request.signal.aborted && isEligible()) {
+              await sendApprovalNotice(conn.client, owner.openId, text, request)
+            }
+          },
+        })
+      } catch {
+        log.info('飞书审批通知发送失败: APPROVAL_NOTIFICATION_FAILED')
+      }
+    }))
+  }
+
   function onEvent(session: unknown, incoming: unknown) {
     if (stopped || !connection) return
     const sessionId = stringValue(record(session)?.id)
     const event = record(incoming)
     if (sessionId === undefined || !event) return
     const data = record(event.data)
+    if (event.type === 'approval/asked' || event.type === 'approval/decided') {
+      observeApproval(sessionId, event.type, data)
+      return
+    }
     const turn = numberValue(data?.turn)
     if (event.type === 'turn/start') {
       if (turn !== undefined) turns.set(sessionId, turn)
@@ -884,7 +960,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       const origin = activeOrigins.get(sessionId)
       const goalId = stringValue(record(data?.goal)?.id)
       const operation = data?.operation
-      if (origin && (operation === 'create' || operation === 'resume')) origin.goalId = goalId
+      if (origin && (operation === 'create' || operation === 'resume')) {
+        origin.goalId = goalId
+        if (goalId && approvalOwner(sessionId) === origin) approvalGoals.set(origin, { goalId })
+      }
       if (origin?.goalId && origin.goalId === goalId) {
         origin.taskCompleted = operation === 'complete'
         const current = live.get(`${sessionId}:${turns.get(sessionId)}`)
@@ -955,7 +1034,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const held = live.get(key)
     if (held && !owners.includes(held)) owners.push(held)
     live.delete(key)
-    if (turns.get(sessionId) === turn) turns.delete(sessionId)
+    if (turns.get(sessionId) === turn) {
+      cancelApprovalNotices(sessionId)
+      turns.delete(sessionId)
+    }
     for (const item of owners) {
       pending.delete(item.originRequestId)
       item.finished = true

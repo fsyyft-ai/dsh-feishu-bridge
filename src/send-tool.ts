@@ -18,14 +18,7 @@ export interface SendToolBridge {
 
 interface SendAgent {
   session?: { id?: unknown }
-  ctx?: {
-    workingDirectory?: { ensure?(agent: SendAgent, signal: AbortSignal): unknown }
-    fs?: {
-      resolve(path: string, options: { cwd: unknown; signal: AbortSignal }): unknown
-      stat(target: unknown, signal: AbortSignal): unknown
-      readBytes(target: unknown, signal: AbortSignal, maxBytes: number): unknown
-    }
-  }
+  ctx?: object
 }
 
 interface SendExecution {
@@ -110,7 +103,7 @@ function boundedResult(value: unknown): BoundedResult {
 
 interface OriginStatus { available?: unknown; originToken?: unknown }
 
-function definition(bridge: SendToolBridge) {
+function definition(ctx: SendToolContext<unknown>, bridge: SendToolBridge) {
   return {
     name: 'feishu_send',
     description: 'Send a message, file, or image to the active Feishu conversation associated with this session, or inspect delivery status and retry a delivery. Send or retry only when the user explicitly authorized that message or file. Returns bounded delivery receipts; unavailable when this session has no active Feishu origin.',
@@ -120,7 +113,7 @@ function definition(bridge: SendToolBridge) {
         action: { type: 'string', enum: [...ACTIONS] },
         text: { type: 'string', description: 'Required for message; up to 1 MiB of UTF-8 text.' },
         file_path: { type: 'string', description: 'Required for file/image. Path relative to the session working directory or an absolute path allowed by its filesystem. Files: maximum 20 MiB. Images: maximum 10 MB (10,000,000 bytes), with PNG, JPEG, WebP, GIF magic.' },
-        deliveryId: { type: 'string', description: 'Required for retry; optional for status to inspect one delivery. For new sends, optional idempotency key (otherwise the tool call id is used).' },
+        deliveryId: { type: 'string', description: 'Use the returned delivery receipt ID for retry or to inspect one delivery with status. For a new send, set deliveryId to deduplicate the send or omit it to use the tool call ID.' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -150,21 +143,21 @@ function definition(bridge: SendToolBridge) {
         const route = await bridge.nativeSendStatus(sessionId, {}, signal) as OriginStatus | null | undefined
         checkSignal(signal)
         if (!route?.available || typeof route.originToken !== 'string' || !route.originToken) fail('NO_ACTIVE_FEISHU_ORIGIN')
-        const scoped = agent.ctx
-        if (!scoped.fs || !scoped.workingDirectory?.ensure) fail('SCOPED_FILESYSTEM_REQUIRED')
-        const cwd = await scoped.workingDirectory.ensure(agent, signal)
+        const { fs, workingDirectory } = ctx
+        if (!fs || !workingDirectory?.ensure) fail('SCOPED_FILESYSTEM_REQUIRED')
+        const cwd = await workingDirectory.ensure(agent, signal)
         checkSignal(signal)
         const path = args.file_path!
-        const target = await scoped.fs.resolve(path, { cwd, signal })
+        const target = await fs.resolve(path, { cwd, signal })
         checkSignal(signal)
-        const info = await scoped.fs.stat(target, signal) as { type?: unknown; size?: number } | null | undefined
+        const info = await fs.stat(target, signal) as { type?: unknown; size?: number } | null | undefined
         checkSignal(signal)
         if (info?.type !== 'file') fail('FILE_NOT_REGULAR')
         if (info.size !== undefined && (!Number.isFinite(info.size) || info.size < 0 || info.size > maxBytes)) fail('FILE_SIZE_INVALID')
         const beforeRead = await bridge.nativeSendStatus(sessionId, {}, signal) as OriginStatus | null | undefined
         checkSignal(signal)
         if (!beforeRead?.available || beforeRead.originToken !== route.originToken) fail('DELIVERY_REVOKED')
-        const bytes = await scoped.fs.readBytes(target, signal, maxBytes)
+        const bytes = await fs.readBytes(target, signal, maxBytes)
         checkSignal(signal)
         if (!(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > maxBytes) fail('FILE_SIZE_INVALID')
         if (args.action === 'image' && !isImage(bytes)) fail('IMAGE_FORMAT_INVALID')
@@ -186,9 +179,15 @@ function definition(bridge: SendToolBridge) {
 export type FeishuSendToolDefinition = ReturnType<typeof definition>
 export interface SendToolContext<Result = () => void> {
   tools: { register(definition: FeishuSendToolDefinition): Result }
+  workingDirectory?: { ensure?(agent: SendAgent, signal: AbortSignal): unknown }
+  fs?: {
+    resolve(path: string, options: { cwd: unknown; signal: AbortSignal }): unknown
+    stat(target: unknown, signal: AbortSignal): unknown
+    readBytes(target: unknown, signal: AbortSignal, maxBytes: number): unknown
+  }
 }
 
 // DSH accepts a raw JSON Schema. Omit isConcurrencySafe to keep sends exclusive.
 export function registerSendTool<Result>(ctx: SendToolContext<Result>, bridge: SendToolBridge): Result {
-  return ctx.tools.register(definition(bridge))
+  return ctx.tools.register(definition(ctx, bridge))
 }

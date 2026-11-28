@@ -83,6 +83,7 @@ async function setup(t, {
     },
     workspaceRegistry: { list: () => workspaces },
     sessionController: {
+      state: async request => hooks.sessionState?.(request) ?? { pendingInput: ['approval'] },
       list: async () => ({ items: sessions }),
       prompt: async (request, signal) => {
         prompts.push(request);
@@ -161,6 +162,210 @@ const ask = (agent, callId) => ({ agent, wait: { callId }, questions: [
   { id: 'q', question: '确认执行？', options: [{ label: '确认' }] },
 ] });
 const questionAnswer = { answers: [{ id: 'q', selected: ['确认'] }] };
+
+const approverOpenId = 'ou_owner';
+const approvalAsk = { id: 'approval-1', toolName: 'edit', callId: 'call-1', reason: 'secret command and private path' };
+const approvalNotices = f => f.calls.filter(({ kind, request }) => kind === 'createMessage' && request.data.msg_type === 'text');
+
+async function startApprovalTurn(f) {
+  await f.bridge.receive(message('origin', '修改文件', { openId: approverOpenId, chatType: 'group' }));
+  f.claim(0, 1);
+  f.emit('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'edit', arguments: { file_path: '/private/secret' } });
+}
+
+test('approval notice privately alerts the live Feishu origin once without sending audit details', async t => {
+  const f = await setup(t, { config: { allowOpenIds: `${approverOpenId},ou_other` } });
+  await startApprovalTurn(f);
+  assert.equal(f.emit('approval/asked', approvalAsk), undefined);
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  const [notice] = approvalNotices(f);
+  assert.equal(approvalNotices(f).length, 1);
+  assert.deepEqual(notice.request.params, { receive_id_type: 'open_id' });
+  assert.equal(notice.request.data.receive_id, approverOpenId);
+  const { text } = JSON.parse(notice.request.data.content);
+  assert.match(text, /DSH.*会话.*权限审批/);
+  assert.doesNotMatch(text, /edit|secret|private|call-1|approval-1/);
+  assert.equal(f.replies('origin').length, 0);
+  f.emit('approval/decided', { id: approvalAsk.id, outcome: 'allowed-once' });
+  f.emit('approval/asked', approvalAsk);
+  f.answer(1);
+  await f.end(1);
+  assert.equal(approvalNotices(f).length, 1);
+  assert.match(f.texts('origin')[0], /RESULT/);
+});
+
+test('approval notices skip unowned, historical, settled and revoked turns', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  f.emit('approval/asked', approvalAsk);
+  await startApprovalTurn(f);
+  f.emit('approval/asked', {});
+  const controller = f.services.sessionController;
+  const sessionState = controller.state;
+  delete controller.state;
+  f.emit('approval/asked', { ...approvalAsk, id: 'unsupported-host' });
+  controller.state = sessionState;
+  const checked = Promise.withResolvers();
+  f.hooks.sessionState = () => { checked.resolve(); return { pendingInput: ['question'] }; };
+  f.emit('approval/asked', { ...approvalAsk, id: 'fast' });
+  await checked.promise;
+  f.emit('approval/decided', { id: 'fast', outcome: 'unavailable' });
+  delete f.hooks.sessionState;
+  f.emit('approval/decided', { id: 'unobserved', outcome: 'unavailable' });
+  f.emit('approval/asked', { ...approvalAsk, id: 'unowned' }, 'other-session');
+  await f.bridge.idle();
+  f.emit('approval/asked', { ...approvalAsk, id: 'revoked' });
+  f.config.allowOpenIds = 'ou_other';
+  await f.bridge.idle();
+  f.config.allowOpenIds = approverOpenId;
+  await f.end(1);
+  f.emit('approval/asked', approvalAsk);
+  f.emit('turn/start', { turn: 2 });
+  f.emit('approval/asked', { ...approvalAsk, id: 'web-turn' });
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 0);
+});
+
+test('approval notices follow the claimed continuation of the originating Feishu goal only', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  goal(f, 'create', 'owned-goal');
+  await f.end(1);
+  const claimGoal = (turn, goalId) => {
+    const input = { source: { kind: 'goal', goalId } };
+    f.emit('agent/inbox/spliced', { inserted: [input] });
+    f.emit('turn/start', { turn });
+    f.bridge.onClaimed(f.agent, input, turn);
+    f.emit('tool/call', { turn, step: 1, callId: 'call-1', name: 'edit' });
+  };
+  claimGoal(2, 'different-goal');
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 0);
+  await f.end(2);
+  claimGoal(3, 'owned-goal');
+  f.emit('approval/asked', { ...approvalAsk, id: 'owned-approval' });
+  await f.bridge.idle();
+  assert.deepEqual(approvalNotices(f).map(({ request }) => request.data.receive_id), [approverOpenId]);
+});
+
+test('stopping the bridge cancels an in-flight approval notice', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  const gate = f.gate();
+  f.hooks.createMessage = request => gate.wait(request);
+  f.emit('approval/asked', approvalAsk);
+  await gate.entered;
+  const stop = f.bridge.stop();
+  const stopped = await Promise.race([stop.then(() => true), new Promise(resolve => setTimeout(resolve, 150, false))]);
+  gate.release();
+  await stop;
+  assert.equal(stopped, true);
+});
+
+test('approval notices omit tool labels and unsafe session IDs', async t => {
+  const sessionId = 'unsafe/session';
+  const f = await setup(t, {
+    state: { chats: { chat: { workspaceId: 'w', sessionId } } },
+    config: { allowOpenIds: approverOpenId },
+  });
+  await startApprovalTurn(f);
+  f.emit('approval/asked', { ...approvalAsk, toolName: 'secret/path' }, sessionId);
+  f.emit('approval/asked', { id: 'second-approval' }, sessionId);
+  await f.bridge.idle();
+  const notices = approvalNotices(f);
+  assert.equal(notices.length, 2);
+  for (const { request } of notices) {
+    const { text } = JSON.parse(request.data.content);
+    assert.match(text, /^DSH 会话有待处理的权限审批/);
+    assert.doesNotMatch(text, /secret|unsafe|session/);
+  }
+});
+
+test('approval decisions and final replies proceed while a failed private delivery is in flight', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  const gate = f.gate();
+  f.hooks.createMessage = async request => {
+    await gate.wait(request);
+    throw new Error('transport detail must not appear in bridge logs');
+  };
+  assert.equal(f.emit('approval/asked', approvalAsk), undefined);
+  await gate.entered;
+  assert.equal(approvalNotices(f).length, 1);
+  const result = Promise.withResolvers();
+  f.hooks.reply = request => { result.resolve(request); return ok(); };
+  assert.equal(f.emit('approval/decided', { id: approvalAsk.id, outcome: 'allowed-once' }), undefined);
+  f.answer(1);
+  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  assert.match((await result.promise).data.content, /RESULT/);
+  gate.release();
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 1);
+  assert.ok(f.log.every(({ text }) => !text.includes('transport detail')));
+});
+
+test('approval notices retry transient failures with the same recipient and UUID', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  f.hooks.createMessage = () => {
+    if (approvalNotices(f).length === 1) throw Object.assign(new Error('private transport detail'), { status: 429 });
+    return ok();
+  };
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  const [first, second] = approvalNotices(f).map(({ request }) => request.data);
+  assert.ok(first.uuid);
+  assert.deepEqual(second, first);
+});
+
+test('approval notices cancel the retry when the approval is decided', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  const started = Promise.withResolvers();
+  f.hooks.createMessage = () => {
+    started.resolve();
+    throw Object.assign(new Error('temporarily unavailable'), { status: 503 });
+  };
+  f.emit('approval/asked', approvalAsk);
+  await started.promise;
+  await new Promise(setImmediate);
+  f.emit('approval/decided', { id: approvalAsk.id, outcome: 'allowed-once' });
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 1);
+});
+
+test('approval notices stop on a permanent failure and log only a safe code', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  f.hooks.createMessage = () => { throw new Error('private transport detail'); };
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 1);
+  assert.ok(f.log.some(({ text }) => text.includes('APPROVAL_NOTIFICATION_FAILED')));
+  assert.ok(f.log.every(({ text }) => !text.includes('private transport detail')));
+});
+
+test('approval notices recheck pending state and authorization after observing a pending approval', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  let probes = 0;
+  f.hooks.sessionState = () => ({ pendingInput: ++probes === 1 ? ['approval'] : [] });
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  assert.equal(probes, 2);
+  assert.equal(approvalNotices(f).length, 0);
+
+  probes = 0;
+  f.hooks.sessionState = () => {
+    if (++probes === 2) f.config.allowOpenIds = 'ou_other';
+    return { pendingInput: ['approval'] };
+  };
+  f.emit('approval/asked', { ...approvalAsk, id: 'withdrawn-during-probe' });
+  await f.bridge.idle();
+  assert.equal(probes, 2);
+  assert.equal(approvalNotices(f).length, 0);
+});
 
 function questionSessions(fixture) {
   const second = { session: { id: 't', cwd: '/other', header: { title: 'Second' } } };
@@ -1332,7 +1537,7 @@ test('bounds recent results and deduplication state when persisted history is al
 });
 
 test('connects with current config, restarts on credential change, and invalidates the previous card menu', async t => {
-  const credentials = { allowOpenIds: 'owner', enableFeishuCard: true };
+  const credentials = { allowOpenIds: 'owner,ou_owner', enableFeishuCard: true };
   const connections = [];
   const f = await setup(t, {
     start: false,
@@ -1372,11 +1577,15 @@ test('connects with current config, restarts on credential change, and invalidat
   assert.equal(f.calls.length, 0);
   await callbacks.onMessage(message('menu', '/workspace'));
   const { buttons, ...event } = menuEvent(f, 'menu');
-  await callbacks.onMessage(message('admitted'));
+  await callbacks.onMessage(message('admitted', 'hello', { openId: approverOpenId }));
   f.claim(0, 1);
   await f.bridge.idle();
   await f.bridge.reconfigure();
   assert.equal(connections.length, 1, 'same credentials leave the socket alone');
+  const approvalSend = f.gate();
+  f.hooks.createMessage = request => approvalSend.wait(request);
+  f.emit('approval/asked', approvalAsk);
+  await approvalSend.entered;
   const originalStop = connection.stop;
   connection.stop = async () => {
     await originalStop();
@@ -1393,6 +1602,9 @@ test('connects with current config, restarts on credential change, and invalidat
   assert.ok(!persisted.includes('first-secret'));
   assert.ok(!persisted.includes(credentials.appSecret));
   assert.equal(f.prompts.length, 1, 'reconnect must not resubmit in-flight work');
+  const drained = await Promise.race([f.bridge.idle().then(() => true), new Promise(resolve => setTimeout(resolve, 150, false))]);
+  approvalSend.release();
+  assert.equal(drained, true, 'credential rotation cancels an approval send from the previous connection');
 });
 
 test('stops a socket which completes after bridge shutdown', async t => {
