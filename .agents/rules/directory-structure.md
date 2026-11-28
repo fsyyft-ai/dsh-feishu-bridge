@@ -1,3 +1,9 @@
+<!--
+Copyright (c) 2027 fsyyft-ai
+Licensed under the MIT License. See the LICENSE file in the project root.
+SPDX-License-Identifier: MIT
+-->
+
 # 目录规则（写入指引）
 
 本文件仅在新增、修改或删除 Agent 相关文件时生效，常规读取时可忽略。

@@ -1,3 +1,9 @@
+<!--
+Copyright (c) 2027 fsyyft-ai
+Licensed under the MIT License. See the LICENSE file in the project root.
+SPDX-License-Identifier: MIT
+-->
+
 # 目录规则（详细版）
 
 本文件补充 `.agents/rules/directory-structure.md`，仅在需要目录细节时读取。以下展示稳定的目录职责，不维护完整文件清单或实时 Git 状态。

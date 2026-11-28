@@ -1,12 +1,20 @@
+# Copyright (c) 2027 fsyyft-ai
+# Licensed under the MIT License. See the LICENSE file in the project root.
+# SPDX-License-Identifier: MIT
+
 name: CI
 
 on:
   push:
+    # 所有分支推送均可发布预发布版。正式版由 vX.Y.Z 标签推送触发，打包前再校验版本是否一致。
     branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  # 拉取请求和手动运行只执行 CI 检查。
   pull_request:
   workflow_dispatch:
 
 permissions:
+  # GitHub 权限仅用于检出代码。npm 的发布凭据由发布步骤单独提供。
   contents: read
 
 jobs:
@@ -33,14 +41,17 @@ jobs:
         run: npm run typecheck
 
       - name: Test package
+        # 构建并在临时项目离线安装归档，检查入口、类型声明、Cordis patch 和导出资源。
         run: npm test
 
   publish:
     name: Publish to npm
     needs: check
-    if: github.event_name == 'push' && github.repository == 'fsyyft-ai/dsh-feishu-bridge'
+    # 仅处理源仓库中通过检查的推送，删除分支或标签时跳过发布。
+    if: github.event_name == 'push' && !github.event.deleted && github.repository == 'fsyyft-ai/dsh-feishu-bridge'
     runs-on: ubuntu-latest
     concurrency:
+      # 将版本分配、上传和元数据确认串行执行，避免并发任务分配同一个预发布序号。
       group: npm-publish
       queue: max
 
@@ -64,26 +75,32 @@ jobs:
         id: package
         shell: bash
         run: |
-          version=$(node .github/scripts/npm-version.mjs)
-          if [[ -z "$version" ]]; then
-            echo 'This run has already published its prerelease.'
+          # 版本脚本统一决定 npm 版本和 dist-tag。空输出表示已发布，无需生成归档。
+          release=$(node .github/scripts/npm-version.mjs)
+          if [[ -z "$release" ]]; then
+            echo 'This release is already published.'
             exit 0
           fi
+          read -r version tag <<< "$release"
 
-          tag=pre
-          if [[ "$GITHUB_REF" == refs/heads/develop ]]; then
-            tag=latest
+          # 仅更新 runner 工作区中的预发布版本。将运行 ID 写入包清单，供重跑时识别同一次发布。
+          if [[ "$tag" == pre ]]; then
+            npm version "$version" --no-git-tag-version --ignore-scripts
+            npm pkg set "githubActionsRunId=$GITHUB_RUN_ID"
           fi
-
-          npm version "$version" --allow-same-version --no-git-tag-version --ignore-scripts
           npm pack --pack-destination "$RUNNER_TEMP"
+          # npm 将 scoped 包名 @scope/name 转为归档文件名中的 scope-name。
           package_name=$(node -p 'require("./package.json").name.replace(/^@/, "").replace("/", "-")')
-          echo "tarball=$RUNNER_TEMP/$package_name-$version.tgz" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo "tarball=$RUNNER_TEMP/$package_name-$version.tgz"
+            echo "tag=$tag"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Publish package
         if: steps.package.outputs.tarball != ''
         env:
+          # 只在上传现成归档时注入发布凭据，并关闭 npm 生命周期脚本。
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           TARBALL: ${{ steps.package.outputs.tarball }}
           DIST_TAG: ${{ steps.package.outputs.tag }}
@@ -94,3 +111,11 @@ jobs:
             exit 1
           fi
           npm publish "$TARBALL" --access public --tag "$DIST_TAG" --ignore-scripts --registry https://registry.npmjs.org/
+
+      - name: Wait for published version metadata
+        # 上传成功后等待包级元数据可读，再释放发布队列，供下一次运行读取已分配的版本。
+        if: steps.package.outputs.version != ''
+        env:
+          PUBLISHED_VERSION: ${{ steps.package.outputs.version }}
+          DIST_TAG: ${{ steps.package.outputs.tag }}
+        run: node .github/scripts/npm-version.mjs --wait "$PUBLISHED_VERSION" "$DIST_TAG"
