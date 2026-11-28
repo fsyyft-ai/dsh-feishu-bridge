@@ -43,17 +43,20 @@ export interface StartupNotificationConfig {
 
 /** 通知卡片的纯文本元素。 */
 type PlainText = { tag: 'plain_text'; content: string }
+
+type StartupInfoRow = {
+  tag: 'column_set'; flex_mode: 'none'
+  columns: { tag: 'column'; width: 'weighted'; weight: number; elements: { tag: 'div'; text: PlainText }[] }[]
+}
+
 /** 启动通知使用的飞书消息卡片。 */
 export interface StartupCard {
   /** 卡片显示配置。 */
   config: { wide_screen_mode: boolean }
   /** 卡片标题。 */
   header: { template: 'green'; title: PlainText }
-  /** 进程信息表格，每行包含名称和取值两列。 */
-  elements: {
-    tag: 'column_set'; flex_mode: 'none'
-    columns: { tag: 'column'; width: 'weighted'; weight: number; elements: { tag: 'div'; text: PlainText }[] }[]
-  }[]
+  /** 双列进程信息，以及分隔线下方的备注。 */
+  elements: (StartupInfoRow | { tag: 'hr' } | { tag: 'note'; elements: { tag: 'lark_md'; content: string }[] })[]
 }
 
 /** 卡片展示所需的主机及进程信息。 */
@@ -266,7 +269,7 @@ export async function startupFacts(now = Date.now(), {
 export function startupCard(facts: StartupFacts, pluginStartedAt: number, version: string): StartupCard {
   const time = (value: number | undefined) => validTime(value) ? formatDisplayDateTime(value, 'Asia/Shanghai') : UNKNOWN
   const text = (content: string): PlainText => ({ tag: 'plain_text', content })
-  const cell = (content: string): StartupCard['elements'][number]['columns'][number] => ({
+  const cell = (content: string): StartupInfoRow['columns'][number] => ({
     tag: 'column', width: 'weighted', weight: 1, elements: [{ tag: 'div', text: text(content) }],
   })
   const rows = [
@@ -278,7 +281,14 @@ export function startupCard(facts: StartupFacts, pluginStartedAt: number, versio
   return {
     config: { wide_screen_mode: true },
     header: { template: 'green', title: text('DSH · 飞书桥已启动') },
-    elements: rows.map(([name, value]) => ({ tag: 'column_set', flex_mode: 'none', columns: [cell(name), cell(value)] })),
+    elements: [
+      ...rows.map(([name, value]): StartupInfoRow => ({ tag: 'column_set', flex_mode: 'none', columns: [cell(name), cell(value)] })),
+      { tag: 'hr' },
+      { tag: 'note', elements: [{
+        tag: 'lark_md',
+        content: '欢迎使用 @fsyyft-ai/dsh-feishu-bridge 飞书桥接插件，有需求或问题可到 [https://github.com/fsyyft-ai/dsh-feishu-bridge/issues](https://github.com/fsyyft-ai/dsh-feishu-bridge/issues) 反馈。',
+      }] },
+    ],
   }
 }
 

@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { formatDisplayDateTime } from './display-time.js'
+import { sessionDisplayPath, workspaceDisplayPath } from './display-path.js'
 
 export type NavigationKind = 'workspaces' | 'workspace-confirmation' | 'sessions' | 'session-confirmation' | 'replay' | 'help'
 
@@ -181,16 +182,6 @@ type CardElement = CardTextBlock | { tag: 'action'; actions: CardButton[] } | { 
 const plain = (content: string) => ({ tag: 'plain_text' as const, content })
 const div = (content: string, tag: CardText['tag'] = 'plain_text'): CardTextBlock => ({ tag: 'div', text: { tag, content } })
 const sessionStatus = (item: NavigationItem): string => item.status || '空闲'
-
-function workspaceDisplayPath(path: string): string {
-  const prefix = '/System/Volumes/Data/data'
-  return path === prefix || path.startsWith(`${prefix}/`) ? `/data${path.slice(prefix.length)}` : path
-}
-
-function sessionDisplayPath(path: string): string {
-  const prefix = '/System/Volumes/Data/data/document/development'
-  return path === prefix || path.startsWith(`${prefix}/`) ? `/development${path.slice(prefix.length)}` : workspaceDisplayPath(path)
-}
 
 function greyText(text: string): CardTextBlock {
   return div(text.split(/\r\n|[\r\n]/).map(line => `<font color="grey">${escapeMarkdown(line)}</font>`).join('\n'), 'lark_md')

@@ -39,6 +39,22 @@ test('uses only one model call with additive cache use and bounds scalar metadat
   assert.equal(formatReplyFooter({ ...latest, contextWindow: 100, cwd: '/cwd', hostname: 'host' }), 'actual-model · 40% · /cwd · host')
 })
 
+test('shortens footer cwd using the longest matching directory prefix', () => {
+  const data = '/System/Volumes/Data/data'
+  const development = `${data}/document/development`
+  const fields = { model: 'codex/gpt-6.2-sol', inputTokens: 591, contextWindow: 1000, hostname: 'mbp.ppno.net' }
+  for (const [cwd, displayed] of [
+    [`${development}/github.com/fsyyft-ai/dsh-feishu-bridge`, '/development/github.com/fsyyft-ai/dsh-feishu-bridge'],
+    [`${data}/archive`, '/data/archive'],
+    [`${development}-backup/repo`, '/data/document/development-backup/repo'],
+    [`${data}base/repo`, `${data}base/repo`],
+  ]) {
+    const normalized = normalizeFooterData({ ...fields, cwd })
+    assert.equal(formatReplyFooter(normalized), `codex/gpt-6.2-sol · 59.1% · ${displayed} · mbp.ppno.net`)
+    assert.equal(normalized.cwd, cwd)
+  }
+})
+
 test('captures session cwd, bounded model info, and hostname through contextual services', async () => {
   const seen = []
   const services = {

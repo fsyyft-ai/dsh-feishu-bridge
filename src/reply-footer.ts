@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { hostname } from 'node:os'
+import { sessionDisplayPath } from './display-path.js'
 
 export interface LatestReplyUsage {
   readonly model: string | null
@@ -138,5 +139,6 @@ export async function captureReplyFooter(ctx: unknown, { sessionId, latest, sign
 export function formatReplyFooter(data: unknown): string {
   const value = normalizeFooterData(data)
   const percent = value.contextPercent === null ? 'X' : `${value.contextPercent}%`
-  return [value.model ?? 'X', percent, value.cwd ?? 'X', value.hostname ?? 'X'].join(' · ')
+  const cwd = value.cwd === null ? 'X' : sessionDisplayPath(value.cwd)
+  return [value.model ?? 'X', percent, cwd, value.hostname ?? 'X'].join(' · ')
 }
