@@ -42,6 +42,21 @@ test('sends startup and private question cards by open_id and group question car
   }
 })
 
+test('startup, question and approval notifications shorten only their displayed text', async () => {
+  const { client, requests } = fakeTransport()
+  const root = '/System/Volumes/Data/data'
+  const original = `工作区 ${root}/document/development/team`
+  const notification = { body: { elements: [{ tag: 'markdown', content: original }] } }
+  await sendStartupPrivate(client, 'ou_person', notification, 'startup')
+  await sendQuestionPrivate(client, 'ou_person', notification, 'private')
+  await sendQuestionCard(client, 'oc_group', notification, 'group')
+  await sendApprovalNotice(client, 'ou_person', original, { uuid: 'approval', signal: new AbortController().signal })
+  assert.deepEqual(requests.map(({ data }) => data.uuid), ['startup', 'private', 'group', 'approval'])
+  assert.deepEqual(requests.slice(0, 3).map(({ data }) => JSON.parse(data.content).body.elements[0].content), Array(3).fill('工作区 /development/team'))
+  assert.equal(JSON.parse(requests[3].data.content).text, '工作区 /development/team')
+  assert.equal(notification.body.elements[0].content, original)
+})
+
 test('question helpers generate default UUIDs and reject stopped connections or invalid requests', async () => {
   const { client, requests } = fakeTransport()
   await sendQuestionPrivate(client, 'ou_person', card)

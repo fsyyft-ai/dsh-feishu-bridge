@@ -101,6 +101,23 @@ test('resumes partial Unicode text with provider idempotency and coalesces concu
   assert.doesNotMatch(JSON.stringify(f.snapshots), /secret|🚀|trusted-origin/)
 })
 
+test('native text projects before splitting and retains the caller fingerprint', async () => {
+  const f = fixture()
+  const root = '/System/Volumes/Data/data'
+  const first = 'x'.repeat(7980) + ' '
+  const text = `${first}${root}/repo`
+  const sent = await f.run({ ...message, text }, 'projected')
+  assert.equal(sent.totalParts, 1)
+  assert.equal(sent.bytes, Buffer.byteLength(text))
+  assert.equal(JSON.parse(f.replies[0].data.content).text, `${first}/data/repo`)
+  await assert.rejects(f.run({ ...message, text: `${first}/data/repo` }, 'projected'), { message: 'IDEMPOTENCY_CONFLICT' })
+
+  const urlPrefix = 'https://example.test/' + 'x'.repeat(7979)
+  const url = `${urlPrefix}${root}/repo`
+  await f.run({ ...message, text: url }, 'url')
+  assert.deepEqual(f.replies.slice(1).map(reply => JSON.parse(reply.data.content).text), [urlPrefix, `${root}/repo`])
+})
+
 test('snapshots file bytes, recognizes transport error classes, and handles origins changing mid-delivery', async () => {
   const f = fixture()
   const data = Uint8Array.of(10, 20, 30)

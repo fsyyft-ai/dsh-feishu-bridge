@@ -49,7 +49,7 @@ test('restore bridge bindings, queued inputs and retained deliveries from versio
           tools: [{ id: 'tool', name: 'read', status: 'completed', step: 1, description: 'Read data', input: 'input', cwd: 'work', result: 'data', exitCode: 0 }],
         }, card,
       },
-      { ...result, summary: { status: 'done' } },
+      { ...result, summary: { status: 'done' }, displayPathVersion: 1 },
       result,
     ],
     interrupted: [{ ...route, reason: 'accepted before restart' }],
@@ -71,6 +71,8 @@ test('restore bridge bindings, queued inputs and retained deliveries from versio
   assert.equal(restored.outbox[0].summary.tools[0].exitCode, 0);
   assert.equal(restored.outbox[1].summary.hostname, 'X');
   assert.equal(restored.outbox[1].summary.workspace, 'X');
+  assert.equal(restored.outbox[1].displayPathVersion, 1);
+  assert.equal(restored.outbox[2].displayPathVersion, undefined);
   assert.equal(restored.outbox[2].delivered, undefined);
   assert.equal(restored.interrupted[0].reason, 'accepted before restart');
   assert.deepEqual(restored.nativeDeliveries, { receipt: 'disk' });

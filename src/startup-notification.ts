@@ -10,6 +10,7 @@ import { hostname, uptime } from 'node:os'
 import { basename, dirname, resolve, win32 } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { formatDisplayDateTime } from './display-time.js'
+import { welcomeMarkdown } from './welcome-message.js'
 
 /** 同一收件人的发送冷却期。 */
 export const STARTUP_COOLDOWN_MS = 300_000
@@ -286,7 +287,7 @@ export function startupCard(facts: StartupFacts, pluginStartedAt: number, versio
       { tag: 'hr' },
       { tag: 'note', elements: [{
         tag: 'lark_md',
-        content: '欢迎使用 @fsyyft-ai/dsh-feishu-bridge 飞书桥接插件，有需求或问题可到 [https://github.com/fsyyft-ai/dsh-feishu-bridge/issues](https://github.com/fsyyft-ai/dsh-feishu-bridge/issues) 反馈。',
+        content: welcomeMarkdown,
       }] },
     ],
   }

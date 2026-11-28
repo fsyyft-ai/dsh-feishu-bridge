@@ -278,7 +278,7 @@ test('session cards shorten path prefixes in order and only at directory boundar
   assert.deepEqual(rows(session).map(row => left(row)[1].split('\n')[1]), cases.map(([, display]) => `<font color="grey">${display}</font>`))
   assert.deepEqual(items, snapshots)
   const workspace = navigationCard(nav.issue(event, 'workspaces', items))
-  assert.equal(left(rows(workspace)[0])[1], '<font color="grey">/data/document/development</font>')
+  assert.deepEqual(rows(workspace).map(row => left(row)[1]), cases.map(([, display]) => `<font color="grey">${display}</font>`))
 })
 
 test('empty cards and unavailable current selections keep their context without phantom rows', () => {

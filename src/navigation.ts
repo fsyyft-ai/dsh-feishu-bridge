@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { formatDisplayDateTime } from './display-time.js'
-import { sessionDisplayPath, workspaceDisplayPath } from './display-path.js'
+import { displayPath } from './display-path.js'
 
 export type NavigationKind = 'workspaces' | 'workspace-confirmation' | 'sessions' | 'session-confirmation' | 'replay' | 'help'
 
@@ -259,7 +259,7 @@ export function navigationCard(menu: NavigationMenu, current?: string | null, is
       if (item.status) details.push(`执行状态：${item.status}`)
     }
     const location = item.path || item.cwd
-    if (location) details.push(sessions ? sessionDisplayPath(location) : workspaceDisplayPath(location))
+    if (location) details.push(displayPath(location))
     let title = `**${index + 1}. ${escapeMarkdown(item.title)}**`
     if (selected) title = sessions ? `<font color="blue">当前会话</font>：${title}` : `${title} · <font color="blue">当前</font>`
     const columns: CardColumn[] = [{

@@ -207,6 +207,7 @@ function retainedResult(value: unknown): RetainedResult {
       return { content: attachmentParts(output.content ?? record(output.data)?.content) }
     }),
     sentAttachments: arrayValues(row.sentAttachments).map(requiredString), resultSent: row.resultSent === true,
+    displayPathVersion: row.displayPathVersion === 1 ? 1 : undefined,
     delivered: typeof row.delivered === 'boolean' ? row.delivered : undefined, failed: row.failed === true,
     config: reactionConfig(record(row.config)), summary: progress(row.summary), card: restoreCard(row.card), footerData: normalizeFooterData(row.footerData),
   }

@@ -66,6 +66,22 @@ test('closed and submitting cards remain readable without an answer form', () =>
   assert.match(review, /回答：未记录/)
 })
 
+test('question cards shorten visible paths before clipping and keep submitted labels intact', () => {
+  const path = '/System/Volumes/Data/data/document/development/example'
+  const option = 'a'.repeat(95) + ' ' + path
+  const item = {
+    ...record, state: 'answered', workspace: path, questions: [{ ...single, question: path, options: [{ label: option }] }],
+  }
+  const review = JSON.stringify(buildQuestionCard(item))
+  assert.match(review, /工作区：\/development\/example/)
+  assert.match(review, /1\. \/development\/example/)
+  assert.doesNotMatch(review, /部分内容因卡片长度限制已截断/)
+  const form = buildQuestionCard({ ...item, state: 'pending' }).body.elements.find(element => element.tag === 'form')
+  const choice = form.elements.find(element => element.tag === 'select_static').options[0]
+  assert.equal(choice.text.content, 'a'.repeat(95) + ' /de…')
+  assert.equal(parseQuestionForm(item.questions, { q0_choice: choice.value }).answers[0].selected[0], option)
+})
+
 test('large reviews and lists fit the message budget and identify truncation', () => {
   const huge = '🧪'.repeat(4_000)
   const bigQuestion = { id: 'huge', question: huge, detail: huge }
