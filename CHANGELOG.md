@@ -8,6 +8,21 @@ SPDX-License-Identifier: MIT
 
 本文件记录项目的主要变更，格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.4]
+
+### 新增
+
+- **在飞书跟进 DSH 会话的待答问题。** 与已绑定会话交互可自动关注，也可用会话卡或 `/watch` 手动关注。用「取关」或 `/unwatch` 取消后，需再次手动关注才会恢复通知。用 `/watching` 查看关注，用 `/pending` 查看待答。可直接在题卡作答并回顾结果，或切到提问会话后用 `/back` 返回。桌面与飞书同时作答时，以先被接受的答案为准。重启后，宿主仍允许作答的问题会在会话恢复时生成新卡。
+- **可选的群聊待答通知。** 私聊关注会将题卡发给关注者。群聊待答默认关闭，在插件设置中开启后，题卡发到原群，群成员可查看，只有关注者能操作。通过题卡切换会话会更新该群的共享绑定。 [配置与使用说明](README.md#启动通知与会话待答)
+- **桥接启动私聊通知。** 默认开启，可在插件设置中关闭。桥接连接启动约 30 秒后向允许名单中的用户发送启动卡，显示主机、已安装的插件版本、启动时间和 PID。支持在 Windows、macOS 和 Linux 上核验桌面主进程，无法核实的字段显示「未确认」。同一用户的成功通知在 5 分钟内跨重启去重。
+- **分类帮助卡。** `/help` 按工作区与会话、关注与待答、维护与恢复展示命令，可直接查看工作区、会话、状态、待答与关注列表。卡片关闭或发送失败时回复文字帮助。
+
+### 变更
+
+- **工作区和会话列表改用双列操作。** 工作区列表将当前工作区置顶。会话卡顶部先显示当前工作区和当前会话，再依次列出运行中、未运行的其他会话，各组按更新时间倒序。卡片与文字列表使用相同序号，可直接用于 `/use`、`/switch`、`/watch` 和 `/unwatch`。
+- **统一时间格式。** 飞书启动通知和会话列表使用北京时间，DSH 插件配置页的 Web 诊断使用 UTC，均显示为 `YYYY-MM-DD HH:mm:ss`。
+- **允许名单支持中文标点。** 配置多个 `open_id` 时，可使用中文逗号 `，` 和中文分号 `；` 分隔。
+
 ## [0.1.3]
 
 ### 新增
@@ -45,6 +60,8 @@ SPDX-License-Identifier: MIT
 
 - 首次发布可安装的 DSH Host 插件基础结构，提供图标和中英文元数据。
 
+[未发布]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.4...develop
+[0.1.4]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/9161cde...v0.1.1

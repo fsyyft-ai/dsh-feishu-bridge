@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 import { randomUUID } from 'node:crypto'
+import { formatDisplayDateTime } from './display-time.js'
 
-export type NavigationKind = 'workspaces' | 'sessions' | 'replay'
+export type NavigationKind = 'workspaces' | 'sessions' | 'replay' | 'help'
 
 export interface NavigationItem {
   id: string
@@ -34,7 +35,9 @@ export interface NavigationMenu<Item extends NavigationItem = NavigationItem> {
   expires: number
   cardId?: string
   workspaceId?: string
+  chatType?: 'p2p' | 'group'
   requestId?: string
+  fromHelp?: boolean
 }
 
 const pageSize = 6
@@ -75,12 +78,8 @@ export function createNavigation<Item extends NavigationItem = NavigationItem>({
   }
 }
 
-const shanghaiTime = new Intl.DateTimeFormat('en-GB', {
-  timeZone: 'Asia/Shanghai', year: '2-digit', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-})
-
-export function formatUpdatedAt(value: unknown): string {
+function parseUpdatedAt(value: unknown): number {
+  // The Date range also bounds the values accepted by Intl.DateTimeFormat.
   let milliseconds = NaN
   if (typeof value === 'number' || (typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value.trim()))) {
     const epoch = Number(value)
@@ -89,17 +88,31 @@ export function formatUpdatedAt(value: unknown): string {
     // Require ISO and an explicit zone on date-times.
     const iso = value.trim()
     const match = iso.match(/^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/)
-    if (!match) return '时间未知'
+    if (!match) return NaN
     const [, year, month, day] = match
     const calendar = new Date(`${year}-${month}-${day}T00:00:00Z`)
     if (!Number.isFinite(calendar.getTime()) || calendar.getUTCMonth() + 1 !== Number(month)
-      || calendar.getUTCDate() !== Number(day)) return '时间未知'
+      || calendar.getUTCDate() !== Number(day)) return NaN
     milliseconds = Date.parse(iso)
   }
-  const date = new Date(milliseconds)
-  if (!Number.isFinite(date.getTime())) return '时间未知'
-  const parts = Object.fromEntries(shanghaiTime.formatToParts(date).map(part => [part.type, part.value]))
-  return ['year', 'month', 'day', 'hour', 'minute', 'second'].map(key => parts[key]).join('')
+  return new Date(milliseconds).getTime()
+}
+
+export function formatUpdatedAt(value: unknown): string {
+  const milliseconds = parseUpdatedAt(value)
+  return Number.isFinite(milliseconds) ? formatDisplayDateTime(milliseconds, 'Asia/Shanghai') : '时间未知'
+}
+
+/** 卡片、文本列表和数字命令共用同一顺序。 */
+export function orderNavigationItems<Item extends NavigationItem>(kind: 'workspaces' | 'sessions', items: readonly Item[], current?: string | null): Item[] {
+  const currentRank = (item: Item) => Number(item.id === current)
+  if (kind === 'workspaces') return [...items].sort((a, b) => currentRank(b) - currentRank(a))
+
+  return items.map(item => {
+    const updatedAt = parseUpdatedAt(item.updatedAt)
+    return { item, current: currentRank(item), running: Number(item.status === '运行中'), updatedAt: Number.isNaN(updatedAt) ? -Infinity : updatedAt }
+  }).sort((a, b) => b.current - a.current || b.running - a.running || b.updatedAt - a.updatedAt || 0)
+    .map(({ item }) => item)
 }
 
 function escapeMarkdown(text: string): string {
@@ -107,49 +120,109 @@ function escapeMarkdown(text: string): string {
     .replace(/([\\`*_{}\[\]()#!|~])/g, '\\$1').replace(/[\r\n]+/g, ' ')
 }
 
-interface NavigationCardElement {
-  tag: string
-  text?: { tag: string; content: string }
-  actions?: unknown[]
-  elements?: { tag: string; content: string }[]
+interface NavigationCardContext {
+  workspaceTitle?: string
+  sessionTitle?: string
+  fromHelp?: boolean
 }
 
-export function navigationCard(menu: NavigationMenu, current?: string | null) {
-  const button = (text: string, action: string, extra: { id?: string; page?: number } = {}) => ({
-    tag: 'button', text: { tag: 'plain_text', content: text }, value: { token: menu.token, action, ...extra },
+type CardText = { tag: 'plain_text' | 'lark_md'; content: string }
+type CardButton = {
+  tag: 'button'
+  text: CardText
+  value: { token: string; action: string; id?: string; page?: number }
+  type?: 'primary'
+}
+type CardTextBlock = { tag: 'div'; text: CardText }
+type CardColumn = {
+  tag: 'column'
+  width: 'weighted' | 'auto'
+  weight?: number
+  vertical_align: 'center'
+  elements: (CardTextBlock | CardButton)[]
+}
+type CardElement = CardTextBlock | { tag: 'action'; actions: CardButton[] } | { tag: 'note'; elements: CardText[] }
+  | { tag: 'column_set'; flex_mode: 'none'; columns: CardColumn[]; background_style?: 'grey' }
+
+const plain = (content: string): CardText => ({ tag: 'plain_text', content })
+const div = (content: string, tag: CardText['tag'] = 'plain_text'): CardTextBlock => ({ tag: 'div', text: { tag, content } })
+const sessionStatus = (item: NavigationItem): string => item.status || '空闲'
+
+export function navigationCard(menu: NavigationMenu, current?: string | null, isWatching?: (id: string) => boolean, context: NavigationCardContext = {}) {
+  const button = (text: string, action: string, extra: { id?: string; page?: number } = {}): CardButton => ({
+    tag: 'button', text: plain(text), value: { token: menu.token, action, ...extra },
   })
   const workspaces = menu.kind === 'workspaces'
-  const currentLabel = workspaces ? '当前工作区' : '当前会话'
-  const selectedItem = menu.items.find(item => item.id === current)
-  const elements: NavigationCardElement[] = [{ tag: 'div', text: {
-    tag: 'lark_md', content: `<font color="blue">▶ ${currentLabel}</font>：**${escapeMarkdown(selectedItem?.title || current || '未选择')}**`,
-  } }]
-  for (const item of menu.items.slice(menu.page * pageSize, (menu.page + 1) * pageSize)) {
-    const selected = item.id === current
-    if (selected) elements.push({ tag: 'div', text: { tag: 'lark_md', content: `<font color="blue">▶ ${currentLabel}</font>` } })
-    const location = item.path || item.cwd || ''
-    const status = item.status ? ` · 执行状态：${item.status}` : ''
-    const count = item.sessionCount !== undefined ? ` · ${item.sessionCount} 个会话` : ''
-    const updated = menu.kind === 'sessions' ? ` · ${formatUpdatedAt(item.updatedAt)}` : ''
-    elements.push({ tag: 'div', text: { tag: 'plain_text', content: `${selected ? '▶ ' : ''}${item.title}\n${location}${status}${count}${updated}` } })
-    elements.push({ tag: 'action', actions: [{
-      ...button(selected ? '当前选择' : workspaces ? '进入' : '继续', workspaces ? 'use' : 'switch', { id: item.id }),
-      type: selected ? 'primary' : 'default',
-    }] })
+  const sessions = menu.kind === 'sessions'
+  const currentIndex = menu.items.findIndex(item => item.id === current)
+  const currentItem = menu.items[currentIndex]
+  const currentLine = (label: string, value?: string | null) => div(
+    `<font color="blue">${label}</font>：**${escapeMarkdown(value || '未选择')}**`, 'lark_md',
+  )
+  const elements: CardElement[] = []
+  if (workspaces || sessions) {
+    elements.push(currentLine('当前工作区', workspaces
+      ? currentItem?.title || context.workspaceTitle || current
+      : context.workspaceTitle || menu.workspaceId))
   }
-  if (!menu.items.length) elements.push({ tag: 'div', text: { tag: 'plain_text', content: '暂无可用项目。' } })
+  const row = (item: NavigationItem, index: number, selected: boolean): CardElement => {
+    const details = []
+    if (sessions) details.push(`${sessionStatus(item)} · ${formatUpdatedAt(item.updatedAt)}`)
+    else {
+      if (item.sessionCount !== undefined) details.push(`${item.sessionCount} 个会话`)
+      if (item.status) details.push(`执行状态：${item.status}`)
+    }
+    const location = item.path || item.cwd
+    if (location) details.push(location)
+    let title = `**${index + 1}. ${escapeMarkdown(item.title)}**`
+    if (selected) title = sessions ? `<font color="blue">当前会话</font>：${title}` : `${title} · <font color="blue">当前</font>`
+    const columns: CardColumn[] = [{
+      tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
+      elements: [div(title, 'lark_md')],
+    }]
+    if (details.length) columns[0].elements.push(div(details.join('\n')))
+    const actions: CardButton[] = []
+    if (!selected) actions.push({ ...button(workspaces ? '进入' : '切换', workspaces ? 'use' : 'switch', { id: item.id }), type: 'primary' })
+    if (sessions && isWatching) {
+      const watching = isWatching(item.id)
+      actions.push(button(watching ? '取关' : '关注', watching ? 'unwatch' : 'watch', { id: item.id }))
+    }
+    if (actions.length) columns.push({ tag: 'column', width: 'auto', vertical_align: 'center', elements: actions })
+    return { tag: 'column_set', flex_mode: 'none', columns, ...(selected ? { background_style: 'grey' } : {}) }
+  }
+
+  if (sessions && currentItem) elements.push(row(currentItem, currentIndex, true))
+  else if (!workspaces) elements.push(currentLine('当前会话', context.sessionTitle || current))
+
+  let previousStatus: string | undefined
+  const start = menu.page * pageSize
+  for (const [offset, item] of menu.items.slice(start, start + pageSize).entries()) {
+    const selected = start + offset === currentIndex
+    if (sessions) {
+      if (selected) continue
+      const status = sessionStatus(item)
+      if (status !== previousStatus) {
+        elements.push(div(`**${escapeMarkdown(status)}**`, 'lark_md'))
+        previousStatus = status
+      }
+    }
+    elements.push(row(item, start + offset, selected))
+  }
+  if (!menu.items.length) elements.push(div('暂无可用项目。'))
+
   const actions = []
+  const pages = Math.max(1, Math.ceil(menu.items.length / pageSize))
   if (menu.page > 0) actions.push(button('上一页', 'page', { page: menu.page - 1 }))
-  if ((menu.page + 1) * pageSize < menu.items.length) actions.push(button('下一页', 'page', { page: menu.page + 1 }))
+  if (menu.page + 1 < pages) actions.push(button('下一页', 'page', { page: menu.page + 1 }))
   actions.push(button('刷新', 'refresh'))
-  if (menu.kind === 'sessions') actions.push(button('新建会话', 'new'))
+  if (sessions) actions.push(button('新建会话', 'new'))
+  if (context.fromHelp) actions.push(button('返回帮助', 'help-back'))
   elements.push({ tag: 'action', actions })
-  elements.push({ tag: 'note', elements: [{
-    tag: 'plain_text', content: `第 ${menu.page + 1}/${Math.max(1, Math.ceil(menu.items.length / pageSize))} 页 · 菜单仅限发起者，10 分钟有效 · /workspace /sessions /switch /new`,
-  }] })
+  const commands = workspaces ? '/use <序号>' : '/switch <序号> · /watch <序号> · /unwatch <序号>'
+  elements.push({ tag: 'note', elements: [plain(`第 ${menu.page + 1}/${pages} 页 · 菜单仅限发起者，10 分钟有效 · ${commands}`)] })
   return {
-    config: { wide_screen_mode: true },
-    header: { title: { tag: 'plain_text', content: workspaces ? '选择工作区' : '选择会话' }, template: 'blue' },
+    config: { wide_screen_mode: true, update_multi: true },
+    header: { title: plain(workspaces ? '选择工作区' : '选择会话'), template: 'blue' },
     elements,
   }
 }

@@ -34,6 +34,8 @@
     enableFeishuCard: boolean
     groupReplyAll: boolean
     injectSender: boolean
+    startupNotification: boolean
+    groupQuestionNotifications: boolean
     progressStyle: string
     progressVisibleLimit: number
     compactTimeoutSeconds: number
@@ -93,7 +95,7 @@
   type Draft = { revision?: number; changes: Partial<Settings> & { appSecret?: string } }
   type StringField = 'appId' | 'allowOpenIds' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji'
   type NumberField = 'progressVisibleLimit' | 'compactTimeoutSeconds'
-  type ToggleField = 'enableFeishuCard' | 'groupReplyAll' | 'injectSender'
+  type ToggleField = 'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'startupNotification' | 'groupQuestionNotifications'
   type SelectField = 'domain' | 'progressStyle'
   type ValueEvent = { target: { value: string } }
   type CheckEvent = { target: { checked: boolean } }
@@ -106,7 +108,7 @@
   const defaults: Settings = {
     appId: '', allowOpenIds: '', domain: 'feishu', ackEmoji: 'Get', reactionEmoji: 'OnIt', doneEmoji: 'Done',
     enableFeishuCard: true, groupReplyAll: true, injectSender: false, progressStyle: 'card',
-    progressVisibleLimit: 10, compactTimeoutSeconds: 300,
+    startupNotification: true, groupQuestionNotifications: false, progressVisibleLimit: 10, compactTimeoutSeconds: 300,
   }
 
   const formStyle = { display: 'grid', gap: '16px', width: '100%', maxWidth: '48rem', minWidth: 0, overflowWrap: 'anywhere' }
@@ -120,7 +122,7 @@
     if (typeof raw !== 'number' && typeof raw !== 'string') return null
     if (!raw) return null
     const date = new Date(raw)
-    return Number.isFinite(date.getTime()) ? date.toISOString() : null
+    return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, -5).replace('T', ' ') : null
   }
 
   function isRecord(value: unknown): value is Record<string, unknown> {
@@ -166,11 +168,15 @@
     "none": "No progress display",
     "groupReplyAll": "Respond without @ in groups",
     "groupHint": "open_id authorization still applies. Grant im:message.group_msg in Feishu and publish the app.",
+    "startupNotification": "Startup private notification",
+    "startupNotificationHint": "On by default. Send a private startup notice to each authorized user after 30 seconds, with a five-minute per-user cooldown across restarts.",
+    "groupQuestionNotifications": "Group question notifications",
+    "groupQuestionNotificationsHint": "Off by default. Enable pending question notifications in subscribed group chats.",
     "injectSender": "Append sender information (inject_sender)",
     "injectSenderHint": "When enabled, the sender user ID, chat ID and message ID enter the model context as hints. They are never used to make authorization decisions.",
     "scope": "Reply scope (fixed)",
-    "replyToTrigger": "replyToTrigger = true: Every response replies to its original trigger message.",
-    "outputScope": "outputScope = feishu_request_only: Only Feishu requests are returned; desktop and Agent Anywhere turns are not broadcast.",
+    "replyToTrigger": "replyToTrigger = true. Request replies quote the original Feishu message.",
+    "outputScope": "outputScope = feishu_request_only. Conversation results are returned only for requests from Feishu.",
     "save": "Save",
     "saving": "Saving data, please wait…",
     "saved": "Configuration data saved. Connectivity and message delivery still need verification.",
@@ -240,11 +246,15 @@
     "none": "不显示进度",
     "groupReplyAll": "群聊无需 @ 触发",
     "groupHint": "仍检查 open_id 授权；需在飞书授予 im:message.group_msg 权限并发布应用。",
+    "startupNotification": "启动私聊通知",
+    "startupNotificationHint": "默认开启。连接启动 30 秒后向每位授权用户发送私聊通知。每位用户 5 分钟内只通知一次，重启后继续去重。",
+    "groupQuestionNotifications": "群聊待答通知",
+    "groupQuestionNotificationsHint": "默认关闭。开启后，已订阅的群聊可以收到待答问题通知。",
     "injectSender": "附加发送者信息（inject_sender）",
     "injectSenderHint": "开启后，发送者 user ID、chat ID 与 message ID 会作为提示写入模型上下文。这些信息不参与权限或授权判断。",
     "scope": "回传范围（固定）",
-    "replyToTrigger": "replyToTrigger = true：所有响应引用原始触发消息。",
-    "outputScope": "outputScope = feishu_request_only：只回传飞书请求，不广播桌面或 Agent Anywhere 回合。",
+    "replyToTrigger": "replyToTrigger = true。请求回复引用原始飞书消息。",
+    "outputScope": "outputScope = feishu_request_only。只回传由飞书发起的请求结果。",
     "save": "保存",
     "saving": "正在保存数据，请稍候…",
     "saved": "配置数据已保存。连接与消息收发仍需独立验证。",
@@ -453,7 +463,9 @@
             toggle('enableFeishuCard', 'cardHint'), select('progressStyle', ['card', 'none']),
             number('progressVisibleLimit', 1, 64, 'progressLimitHint'),
             number('compactTimeoutSeconds', 0, 2147483, 'compactTimeoutHint'),
-            toggle('groupReplyAll', 'groupHint'), toggle('injectSender', 'injectSenderHint')),
+            toggle('groupReplyAll', 'groupHint'), toggle('injectSender', 'injectSenderHint'),
+            toggle('startupNotification', 'startupNotificationHint'),
+            toggle('groupQuestionNotifications', 'groupQuestionNotificationsHint')),
           section('scope', h('p', null, t('replyToTrigger')), h('p', null, t('outputScope'))),
           h('div', { style: { display: 'grid', gap: '8px' } },
             h('button', { type: 'submit', disabled, style: buttonStyle }, t(busy ? 'saving' : 'save')), feedback()),

@@ -175,14 +175,31 @@ export interface FeishuAction {
   chatId: string
   messageId: string
   sourceMessageId: string
+  chatType?: 'p2p' | 'group'
   value: Record<string, string | boolean | number>
+  formValue?: Record<string, string | (string | null)[]>
 }
+
+function normalizeFormValue(raw: unknown): FeishuAction['formValue'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const formValue: NonNullable<FeishuAction['formValue']> = {}
+  for (const [key, item] of Object.entries(raw).slice(0, 40)) {
+    if (!/^q\d+_(choice|custom)$/.test(key)) continue
+    if (typeof item === 'string') formValue[key] = item.slice(0, 8001)
+    else if (Array.isArray(item)) {
+      formValue[key] = item.slice(0, 101).map(choice => typeof choice === 'string' ? choice.slice(0, 200) : null)
+    }
+  }
+  return formValue
+}
+
 export function normalizeAction(event: unknown): FeishuAction {
   const body = bodyOf(event)
   const scalar = (value: unknown) => stringField(value)?.slice(0, 2048) ?? ''
   const value: FeishuAction['value'] = {}
   // Only accept bounded own scalar fields. Identity comes from operator and context.
-  const raw = fields(body.action).value
+  const action = fields(body.action)
+  const raw = action.value
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     for (const [key, item] of Object.entries(raw).slice(0, 32)) {
       if (['__proto__', 'constructor', 'prototype'].includes(key) || key.length > 80) continue
@@ -192,7 +209,15 @@ export function normalizeAction(event: unknown): FeishuAction {
   }
   const context = fields(body.context)
   const messageId = scalar(context.open_message_id ?? body.open_message_id)
-  return { openId: scalar(fields(body.operator).open_id), chatId: scalar(context.open_chat_id ?? body.open_chat_id), messageId, sourceMessageId: messageId, value }
+  const actionEvent: FeishuAction = {
+    openId: scalar(fields(body.operator).open_id), chatId: scalar(context.open_chat_id ?? body.open_chat_id),
+    messageId, sourceMessageId: messageId, value,
+  }
+  const chatType = context.chat_type ?? body.chat_type
+  if (chatType === 'p2p' || chatType === 'group') actionEvent.chatType = chatType
+  const formValue = normalizeFormValue(action.form_value)
+  if (formValue) actionEvent.formValue = formValue
+  return actionEvent
 }
 
 export interface FeishuNotice {
@@ -303,6 +328,27 @@ function deliveryOptions(delivery: Delivery): DeliveryOptions {
 function assertDelivery(client: FeishuClient, options?: DeliveryOptions) {
   assertActive(client)
   if (options?.isActive && !options.isActive()) throw new Error('DELIVERY_REVOKED')
+}
+
+async function sendInteractiveCard(client: FeishuClient, receiverType: 'open_id' | 'chat_id', receiverId: string, card: unknown, uuid: string, operation: string) {
+  assertActive(client)
+  if (receiverType === 'open_id' && !/^ou_[A-Za-z0-9]+$/.test(receiverId)) throw new Error('INVALID_OPEN_ID')
+  return checkResponse(await im(client).message.create({
+    params: { receive_id_type: receiverType },
+    data: { receive_id: receiverId, msg_type: 'interactive', content: JSON.stringify(validateElementIds(card)), uuid },
+  }), operation)
+}
+
+export function sendStartupPrivate(client: FeishuClient, openId: string, card: unknown, uuid: string) {
+  return sendInteractiveCard(client, 'open_id', openId, card, uuid, '发送启动通知')
+}
+
+export function sendQuestionPrivate(client: FeishuClient, openId: string, card: unknown, uuid: string = randomUUID()) {
+  return sendInteractiveCard(client, 'open_id', openId, card, uuid, '发送待答卡片')
+}
+
+export function sendQuestionCard(client: FeishuClient, chatId: string, card: unknown, uuid: string = randomUUID()) {
+  return sendInteractiveCard(client, 'chat_id', chatId, card, uuid, '发送待答卡片')
 }
 
 export async function sendTextToChat(client: FeishuClient, chatId: string, text: unknown) {

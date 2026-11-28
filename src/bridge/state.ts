@@ -26,9 +26,14 @@ function route(row: Record<string, unknown>): MessageRoute {
 
 function chatBinding(value: unknown): ChatBinding {
   const row = requiredRecord(value)
+  const previous = record(row.questionPrevious)
   return {
     workspaceId: stringValue(row.workspaceId), workspaceTitle: stringValue(row.workspaceTitle),
     sessionId: stringValue(row.sessionId), sessionTitle: stringValue(row.sessionTitle),
+    ...(previous && { questionPrevious: {
+      workspaceId: stringValue(previous.workspaceId), workspaceTitle: stringValue(previous.workspaceTitle),
+      sessionId: stringValue(previous.sessionId), sessionTitle: stringValue(previous.sessionTitle),
+    } }),
     workspaces: arrayValues(row.workspaces).map(value => {
       const item = requiredRecord(value)
       return { id: requiredString(item.id), title: requiredString(item.title), path: stringValue(item.path), sessionCount: numberValue(item.sessionCount) }
@@ -222,5 +227,6 @@ export function restoreState(value: unknown) {
     outbox: arrayValues(state.outbox).slice(-30).map(retainedResult),
     interrupted: arrayValues(state.interrupted).slice(-100).map(interruption),
     nativeDeliveries: state.nativeDeliveries,
+    questionState: state.questionState,
   }
 }

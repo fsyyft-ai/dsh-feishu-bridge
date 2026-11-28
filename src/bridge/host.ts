@@ -15,7 +15,8 @@ export interface BridgeContext {
 /** Bridge configuration accepts plain values and Cordis volatile values. */
 export type BridgeConfig = Partial<Record<
   'appId' | 'appSecret' | 'allowOpenIds' | 'domain' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji' |
-  'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'progressStyle' | 'progressVisibleLimit' | 'compactTimeoutSeconds',
+  'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'progressStyle' | 'progressVisibleLimit' | 'compactTimeoutSeconds' |
+  'startupNotification' | 'groupQuestionNotifications',
   unknown
 >>
 
@@ -45,10 +46,19 @@ interface WorkspaceListItem {
 interface Agent {
   id?: string
   status?: string
-  session?: { id?: string; cwd?: string }
+  session?: { id?: string; cwd?: string; header?: { origin?: string; title?: string } }
 }
 
+type QuestionAgent = import('../questions/types.js').QuestionAgent
+type QuestionAnswer = import('../questions/types.js').QuestionAnswer
+type QuestionProjection = import('../questions/types.js').QuestionProjection
+
 interface HostServiceMethods {
+  userQuestions: { answer(agent: QuestionAgent, callId: string, answer: QuestionAnswer): boolean }
+  sessionProjections: {
+    snapshot(session: QuestionAgent['session'], keys: ['userQuestions']): { values?: { userQuestions?: QuestionProjection } } | undefined
+    onChanged(listener: (session: unknown, key: string) => void): () => void
+  }
   workspaceRegistry: { list(): Iterable<WorkspaceListItem> }
   sessionController: {
     create(request: { workspaceId?: string; cwd?: string }): Promise<{ sessionId?: string; agent?: Agent }>

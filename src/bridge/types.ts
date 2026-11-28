@@ -14,13 +14,17 @@ export interface MessageRoute {
   openId: string
 }
 
-export interface ChatBinding {
+export interface ChatTarget {
   workspaceId?: string
   workspaceTitle?: string
   sessionId?: string
   sessionTitle?: string
+}
+
+export interface ChatBinding extends ChatTarget {
+  questionPrevious?: ChatTarget
   workspaces: Array<{ id: string; title: string; path?: string; sessionCount?: number }>
-  sessions: Array<{ id: string; title: string; cwd?: string; updatedAt?: unknown }>
+  sessions: Array<{ id: string; title: string; cwd?: string; updatedAt?: unknown; status?: string }>
 }
 
 export interface WorkspaceSnapshot {
@@ -55,6 +59,8 @@ export interface LiveConfig extends PendingConfig {
   domain: 'lark' | 'feishu'
   groupReplyAll: boolean
   injectSender: boolean
+  startupNotification: boolean
+  groupQuestionNotifications: boolean
   progressVisibleLimit: number
   compactTimeoutSeconds: number
 }

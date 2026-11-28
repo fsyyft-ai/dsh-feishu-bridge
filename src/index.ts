@@ -9,6 +9,8 @@ import Schema from '@deepseek-ai/schemastery'
 import { createBridge } from './bridge.js'
 import type { BridgeConfig, BridgeContext, BridgeOptions } from './bridge.js'
 import { MAX_COMPACT_TIMEOUT_SECONDS } from './command-timeout.js'
+import { hostService, record } from './bridge/host.js'
+import type { QuestionAnswer, QuestionRequest } from './questions/types.js'
 import { registerSendTool } from './send-tool.js'
 import type { SendToolContext } from './send-tool.js'
 
@@ -24,7 +26,7 @@ const { version } = createRequire(import.meta.url)('../package.json') as { versi
 export const inject = [
   'sessionController', 'workspaceRegistry', 'agents', 'fileUploads', 'sessions',
   'commands', 'sessionQuery', 'attachments', 'credentials', 'connection',
-  'webServer', 'tools', 'fs', 'workingDirectory', 'llm',
+  'webServer', 'tools', 'fs', 'workingDirectory', 'llm', 'userQuestions', 'sessionProjections',
 ]
 
 /** 飞书桥接的持久配置。可热更新字段由宿主以 getter 暴露。 */
@@ -40,6 +42,8 @@ export const Config = Schema.object({
   enableFeishuCard: Schema.boolean().default(true).volatile(),
   groupReplyAll: Schema.boolean().default(true).volatile(),
   injectSender: Schema.boolean().default(false).volatile(),
+  startupNotification: Schema.boolean().default(true).volatile(),
+  groupQuestionNotifications: Schema.boolean().default(false).volatile(),
   progressStyle: Schema.union([Schema.const('card'), Schema.const('none')]).default('card').volatile(),
   progressVisibleLimit: Schema.number().step(1).min(1).max(64).default(10).volatile(),
   compactTimeoutSeconds: Schema.number().step(1).min(0).max(MAX_COMPACT_TIMEOUT_SECONDS).default(300).volatile(),
@@ -49,6 +53,7 @@ type Dispose = () => void
 type EffectCleanup = () => void | Promise<void>
 
 type HostEvents = {
+  'agent/created': [agent: unknown]
   'agent/inbox/claimed': [input: { agent: unknown; message: unknown; turn: unknown }]
   'agent/assistant-stream': [payload: unknown]
   'session/event': [session: unknown, event: unknown]
@@ -73,6 +78,7 @@ export interface HostContext extends BridgeContext, SendToolContext {
   }
   effect(setup: () => EffectCleanup, label: string): void
   on<K extends keyof HostEvents>(event: K, handler: (...args: HostEvents[K]) => void, options: { global: true }): Dispose
+  on(event: 'user-questions/request', handler: (request: QuestionRequest, next: () => Promise<QuestionAnswer | undefined>) => Promise<QuestionAnswer | undefined>, options: { global: true; prepend: true }): Dispose
 }
 
 /** 通过受控的桥接构造器启动 Host，供单元测试注入外部边界。 */
@@ -81,7 +87,8 @@ export function activateHost(
   config: BridgeConfig,
   makeBridge: (ctx: BridgeContext, config: BridgeConfig, options: BridgeOptions) => Pick<
     ReturnType<typeof createBridge>,
-    'nativeSend' | 'nativeSendStatus' | 'start' | 'stop' | 'reconfigure' | 'onClaimed' | 'onStream' | 'onEvent' | 'diagnostics'
+    'nativeSend' | 'nativeSendStatus' | 'start' | 'stop' | 'reconfigure' | 'onClaimed' | 'onStream' | 'onEvent' | 'diagnostics' |
+    'onQuestion' | 'onQuestionProjection'
   >,
 ): () => Promise<void> {
   let secret = ''
@@ -99,7 +106,12 @@ export function activateHost(
     fetch: async () => Response.json({ ok: true, value: bridge.diagnostics() }),
   }), 'feishu-bridge.diagnostics')
 
+  const onProjection = hostService(ctx, 'sessionProjections', 'onChanged')?.onChanged((session, key) => {
+    if (key === 'userQuestions') bridge.onQuestionProjection(session)
+  })
   const disposers = [
+    ctx.on('user-questions/request', (request, next) => bridge.onQuestion(request, next), { global: true, prepend: true }),
+    ctx.on('agent/created', agent => bridge.onQuestionProjection(record(agent)?.session), { global: true }),
     ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => bridge.onClaimed(agent, message, turn), { global: true }),
     ctx.on('agent/assistant-stream', payload => {
       try {
@@ -144,6 +156,7 @@ export function activateHost(
     disposed = true
     const stopping = bridge.stop()
     for (const dispose of disposers) dispose()
+    onProjection?.()
     await Promise.allSettled([started, stopping])
     await bridge.stop()
   }

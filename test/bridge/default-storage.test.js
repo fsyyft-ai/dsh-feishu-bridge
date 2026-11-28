@@ -34,7 +34,7 @@ test('default plugin startup resumes legacy state and writes new activity under 
     logger: { info() {}, error() {} },
     workspaceRegistry: { list: () => [] },
     sessionController: { list: async () => ({ items: [] }) },
-  }, { appId: 'app', appSecret: 'secret', allowOpenIds: 'operator' }, {
+  }, { appId: 'app', appSecret: 'secret', allowOpenIds: 'operator', enableFeishuCard: false }, {
     connectFeishu: async () => ({ client, stop: async () => {}, getConnectionStatus: () => ({ state: 'open', online: true }) }),
   });
   try {

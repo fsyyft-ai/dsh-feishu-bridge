@@ -4,7 +4,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createNavigation, formatUpdatedAt, navigationCard } from '../../dist/navigation.js'
+import { createNavigation, formatUpdatedAt, navigationCard, orderNavigationItems } from '../../dist/navigation.js'
 
 const event = { openId: 'owner', chatId: 'chat', messageId: 'trigger' }
 const allowed = new Set(['owner', 'other'])
@@ -47,40 +47,124 @@ test('navigation tokens bind to requester, chat and card, preserve expiry, and e
 test('formatUpdatedAt accepts ISO, Shanghai dates and seconds or milliseconds', () => {
   const ms = Date.parse('2026-12-01T05:06:07Z')
   for (const value of [ms, ms / 1000, String(ms), ` +${ms / 1000}.1 `, '2026-12-01T05:06:07Z', '2026-12-01T13:06:07+08:00']) {
-    assert.equal(formatUpdatedAt(value), '261201130607')
+    assert.equal(formatUpdatedAt(value), '2026-12-01 13:06:07')
   }
-  assert.equal(formatUpdatedAt(0), '700101080000')
-  assert.equal(formatUpdatedAt('2026-12-31T16:00:00Z'), '270101000000')
-  assert.equal(formatUpdatedAt('2026-12-01'), '261201080000')
+  assert.equal(formatUpdatedAt(0), '1970-01-01 08:00:00')
+  assert.equal(formatUpdatedAt('2026-12-31T16:00:00Z'), '2027-01-01 00:00:00')
+  assert.equal(formatUpdatedAt('2026-12-01'), '2026-12-01 08:00:00')
   for (const value of [undefined, null, '', 'invalid', NaN, Infinity, {}, '2026-02-30T00:00:00Z', '2026-00-01', '2026-01-00', '2026-12-01T25:00:00Z', '2026-12-01T13:06:07']) {
     assert.equal(formatUpdatedAt(value), '时间未知')
   }
 })
 
-test('workspace and session cards render safe selection labels and actionable pagination', () => {
-  const n = createNavigation()
-  const workspace = n.issue(event, 'workspaces', [
-    { id: 'a', title: 'A <&>_*\nnext', path: '/work', sessionCount: 0 },
+const rows = card => card.elements.filter(element => element.tag === 'column_set')
+const left = row => row.columns[0].elements.map(element => element.text.content)
+const right = row => row.columns[1]?.elements ?? []
+const footer = card => card.elements.find(element => element.tag === 'action').actions
+
+function assertButtons(buttons, token, expected) {
+  assert.deepEqual(buttons.map(button => [button.text.content, button.value]),
+    expected.map(([label, action, extra]) => [label, { token, action, ...extra }]))
+}
+
+test('workspace card keeps the current workspace first and numbers the actions in command order', () => {
+  const items = [
     { id: 'b', title: 'B', cwd: '/fallback', status: '空闲' },
-  ])
+    { id: 'a', title: 'A <&>_*\nnext', path: '/work', sessionCount: 0 },
+    { id: 'c', title: 'C' },
+  ]
+  const ordered = orderNavigationItems('workspaces', items, 'a')
+  assert.deepEqual(items.map(item => item.id), ['b', 'a', 'c'])
+  assert.deepEqual(ordered.map(item => item.id), ['a', 'b', 'c'])
+  const workspace = createNavigation().issue(event, 'workspaces', ordered)
   const card = navigationCard(workspace, 'a')
   assert.equal(card.header.title.content, '选择工作区')
-  assert.match(card.elements[0].text.content, /A &lt;&amp;&gt;\\_\\\* next/)
-  assert.match(card.elements.find(e => e.text?.content.includes('/work')).text.content, /0 个会话/)
-  assert.match(card.elements.find(e => e.text?.content.includes('/fallback')).text.content, /执行状态：空闲/)
-  assert.deepEqual(card.elements.flatMap(e => e.actions ?? []).map(a => [a.value.action, a.type]), [['use', 'primary'], ['use', 'default'], ['refresh', undefined]])
+  assert.equal(card.config.update_multi, true)
+  assert.match(card.elements[0].text.content, /当前工作区.*A &lt;&amp;&gt;\\_\\\* next/)
+  const [current, other, last] = rows(card)
+  assert.equal(current.background_style, 'grey')
+  assert.match(left(current)[0], /1\. A &lt;&amp;&gt;\\_\\\* next.*当前/)
+  assert.equal(left(current)[1], '0 个会话\n/work')
+  assert.deepEqual(right(current), [])
+  assert.deepEqual(left(other), ['**2. B**', '执行状态：空闲\n/fallback'])
+  assert.equal(other.flex_mode, 'none')
+  assert.equal(other.columns[0].width, 'weighted')
+  assert.equal(other.columns[1].width, 'auto')
+  assert.deepEqual(left(last), ['**3. C**'])
+  assertButtons(right(other), workspace.token, [['进入', 'use', { id: ordered[1].id }]])
+  assertButtons(right(last), workspace.token, [['进入', 'use', { id: ordered[2].id }]])
+  assertButtons(footer(card), workspace.token, [['刷新', 'refresh']])
+  assert.match(card.elements.at(-1).elements[0].content, /\/use <序号>/)
+})
 
-  const first = navigationCard(n.issue(event, 'sessions', sessions), 'missing')
-  assert.match(first.elements[0].text.content, /missing/)
+test('sessions prioritize current, then running and idle by latest update with stable ties', () => {
+  const items = [
+    { id: 'idle-unknown', title: 'Idle unknown', status: '空闲' },
+    { id: 'idle-new', title: 'Idle new', status: '空闲', updatedAt: '2026-12-03' },
+    { id: 'running-old', title: 'Running old', status: '运行中', updatedAt: '2026-12-01T13:06:07+08:00' },
+    { id: 'running-tie', title: 'Running tie', status: '运行中', updatedAt: Date.parse('2026-12-01T05:06:07Z') / 1000 },
+    { id: 'current', title: 'Current', status: '空闲', cwd: '/current', updatedAt: '2026-02-30T03:00:00Z' },
+    { id: 'running-new', title: 'Running new', status: '运行中', updatedAt: '2026-12-02' },
+    { id: 'idle-older', title: 'Idle older', status: '空闲', updatedAt: '2026-11-01' },
+    { id: 'idle-unknown-2', title: 'Idle unknown 2', updatedAt: 'bad date' },
+  ]
+  const expected = ['current', 'running-new', 'running-old', 'running-tie', 'idle-new', 'idle-older', 'idle-unknown', 'idle-unknown-2']
+  const ordered = orderNavigationItems('sessions', items, 'current')
+  assert.deepEqual(ordered.map(item => item.id), expected)
+  assert.equal(items[0].id, 'idle-unknown')
+  const nav = createNavigation()
+  const context = { workspaceTitle: 'Project < & >', fromHelp: true }
+  const isWatching = id => ['current', 'running-old'].includes(id)
+  const menu = nav.issue(event, 'sessions', ordered)
+  const first = navigationCard(menu, 'current', isWatching, context)
   assert.equal(first.header.title.content, '选择会话')
-  assert.match(first.elements[1].text.content, /时间未知/)
-  const buttons = first.elements.flatMap(e => e.actions ?? [])
-  assert.equal(buttons.filter(a => a.value.action === 'switch').length, 6)
-  assert.deepEqual(buttons.slice(-3).map(a => [a.value.action, a.value.page]), [['page', 1], ['refresh', undefined], ['new', undefined]])
-  const last = navigationCard(n.issue(event, 'sessions', sessions, 1), 's6')
-  assert.equal(last.elements.flatMap(e => e.actions ?? []).find(a => a.value.action === 'page').value.page, 0)
+  assert.match(first.elements[0].text.content, /当前工作区.*Project &lt; &amp; &gt;/)
+  const firstRows = rows(first)
+  assert.equal(first.elements[1], firstRows[0])
+  assert.equal(firstRows[0].background_style, 'grey')
+  assert.equal(JSON.stringify(first.elements).match(/Current/g).length, 1)
+  assert.deepEqual(firstRows.map(row => Number(left(row)[0].match(/\d+/)[0])), [1, 2, 3, 4, 5, 6])
+  assert.deepEqual(left(firstRows[0]), ['<font color="blue">当前会话</font>：**1. Current**', '空闲 · 时间未知\n/current'])
+  assert.equal(left(firstRows[2])[1], '运行中 · 2026-12-01 13:06:07')
+  assert.deepEqual(first.elements.filter(element => element.text?.content === '**运行中**' || element.text?.content === '**空闲**')
+    .map(element => element.text.content), ['**运行中**', '**空闲**'])
+  assertButtons(right(firstRows[0]), menu.token, [['取关', 'unwatch', { id: 'current' }]])
+  for (const [offset, row] of firstRows.slice(1).entries()) {
+    const id = expected[offset + 1]
+    const watch = isWatching(id) ? ['取关', 'unwatch'] : ['关注', 'watch']
+    assertButtons(right(row), menu.token, [['切换', 'switch', { id }], [...watch, { id }]])
+  }
+  assertButtons(footer(first), menu.token, [['下一页', 'page', { page: 1 }], ['刷新', 'refresh'], ['新建会话', 'new'], ['返回帮助', 'help-back']])
+  assert.match(first.elements.at(-1).elements[0].content, /\/switch <序号> · \/watch <序号> · \/unwatch <序号>/)
+
+  const lastMenu = nav.issue(event, 'sessions', ordered, 1, menu.token)
+  const last = navigationCard(lastMenu, 'current', isWatching, context)
+  assert.deepEqual(rows(last).map(row => Number(left(row)[0].match(/\d+/)[0])), [1, 7, 8])
+  assertButtons(right(rows(last)[0]), menu.token, [['取关', 'unwatch', { id: 'current' }]])
+  assertButtons(footer(last).slice(0, 1), lastMenu.token, [['上一页', 'page', { page: 0 }]])
   assert.match(last.elements.at(-1).elements[0].content, /第 2\/2 页/)
-  const empty = navigationCard(n.issue(event, 'workspaces', []))
-  assert.match(empty.elements[0].text.content, /未选择/)
+})
+
+test('empty cards and unavailable current selections keep their context without phantom rows', () => {
+  const n = createNavigation()
+  const empty = navigationCard(n.issue(event, 'workspaces', []), null, undefined, { workspaceTitle: 'Saved project' })
+  assert.match(empty.elements[0].text.content, /Saved project/)
   assert.equal(empty.elements[1].text.content, '暂无可用项目。')
+  const menu = n.issue(event, 'sessions', sessions)
+  menu.workspaceId = 'workspace-id'
+  const first = navigationCard(menu, 'missing', undefined, { sessionTitle: 'Saved session' })
+  assert.match(first.elements[0].text.content, /workspace\-id/)
+  assert.match(first.elements[1].text.content, /Saved session/)
+  assert.equal(rows(first).length, 6)
+  assert.match(left(rows(first)[0])[1], /时间未知/)
+  assertButtons(rows(first).flatMap(right), menu.token,
+    sessions.slice(0, 6).map(item => ['切换', 'switch', { id: item.id }]))
+  assert.match(navigationCard(menu, 'missing').elements[1].text.content, /missing/)
+  assert.match(navigationCard(n.issue(event, 'workspaces', []), 'missing-workspace').elements[0].text.content, /missing-workspace/)
+  const unselected = navigationCard(n.issue(event, 'sessions', []))
+  assert.match(unselected.elements[0].text.content, /未选择/)
+  assert.match(unselected.elements[1].text.content, /未选择/)
+  assert.deepEqual(rows(unselected), [])
+  const replay = navigationCard(n.issue(event, 'replay', []))
+  assert.match(replay.elements[0].text.content, /当前会话/)
 })
