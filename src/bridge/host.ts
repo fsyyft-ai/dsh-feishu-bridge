@@ -14,7 +14,7 @@ export interface BridgeContext {
 
 /** Bridge configuration accepts plain values and Cordis volatile values. */
 export type BridgeConfig = Partial<Record<
-  'appId' | 'appSecret' | 'allowOpenIds' | 'domain' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji' |
+  'appId' | 'appSecret' | 'allowOpenIds' | 'domain' | 'logLevel' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji' |
   'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'progressStyle' | 'progressVisibleLimit' | 'compactTimeoutSeconds' |
   'startupNotification' | 'groupQuestionNotifications',
   unknown

@@ -753,7 +753,7 @@ function patchedButtons(fixture) {
 }
 
 test('navigation paginates, refreshes in place, and enforces owner, card, chat, and current workspace', async t => {
-  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
   f.agent.status = 'running';
   for (let index = 0; index < 7; ++index) f.workspaces.push({ id: `w${index}`, title: `Repo ${index}` });
   f.workspaces[0].id = '1';
@@ -789,6 +789,19 @@ test('navigation paginates, refreshes in place, and enforces owner, card, chat, 
   await f.bridge.receive(message('change', '/use empty'));
   assert.equal((await f.bridge.onAction({ ...event, value: switchButton })).toast.content, '菜单已过期或无权操作，请重新发送命令。');
   assert.ok(f.calls.filter(call => call.kind === 'patch').every(call => call.request.path.message_id === event.messageId));
+  await f.bridge.idle();
+  const debug = await readFile(join(f.dir, 'debug.log'), 'utf8');
+  assert.ok(!debug.includes(refreshed.find(button => button.id === '1').token));
+  const entries = debug.trim().split('\n').map(JSON.parse);
+  const received = entries.find(row => row.stage === 'callback-received' && row.action === 'use');
+  const trace = entries.filter(row => row.traceId === received.traceId);
+  assert.deepEqual(trace.map(row => row.stage), ['callback-received', 'callback-accepted', 'workspace-save-start', 'workspace-saved', 'card-send-start', 'card-send-result', 'callback-response']);
+  assert.equal(trace[3].workspaceId, '1');
+  assert.equal(trace[4].kind, 'sessions');
+  assert.equal(trace[5].operation, 'patch');
+  assert.equal(trace[5].cardId, event.messageId);
+  assert.equal(trace[5].businessCode, 0);
+  assert.equal(trace[6].toast, 'success');
   await f.bridge.stop();
   assert.equal(await f.bridge.onAction({ ...event, value: switchButton }), undefined);
 });
@@ -813,6 +826,7 @@ test('list card positions match the numbered commands after ordering', async t =
   await f.bridge.receive(dm('session-order', '/sessions'));
   const card = f.replies('session-order', 'interactive')[0].request.data.content;
   assert.match(card, /当前工作区.*当前会话.*1\. Session.*2\. Running item.*3\. Latest idle.*4\. Older item/);
+  await assert.rejects(readFile(join(f.dir, 'debug.log'), 'utf8'), { code: 'ENOENT' });
   assert.deepEqual((await f.readState()).chats.chat.sessions.map(item => item.id), ['s', 'running', 'latest', 'older']);
   await f.bridge.receive(dm('watch-number', '/watch 2'));
   assert.match(f.texts('watch-number')[0], /已关注：Running item/);
@@ -854,7 +868,7 @@ test('help tabs and read-only shortcuts keep navigation tied to the original cal
 
 test('a slow help list callback acknowledges the click before updating the card', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
   await f.bridge.receive(message('slow-help', '/help'));
   const { buttons, ...event } = menuEvent(f, 'slow-help');
   const query = f.gate();
@@ -868,10 +882,15 @@ test('a slow help list callback acknowledges the click before updating the card'
   query.release();
   await patch.entered;
   patch.release();
+  await f.bridge.idle();
+  const debug = (await readFile(join(f.dir, 'debug.log'), 'utf8')).trim().split('\n').map(JSON.parse);
+  const trace = debug.filter(row => row.source === 'callback');
+  assert.ok(trace.findIndex(row => row.stage === 'callback-response' && row.deferred) < trace.findIndex(row => row.stage === 'card-send-start'));
+  assert.equal(trace.find(row => row.stage === 'callback-response').toast, 'info');
 });
 
 test('stopping the bridge while a help shortcut loads prevents a late card update', async t => {
-  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
   await f.bridge.receive(message('help-before-stop', '/help'));
   const { buttons, ...event } = menuEvent(f, 'help-before-stop');
   const query = f.gate();
@@ -883,10 +902,12 @@ test('stopping the bridge while a help shortcut loads prevents a late card updat
   query.release();
   await Promise.all([stop, result]);
   assert.ok(!f.calls.some(call => call.kind === 'patch'));
+  await f.bridge.idle();
+  assert.match(await readFile(join(f.dir, 'debug.log'), 'utf8'), /card-send-skipped/);
 });
 
 test('reports failed navigation or card action and falls back to text', async t => {
-  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
   f.hooks.reply = request => {
     if (request.path.message_id.startsWith('bad-menu') && request.data.msg_type === 'interactive') return { code: 722 };
     return ok({ message_id: `reply-${f.calls.length}` });
@@ -904,6 +925,19 @@ test('reports failed navigation or card action and falls back to text', async t 
   assert.match(log, /"stage":"navigation-send","errorCode":722/);
   assert.match(log, /"stage":"navigation-action","errorCode":723/);
   assert.doesNotMatch(log, /secret/);
+  f.hooks.patch = () => {
+    throw Object.assign(new Error('secret'), { response: { status: 429, data: { code: 724 }, headers: { 'x-request-id': 'request-724', authorization: 'secret' } } });
+  };
+  const refresh = buttons.find(button => button.action === 'refresh');
+  await f.bridge.onAction({ ...event, value: refresh });
+  f.hooks.patch = () => { throw { response: { status: 500, headers: { 'x-tt-logid': 'trace-500' } } }; };
+  await f.bridge.onAction({ ...event, value: refresh });
+  await f.bridge.idle();
+  const debug = await readFile(join(f.dir, 'debug.log'), 'utf8');
+  assert.doesNotMatch(debug, /secret|authorization/);
+  const failures = debug.trim().split('\n').map(JSON.parse).filter(row => row.stage === 'card-send-result' && row.failed);
+  assert.ok(failures.some(row => row.businessCode === 722));
+  assert.ok(failures.some(row => row.businessCode === 724 && row.httpStatus === 429 && row.requestId === 'request-724'));
 });
 
 test('handles plain commands, filters internal sessions, and creates a session from the current cwd', async t => {

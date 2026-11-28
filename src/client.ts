@@ -28,6 +28,7 @@
     appId: string
     allowOpenIds: string
     domain: string
+    logLevel: string
     ackEmoji: string
     reactionEmoji: string
     doneEmoji: string
@@ -96,7 +97,7 @@
   type StringField = 'appId' | 'allowOpenIds' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji'
   type NumberField = 'progressVisibleLimit' | 'compactTimeoutSeconds'
   type ToggleField = 'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'startupNotification' | 'groupQuestionNotifications'
-  type SelectField = 'domain' | 'progressStyle'
+  type SelectField = 'domain' | 'progressStyle' | 'logLevel'
   type ValueEvent = { target: { value: string } }
   type CheckEvent = { target: { checked: boolean } }
   type SubmitEvent = { preventDefault(): void }
@@ -109,6 +110,7 @@
     appId: '', allowOpenIds: '', domain: 'feishu', ackEmoji: 'Get', reactionEmoji: 'OnIt', doneEmoji: 'Done',
     enableFeishuCard: true, groupReplyAll: true, injectSender: false, progressStyle: 'card',
     startupNotification: true, groupQuestionNotifications: false, progressVisibleLimit: 10, compactTimeoutSeconds: 300,
+    logLevel: 'INFO',
   }
 
   const formStyle = { display: 'grid', gap: '16px', width: '100%', maxWidth: '48rem', minWidth: 0, overflowWrap: 'anywhere' }
@@ -193,6 +195,10 @@
     "loading": "Loading configuration…",
     "unavailable": "Configuration is unavailable. Reopen settings later.",
     "readOnly": "This configuration is read-only and cannot be saved.",
+    "logLevel": "Bridge log level",
+    "INFO": "INFO (default)",
+    "DEBUG": "DEBUG (detailed diagnostics)",
+    "logLevelHint": "DEBUG also writes bridge diagnostics to debug.log. Saving applies the change without restarting the bridge.",
     "diagnostics": "Connection and message diagnostics",
     "credentials": "Credential validity",
     "websocket": "WebSocket connection",
@@ -271,6 +277,10 @@
     "loading": "正在加载配置…",
     "unavailable": "配置暂不可用，请稍后重新打开配置页。",
     "readOnly": "当前配置不可写，无法保存。",
+    "logLevel": "桥接日志级别",
+    "INFO": "INFO（默认）",
+    "DEBUG": "DEBUG（详细诊断）",
+    "logLevelHint": "DEBUG 会额外将桥接诊断信息写入 debug.log。保存后生效，无需重启桥接。",
     "diagnostics": "连接与消息诊断",
     "credentials": "凭据有效性",
     "websocket": "WebSocket 连接",
@@ -437,11 +447,12 @@
             style: inputStyle,
           }), h('small', null, t(hint)))
         }
-        const select = (key: SelectField, options: readonly MessageKey[]) => h('label', { style: labelStyle }, t(key),
+        const select = (key: SelectField, options: readonly MessageKey[], hint?: MessageKey) => h('label', { style: labelStyle }, t(key),
           h('select', {
             name: key, value: current(key), disabled, style: inputStyle,
             onChange: (event: ValueEvent) => change(key, event.target.value),
-          }, ...options.map(option => h('option', { key: option, value: option }, t(option)))))
+          }, ...options.map(option => h('option', { key: option, value: option }, t(option)))),
+          hint ? h('small', null, t(hint)) : null)
         const toggle = (key: ToggleField, hint: MessageKey) => h('label', { style: labelStyle },
           h('span', null, h('input', {
             name: key, type: 'checkbox', checked: current(key), disabled,
@@ -467,6 +478,7 @@
             toggle('startupNotification', 'startupNotificationHint'),
             toggle('groupQuestionNotifications', 'groupQuestionNotificationsHint')),
           section('scope', h('p', null, t('replyToTrigger')), h('p', null, t('outputScope'))),
+          select('logLevel', ['INFO', 'DEBUG'], 'logLevelHint'),
           h('div', { style: { display: 'grid', gap: '8px' } },
             h('button', { type: 'submit', disabled, style: buttonStyle }, t(busy ? 'saving' : 'save')), feedback()),
           stale ? h('p', { role: 'alert' }, t('conflict')) : null,
