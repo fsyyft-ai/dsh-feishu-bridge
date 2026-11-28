@@ -4,7 +4,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createNavigation, formatUpdatedAt, navigationCard, orderNavigationItems } from '../../dist/navigation.js'
+import { createNavigation, formatUpdatedAt, navigationCard, orderNavigationItems, sessionConfirmationCard, workspaceConfirmationCard, workspaceListCard } from '../../dist/navigation.js'
 
 const event = { openId: 'owner', chatId: 'chat', messageId: 'trigger' }
 const allowed = new Set(['owner', 'other'])
@@ -44,6 +44,64 @@ test('navigation tokens bind to requester, chat and card, preserve expiry, and e
   assert.ok(createNavigation().issue(event, 'workspaces', []).expires > Date.now())
 })
 
+test('workspace confirmation keeps the card binding and starts a fresh menu lifetime', () => {
+  let time = 100
+  const nav = createNavigation({ now: () => time, ttl: 10 })
+  const menu = nav.issue(event, 'workspaces', [{ id: 'workspace', title: 'Workspace' }])
+  nav.bind(menu, 'card')
+  const action = { ...event, messageId: 'card', value: { token: menu.token } }
+  time = 109
+  assert.equal(nav.validate(action, allowed), menu)
+  time = 111
+  const [workspace] = menu.items
+  const confirmation = nav.confirmWorkspace(menu, workspace)
+  assert.equal(confirmation.expires, 121)
+  assert.equal(confirmation.workspaceId, workspace.id)
+  assert.equal(confirmation.kind, 'workspace-confirmation')
+  assert.deepEqual(confirmation.confirmation, { title: workspace.title, consumed: false, buttonsDisabled: false })
+  assert.equal(nav.validate(action, allowed), confirmation)
+  assert.equal(nav.confirmWorkspace(menu, workspace), undefined)
+  time = 121
+  assert.equal(nav.validate(action, allowed), undefined)
+})
+
+test('session confirmation keeps the workspace and CardKit bindings and starts a fresh menu lifetime', () => {
+  let time = 100
+  const nav = createNavigation({ now: () => time, ttl: 10 })
+  const menu = nav.issue(event, 'sessions', sessions)
+  menu.workspaceId = 'workspace'
+  menu.workspaceCard = { id: 'entity', sequence: 3 }
+  menu.fromHelp = true
+  nav.bind(menu, 'card')
+  const action = { ...event, messageId: 'card', value: { token: menu.token } }
+  time = 109
+  const [session] = sessions
+  const confirmation = nav.confirmSession(menu, session)
+  assert.equal(confirmation.kind, 'session-confirmation')
+  assert.equal(confirmation.workspaceId, menu.workspaceId)
+  assert.equal(confirmation.workspaceCard, menu.workspaceCard)
+  assert.equal(confirmation.expires, 119)
+  assert.equal(confirmation.fromHelp, false)
+  assert.deepEqual(confirmation.items, [])
+  assert.deepEqual(confirmation.confirmation, { title: session.title, consumed: false, buttonsDisabled: false })
+  assert.equal(nav.validate(action, allowed), confirmation)
+  assert.equal(nav.confirmSession(menu, session), undefined)
+  time = 119
+  assert.equal(nav.validate(action, allowed), undefined)
+})
+
+test('opening a fresh list at capacity keeps the confirmation available for disabling retries', () => {
+  const nav = createNavigation({ limit: 2 })
+  const list = nav.issue(event, 'sessions', sessions)
+  nav.bind(list, 'card')
+  const confirmation = nav.confirmSession(list, sessions[0])
+  nav.issue(event, 'sessions', sessions)
+  const action = { ...event, messageId: 'card', value: { token: list.token, action: 'reselect' } }
+  assert.equal(nav.validate(action, allowed), confirmation)
+  nav.issue(event, 'sessions', sessions)
+  assert.equal(nav.validate(action, allowed), confirmation)
+})
+
 test('formatUpdatedAt accepts ISO, Shanghai dates and seconds or milliseconds', () => {
   const ms = Date.parse('2026-12-01T05:06:07Z')
   for (const value of [ms, ms / 1000, String(ms), ` +${ms / 1000}.1 `, '2026-12-01T05:06:07Z', '2026-12-01T13:06:07+08:00']) {
@@ -69,24 +127,27 @@ function assertButtons(buttons, token, expected) {
 
 test('workspace card keeps the current workspace first and numbers the actions in command order', () => {
   const items = [
-    { id: 'b', title: 'B', cwd: '/fallback', status: '空闲' },
-    { id: 'a', title: 'A <&>_*\nnext', path: '/work', sessionCount: 0 },
+    { id: 'b', title: 'B', cwd: '/System/Volumes/Data/data/project', status: '空闲' },
+    { id: 'a', title: 'A <&>_*\nnext', path: '/System/Volumes/Data/data', sessionCount: 0 },
     { id: 'c', title: 'C' },
+    { id: 'd', title: 'D', path: '/System/Volumes/Data/database/<repo>' },
   ]
   const ordered = orderNavigationItems('workspaces', items, 'a')
-  assert.deepEqual(items.map(item => item.id), ['b', 'a', 'c'])
-  assert.deepEqual(ordered.map(item => item.id), ['a', 'b', 'c'])
+  assert.deepEqual(items.map(item => item.id), ['b', 'a', 'c', 'd'])
+  assert.deepEqual(ordered.map(item => item.id), ['a', 'b', 'c', 'd'])
   const workspace = createNavigation().issue(event, 'workspaces', ordered)
   const card = navigationCard(workspace, 'a')
   assert.equal(card.header.title.content, '选择工作区')
   assert.equal(card.config.update_multi, true)
   assert.match(card.elements[0].text.content, /当前工作区.*A &lt;&amp;&gt;\\_\\\* next/)
-  const [current, other, last] = rows(card)
+  const [current, other, last, similarPrefix] = rows(card)
   assert.equal(current.background_style, 'grey')
   assert.match(left(current)[0], /1\. A &lt;&amp;&gt;\\_\\\* next.*当前/)
-  assert.equal(left(current)[1], '0 个会话\n/work')
+  assert.equal(left(current)[1], '<font color="grey">0 个会话</font>\n<font color="grey">/data</font>')
   assert.deepEqual(right(current), [])
-  assert.deepEqual(left(other), ['**2. B**', '执行状态：空闲\n/fallback'])
+  assert.deepEqual(left(other), ['**2. B**', '<font color="grey">执行状态：空闲</font>\n<font color="grey">/data/project</font>'])
+  assert.equal(left(similarPrefix)[1], '<font color="grey">/System/Volumes/Data/database/&lt;repo&gt;</font>')
+  assert.equal(ordered[1].cwd, '/System/Volumes/Data/data/project')
   assert.equal(other.flex_mode, 'none')
   assert.equal(other.columns[0].width, 'weighted')
   assert.equal(other.columns[1].width, 'auto')
@@ -95,6 +156,44 @@ test('workspace card keeps the current workspace first and numbers the actions i
   assertButtons(right(last), workspace.token, [['进入', 'use', { id: ordered[2].id }]])
   assertButtons(footer(card), workspace.token, [['刷新', 'refresh']])
   assert.match(card.elements.at(-1).elements[0].content, /\/use <序号>/)
+  const converted = workspaceListCard(card)
+  assert.equal(converted.schema, '2.0')
+  assert.equal(converted.header.title.content, '选择工作区')
+  assert.match(converted.body.elements[1].columns[0].elements[1].content, /color="grey">\/data/)
+  const enter = converted.body.elements[2].columns[1].elements[0]
+  assert.deepEqual(enter.behaviors, [{ type: 'callback', value: { token: workspace.token, action: 'use', id: 'b' } }])
+  const empty = workspaceListCard(navigationCard(createNavigation().issue(event, 'workspaces', [])))
+  assert.equal(empty.body.elements[1].text.content, '暂无可用项目。')
+})
+
+test('workspace confirmation renders just the name as code and disables both actions together', () => {
+  for (const [title, code] of [['Repo', '`Repo`'], ['Repo\nName', '`Repo Name`'], ['`Repo`', '`` `Repo` ``'], [' Repo ', '`  Repo  `'], ['', '']]) {
+    assert.equal(workspaceConfirmationCard('token', title).body.elements[0].columns[0].elements[0].content, `已切换到工作区 ${code}`)
+  }
+  for (const disabled of [false, true]) {
+    const card = workspaceConfirmationCard('token', 'Repo', disabled)
+    const buttons = card.body.elements[0].columns.slice(1).map(column => column.elements[0])
+    assert.deepEqual(buttons.map(button => [button.text.content, button.disabled, button.behaviors[0].value]), [
+      ['重新选择', disabled, { token: 'token', action: 'reselect' }],
+      ['会话管理', disabled, { token: 'token', action: 'workspace-sessions' }],
+    ])
+  }
+})
+
+test('session confirmation renders one line and a single reselect callback', () => {
+  const card = sessionConfirmationCard('token', '`Review`\nnow')
+  assert.equal(card.schema, '2.0')
+  assert.deepEqual(card.config, { update_multi: true, summary: { content: '已切换到会话' } })
+  assert.equal(card.body.elements.length, 1)
+  const [row] = card.body.elements
+  assert.equal(row.tag, 'column_set')
+  assert.equal(row.columns.length, 2)
+  assert.deepEqual(row.columns[0].elements, [{ tag: 'markdown', content: '已切换到会话 `` `Review` now ``' }])
+  assert.deepEqual(row.columns[1].elements, [{
+    tag: 'button', text: { tag: 'plain_text', content: '重新选择' }, type: 'default', disabled: false,
+    behaviors: [{ type: 'callback', value: { token: 'token', action: 'reselect' } }],
+  }])
+  assert.equal(sessionConfirmationCard('token', 'Review', true).body.elements[0].columns[1].elements[0].disabled, true)
 })
 
 test('sessions prioritize current, then running and idle by latest update with stable ties', () => {
@@ -124,10 +223,12 @@ test('sessions prioritize current, then running and idle by latest update with s
   assert.equal(firstRows[0].background_style, 'grey')
   assert.equal(JSON.stringify(first.elements).match(/Current/g).length, 1)
   assert.deepEqual(firstRows.map(row => Number(left(row)[0].match(/\d+/)[0])), [1, 2, 3, 4, 5, 6])
-  assert.deepEqual(left(firstRows[0]), ['<font color="blue">当前会话</font>：**1. Current**', '空闲 · 时间未知\n/current'])
-  assert.equal(left(firstRows[2])[1], '运行中 · 2026-12-01 13:06:07')
-  assert.deepEqual(first.elements.filter(element => element.text?.content === '**运行中**' || element.text?.content === '**空闲**')
-    .map(element => element.text.content), ['**运行中**', '**空闲**'])
+  assert.deepEqual(left(firstRows[0]), ['<font color="blue">当前会话</font>：**1. Current**', '<font color="grey">空闲 · 时间未知</font>\n<font color="grey">/current</font>'])
+  assert.equal(left(firstRows[2])[1], '<font color="grey">运行中 · 2026-12-01 13:06:07</font>')
+  assert.deepEqual(first.elements.filter(element => element.tag === 'div').slice(1).map(element => element.text), [
+    { tag: 'lark_md', content: '<font color="grey">**运行中**</font>' },
+    { tag: 'lark_md', content: '<font color="grey">**空闲**</font>' },
+  ])
   assertButtons(right(firstRows[0]), menu.token, [['取关', 'unwatch', { id: 'current' }]])
   for (const [offset, row] of firstRows.slice(1).entries()) {
     const id = expected[offset + 1]
@@ -135,7 +236,19 @@ test('sessions prioritize current, then running and idle by latest update with s
     assertButtons(right(row), menu.token, [['切换', 'switch', { id }], [...watch, { id }]])
   }
   assertButtons(footer(first), menu.token, [['下一页', 'page', { page: 1 }], ['刷新', 'refresh'], ['新建会话', 'new'], ['返回帮助', 'help-back']])
-  assert.match(first.elements.at(-1).elements[0].content, /\/switch <序号> · \/watch <序号> · \/unwatch <序号>/)
+  const converted = workspaceListCard(first)
+  assert.equal(converted.schema, '2.0')
+  assert.equal(converted.config.summary.content, '选择会话')
+  const [workspaceContext, current, running] = converted.body.elements
+  assert.deepEqual(workspaceContext, { tag: 'markdown', content: first.elements[0].text.content })
+  assert.equal(current.background_style, 'grey')
+  assert.deepEqual(current.columns[0].elements, left(firstRows[0]).map(content => ({ tag: 'markdown', content })))
+  assert.deepEqual(current.columns[1].elements[0].behaviors, [{ type: 'callback', value: { token: menu.token, action: 'unwatch', id: 'current' } }])
+  assert.deepEqual(running, { tag: 'markdown', content: '<font color="grey">**运行中**</font>' })
+  assert.deepEqual(converted.body.elements.at(-1), { tag: 'div', text: {
+    tag: 'plain_text', text_color: 'grey', text_size: 'notation',
+    content: '第 1/2 页 · 菜单仅限发起者，10 分钟有效 · /switch <序号> · /watch <序号> · /unwatch <序号>',
+  } })
 
   const lastMenu = nav.issue(event, 'sessions', ordered, 1, menu.token)
   const last = navigationCard(lastMenu, 'current', isWatching, context)
@@ -143,6 +256,29 @@ test('sessions prioritize current, then running and idle by latest update with s
   assertButtons(right(rows(last)[0]), menu.token, [['取关', 'unwatch', { id: 'current' }]])
   assertButtons(footer(last).slice(0, 1), lastMenu.token, [['上一页', 'page', { page: 0 }]])
   assert.match(last.elements.at(-1).elements[0].content, /第 2\/2 页/)
+})
+
+test('session cards shorten path prefixes in order and only at directory boundaries', () => {
+  const data = '/System/Volumes/Data/data'
+  const development = `${data}/document/development`
+  const cases = [
+    [development, '/development'],
+    [`${development}/team_repo`, '/development/team\\_repo'],
+    [`${development}-copy/repo`, '/data/document/development-copy/repo'],
+    [data, '/data'],
+    [`${data}/other`, '/data/other'],
+    [`${data}base/repo`, `${data}base/repo`],
+  ]
+  const items = cases.map(([path], index) => ({
+    id: `item${index}`, title: `Item ${index}`, ...(index === 1 ? { cwd: path } : { path }),
+  }))
+  const snapshots = items.map(item => ({ ...item }))
+  const nav = createNavigation()
+  const session = navigationCard(nav.issue(event, 'sessions', items))
+  assert.deepEqual(rows(session).map(row => left(row)[1].split('\n')[1]), cases.map(([, display]) => `<font color="grey">${display}</font>`))
+  assert.deepEqual(items, snapshots)
+  const workspace = navigationCard(nav.issue(event, 'workspaces', items))
+  assert.equal(left(rows(workspace)[0])[1], '<font color="grey">/data/document/development</font>')
 })
 
 test('empty cards and unavailable current selections keep their context without phantom rows', () => {

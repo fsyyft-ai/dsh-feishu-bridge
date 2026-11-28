@@ -14,7 +14,7 @@ export interface BridgeContext {
 
 /** Bridge configuration accepts plain values and Cordis volatile values. */
 export type BridgeConfig = Partial<Record<
-  'appId' | 'appSecret' | 'allowOpenIds' | 'domain' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji' |
+  'appId' | 'appSecret' | 'allowOpenIds' | 'domain' | 'logLevel' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji' |
   'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'progressStyle' | 'progressVisibleLimit' | 'compactTimeoutSeconds' |
   'startupNotification' | 'groupQuestionNotifications',
   unknown
@@ -64,6 +64,7 @@ interface HostServiceMethods {
     create(request: { workspaceId?: string; cwd?: string }): Promise<{ sessionId?: string; agent?: Agent }>
     list(request: Record<string, never>, signal: AbortSignal): Promise<{ items: SessionListItem[] } | SessionListItem[] | undefined>
     prompt(request: { sessionId: string; requestId: string; content: PromptPart[]; mode: 'queue'; clientTimeZone: string }, signal: AbortSignal): Promise<unknown>
+    state(request: { sessionId: string }, signal: AbortSignal): Promise<{ pendingInput: readonly string[] }>
   }
   agents: { get(sessionId: string): Agent | undefined }
   fileUploads: {
@@ -77,7 +78,7 @@ interface HostServiceMethods {
     readFileStream(attachment: Attachment, signal: AbortSignal): AsyncIterable<Uint8Array>
     readImage(attachment: Attachment, signal: AbortSignal): Promise<{ data: string }>
   }
-  logger: { info(message: string): void; error(message: string): void }
+  logger: { info(message: string): void; warn(message: string): void; error(message: string): void }
 }
 
 export type Attachment = Record<string, unknown> & { name?: string }

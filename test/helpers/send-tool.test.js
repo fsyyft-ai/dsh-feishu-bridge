@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { registerSendTool } from '../../dist/send-tool.js'
 
 const cap = 20 * 1024 * 1024
-const activeOrigin = { available: true, originToken: 'trusted-origin' }
+const activeOrigin = { available: true, originToken: 'trusted-origin', deliveries: [] }
 const file = { action: 'file', file_path: 'report.pdf' }
 const message = { action: 'message', text: 'hello' }
 
@@ -20,7 +20,9 @@ function fixture(options = {}) {
     calls.push(name)
     if (name === options.abortAt) controller.abort()
   }
+  const disposer = () => {}
   const ctx = {
+    tools: { register(definition) { tool = definition; return disposer } },
     workingDirectory: { ensure(owner, signal) {
       step('cwd'); assert.equal(owner, exec.agent); assert.equal(signal, exec.signal); return cwd
     } },
@@ -34,7 +36,12 @@ function fixture(options = {}) {
       },
     },
   }
-  const exec = { agent: { session: { id: 'trusted-session' }, ctx }, signal: controller.signal, callId: 'call-42' }
+  // The Agent context is not the tool owner's Cordis injection scope.
+  const agentCtx = {
+    get fs() { throw new Error('cannot get property "fs" without inject') },
+    get workingDirectory() { throw new Error('cannot get property "workingDirectory" without inject') },
+  }
+  const exec = { agent: { session: { id: 'trusted-session' }, ctx: agentCtx }, signal: controller.signal, callId: 'call-42' }
   const bridge = {
     nativeSendStatus(id, args, signal) {
       step(`status${++statusCount}`)
@@ -48,9 +55,8 @@ function fixture(options = {}) {
       return 'result' in options ? options.result : { deliveryId: 'receipt', action: args.action, status: 'sent' }
     },
   }
-  const disposer = () => {}
-  assert.equal(registerSendTool({ tools: { register(definition) { tool = definition; return disposer } }, get fs() { assert.fail('global filesystem') } }, bridge), disposer)
-  return { tool, exec, calls, controller, run: args => tool.execute(args, exec) }
+  assert.equal(registerSendTool(ctx, bridge), disposer)
+  return { tool, exec, ctx, calls, controller, run: args => tool.execute(args, exec) }
 }
 
 test('registers the exclusive tool with canonical output and trusted execution identity', async () => {
@@ -65,6 +71,7 @@ test('registers the exclusive tool with canonical output and trusted execution i
   assert.equal((await f.run({ ...message, deliveryId: 'my-id' })).status, 'sent')
   await fixture({ onSend(args) { assert.deepEqual(args, { action: 'retry', deliveryId: 'retry-id' }) } }).run({ action: 'retry', deliveryId: 'retry-id' })
   await fixture({ status(_n, args) { assert.deepEqual(args, { deliveryId: 'inspect' }); return { status: 'failed' } } }).run({ action: 'status', deliveryId: 'inspect' })
+  assert.deepEqual(await fixture().run({ action: 'status' }), { available: true, deliveries: [] })
 })
 
 test('validates model arguments and trusted session before invoking the bridge', async () => {
@@ -75,6 +82,7 @@ test('validates model arguments and trusted session before invoking the bridge',
     [{ ...message, text: '  ' }, 'TEXT_REQUIRED'], [{ ...message, text: 'x'.repeat(1024 * 1024 + 1) }, 'TEXT_TOO_LARGE'],
     [{ ...message, file_path: 'other' }, 'INVALID_ARGUMENT'], [{ action: 'status', text: 'hello' }, 'INVALID_ARGUMENT'],
     [{ action: 'retry' }, 'DELIVERY_ID_REQUIRED'], ...[3, ' ', 'x'.repeat(257)].map(deliveryId => [{ ...message, deliveryId }, 'INVALID_DELIVERY_ID']),
+    [{ ...file, action: 'image', idempotencyKey: 'custom-key' }, 'INVALID_ARGUMENT'],
     ...[3, ' ', 'x'.repeat(32769), 'bad\0path'].map(file_path => [{ ...file, file_path }, 'INVALID_FILE_PATH']),
     ...['dir/', '.', '..', 'x'.repeat(256)].map(file_path => [{ ...file, file_path }, 'INVALID_FILE_NAME']),
   ]) await assert.rejects(f.run(args), { message: code })
@@ -87,7 +95,7 @@ test('validates model arguments and trusted session before invoking the bridge',
   assert.deepEqual(f.calls, [])
 })
 
-test('uses only the agent-scoped filesystem and binds bounded bytes to the verified origin', async () => {
+test('uses the owning plugin filesystem with the execution agent directory and verified origin', async () => {
   for (const path of ['C:\\docs\\report.pdf', '/tmp/report.pdf', 'folder\\sub/report.pdf']) {
     const f = fixture({ path, info: { type: 'file' }, onSend(args) {
       assert.deepEqual(args, { action: 'file', originToken: activeOrigin.originToken, bytes: Buffer.from('89504e470d0a1a0a', 'hex'), name: 'report.pdf' })
@@ -101,10 +109,10 @@ test('uses only the agent-scoped filesystem and binds bounded bytes to the verif
     assert.deepEqual(f.calls, ['status1'])
   }
   for (const key of ['fs', 'workingDirectory']) {
-    const f = fixture(); delete f.exec.agent.ctx[key]
+    const f = fixture(); delete f.ctx[key]
     await assert.rejects(f.run(file), { message: 'SCOPED_FILESYSTEM_REQUIRED' })
   }
-  const missingEnsure = fixture(); missingEnsure.exec.agent.ctx.workingDirectory = {}
+  const missingEnsure = fixture(); missingEnsure.ctx.workingDirectory = {}
   await assert.rejects(missingEnsure.run(file), { message: 'SCOPED_FILESYSTEM_REQUIRED' })
   const denial = new Error('FS_PERMISSION_DENIED')
   await assert.rejects(fixture({ error: denial }).run(file), denial)
@@ -128,7 +136,10 @@ test('image signatures accept PNG, JPEG, GIF and WebP with the separate image ca
   const image = { ...file, action: 'image' }
   const cap = 10_000_000
   for (const bytes of [Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from('ffd8ff', 'hex'), ...['GIF87a', 'GIF89a', 'RIFF0000WEBP'].map(s => Buffer.from(s))]) {
-    assert.equal((await fixture({ bytes, cap }).run(image)).status, 'sent')
+    const f = fixture({ bytes, cap, onSend(args) {
+      assert.deepEqual(args, { action: 'image', deliveryId: 'custom-key', originToken: activeOrigin.originToken, bytes, name: 'report.pdf' })
+    } })
+    assert.deepEqual(await f.run({ ...image, deliveryId: 'custom-key' }), { deliveryId: 'receipt', action: 'image', status: 'sent' })
   }
   for (const bytes of ['x', 'xxxxxx', 'RIFF0000_AAA', 'RIFF0000W_AA', 'RIFF0000WE_A', 'RIFF0000WEB_', 'not an image']) {
     await assert.rejects(fixture({ bytes: Buffer.from(bytes), cap }).run(image), { message: 'IMAGE_FORMAT_INVALID' })

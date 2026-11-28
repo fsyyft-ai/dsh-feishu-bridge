@@ -57,6 +57,7 @@ export interface LiveConfig extends PendingConfig {
   appSecret: string
   allowOpenIds: string
   domain: 'lark' | 'feishu'
+  logLevel: 'WARN' | 'INFO' | 'DEBUG'
   groupReplyAll: boolean
   injectSender: boolean
   startupNotification: boolean

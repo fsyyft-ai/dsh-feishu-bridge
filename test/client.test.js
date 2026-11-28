@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
+import { Config } from '../dist/index.js';
 
 const artifact = fileURLToPath(new URL('../dist/client.js', import.meta.url));
 const script = new Script(readFileSync(artifact, 'utf8'), { filename: artifact });
@@ -241,6 +242,56 @@ test('form defaults, Host overrides and field options are visible with the secre
   assert.equal(field(updated, 'ackEmoji').props.value, '');
   assert.equal(field(updated, 'allowOpenIds').props.value, '');
   assert.doesNotMatch(JSON.stringify(updated), /never-render-this-secret/);
+});
+
+test('Host log level schema defaults legacy configs to INFO and exposes all three levels as volatile values', () => {
+  const legacy = Config({ appId: 'cli_existing', domain: 'lark' });
+  assert.equal(legacy.appId.get(), 'cli_existing');
+  assert.equal(legacy.domain.get(), 'lark');
+  assert.equal(legacy.logLevel.get(), 'INFO');
+  for (const logLevel of ['WARN', 'INFO', 'DEBUG']) {
+    assert.equal(Config({ logLevel }).logLevel.get(), logLevel);
+  }
+  for (const logLevel of ['debug', 'ERROR']) {
+    assert.throws(() => Config({ logLevel }), /logLevel/);
+  }
+});
+
+test('localized log level selection defaults to INFO and saves all three levels with the current revision', async () => {
+  const ui = setup();
+  for (const locale of ['en', 'zh']) {
+    ui.locale(locale);
+    const root = ui.render();
+    const control = field(root, 'logLevel');
+    assert.equal(control.type, 'select');
+    assert.equal(control.props.value, 'INFO');
+    assert.deepEqual(control.children.map(option => [option.props.value, text(option)]), [
+      ['WARN', ui.translate('WARN')], ['INFO', ui.translate('INFO')], ['DEBUG', ui.translate('DEBUG')],
+    ]);
+    const label = node(root, el => el.type === 'label' && el.children.includes(control));
+    const hint = text(label.children[2]);
+    assert.equal(label.children[0], ui.translate('logLevel'));
+    assert.equal(hint, ui.translate('logLevelHint'));
+    assert.match(hint, /debug\.log/);
+    assert.match(hint, /feishu-messages\.log/);
+    assert.match(hint, locale === 'en' ? /sensitive/ : /敏感信息/);
+  }
+
+  ui.form.mutator = async ([op], revision) => {
+    ui.form.publish({ status: 'ready', writable: true, revision: revision + 1, value: { logLevel: op.value } });
+    return true;
+  };
+  for (const logLevel of ['WARN', 'DEBUG', 'INFO']) {
+    update(ui, 'logLevel', { value: logLevel });
+    await submit(ui);
+    assert.equal(field(assertFeedback(ui, 'saved'), 'logLevel').props.value, logLevel);
+  }
+  assert.deepEqual(ui.form.calls, [
+    { revision: 1, ops: [{ op: 'set', path: ['logLevel'], value: 'WARN' }] },
+    { revision: 2, ops: [{ op: 'set', path: ['logLevel'], value: 'DEBUG' }] },
+    { revision: 3, ops: [{ op: 'set', path: ['logLevel'], value: 'INFO' }] },
+  ]);
+  ui.dispose();
 });
 
 test('loading, unavailable, and read-only snapshots block saves and update without remounting', async () => {

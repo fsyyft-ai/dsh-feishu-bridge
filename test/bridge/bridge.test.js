@@ -83,6 +83,7 @@ async function setup(t, {
     },
     workspaceRegistry: { list: () => workspaces },
     sessionController: {
+      state: async request => hooks.sessionState?.(request) ?? { pendingInput: ['approval'] },
       list: async () => ({ items: sessions }),
       prompt: async (request, signal) => {
         prompts.push(request);
@@ -162,6 +163,210 @@ const ask = (agent, callId) => ({ agent, wait: { callId }, questions: [
 ] });
 const questionAnswer = { answers: [{ id: 'q', selected: ['确认'] }] };
 
+const approverOpenId = 'ou_owner';
+const approvalAsk = { id: 'approval-1', toolName: 'edit', callId: 'call-1', reason: 'secret command and private path' };
+const approvalNotices = f => f.calls.filter(({ kind, request }) => kind === 'createMessage' && request.data.msg_type === 'text');
+
+async function startApprovalTurn(f) {
+  await f.bridge.receive(message('origin', '修改文件', { openId: approverOpenId, chatType: 'group' }));
+  f.claim(0, 1);
+  f.emit('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'edit', arguments: { file_path: '/private/secret' } });
+}
+
+test('approval notice privately alerts the live Feishu origin once without sending audit details', async t => {
+  const f = await setup(t, { config: { allowOpenIds: `${approverOpenId},ou_other` } });
+  await startApprovalTurn(f);
+  assert.equal(f.emit('approval/asked', approvalAsk), undefined);
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  const [notice] = approvalNotices(f);
+  assert.equal(approvalNotices(f).length, 1);
+  assert.deepEqual(notice.request.params, { receive_id_type: 'open_id' });
+  assert.equal(notice.request.data.receive_id, approverOpenId);
+  const { text } = JSON.parse(notice.request.data.content);
+  assert.match(text, /DSH.*会话.*权限审批/);
+  assert.doesNotMatch(text, /edit|secret|private|call-1|approval-1/);
+  assert.equal(f.replies('origin').length, 0);
+  f.emit('approval/decided', { id: approvalAsk.id, outcome: 'allowed-once' });
+  f.emit('approval/asked', approvalAsk);
+  f.answer(1);
+  await f.end(1);
+  assert.equal(approvalNotices(f).length, 1);
+  assert.match(f.texts('origin')[0], /RESULT/);
+});
+
+test('approval notices skip unowned, historical, settled and revoked turns', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  f.emit('approval/asked', approvalAsk);
+  await startApprovalTurn(f);
+  f.emit('approval/asked', {});
+  const controller = f.services.sessionController;
+  const sessionState = controller.state;
+  delete controller.state;
+  f.emit('approval/asked', { ...approvalAsk, id: 'unsupported-host' });
+  controller.state = sessionState;
+  const checked = Promise.withResolvers();
+  f.hooks.sessionState = () => { checked.resolve(); return { pendingInput: ['question'] }; };
+  f.emit('approval/asked', { ...approvalAsk, id: 'fast' });
+  await checked.promise;
+  f.emit('approval/decided', { id: 'fast', outcome: 'unavailable' });
+  delete f.hooks.sessionState;
+  f.emit('approval/decided', { id: 'unobserved', outcome: 'unavailable' });
+  f.emit('approval/asked', { ...approvalAsk, id: 'unowned' }, 'other-session');
+  await f.bridge.idle();
+  f.emit('approval/asked', { ...approvalAsk, id: 'revoked' });
+  f.config.allowOpenIds = 'ou_other';
+  await f.bridge.idle();
+  f.config.allowOpenIds = approverOpenId;
+  await f.end(1);
+  f.emit('approval/asked', approvalAsk);
+  f.emit('turn/start', { turn: 2 });
+  f.emit('approval/asked', { ...approvalAsk, id: 'web-turn' });
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 0);
+});
+
+test('approval notices follow the claimed continuation of the originating Feishu goal only', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  goal(f, 'create', 'owned-goal');
+  await f.end(1);
+  const claimGoal = (turn, goalId) => {
+    const input = { source: { kind: 'goal', goalId } };
+    f.emit('agent/inbox/spliced', { inserted: [input] });
+    f.emit('turn/start', { turn });
+    f.bridge.onClaimed(f.agent, input, turn);
+    f.emit('tool/call', { turn, step: 1, callId: 'call-1', name: 'edit' });
+  };
+  claimGoal(2, 'different-goal');
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 0);
+  await f.end(2);
+  claimGoal(3, 'owned-goal');
+  f.emit('approval/asked', { ...approvalAsk, id: 'owned-approval' });
+  await f.bridge.idle();
+  assert.deepEqual(approvalNotices(f).map(({ request }) => request.data.receive_id), [approverOpenId]);
+});
+
+test('stopping the bridge cancels an in-flight approval notice', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  const gate = f.gate();
+  f.hooks.createMessage = request => gate.wait(request);
+  f.emit('approval/asked', approvalAsk);
+  await gate.entered;
+  const stop = f.bridge.stop();
+  const stopped = await Promise.race([stop.then(() => true), new Promise(resolve => setTimeout(resolve, 150, false))]);
+  gate.release();
+  await stop;
+  assert.equal(stopped, true);
+});
+
+test('approval notices omit tool labels and unsafe session IDs', async t => {
+  const sessionId = 'unsafe/session';
+  const f = await setup(t, {
+    state: { chats: { chat: { workspaceId: 'w', sessionId } } },
+    config: { allowOpenIds: approverOpenId },
+  });
+  await startApprovalTurn(f);
+  f.emit('approval/asked', { ...approvalAsk, toolName: 'secret/path' }, sessionId);
+  f.emit('approval/asked', { id: 'second-approval' }, sessionId);
+  await f.bridge.idle();
+  const notices = approvalNotices(f);
+  assert.equal(notices.length, 2);
+  for (const { request } of notices) {
+    const { text } = JSON.parse(request.data.content);
+    assert.match(text, /^DSH 会话有待处理的权限审批/);
+    assert.doesNotMatch(text, /secret|unsafe|session/);
+  }
+});
+
+test('approval decisions and final replies proceed while a failed private delivery is in flight', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  const gate = f.gate();
+  f.hooks.createMessage = async request => {
+    await gate.wait(request);
+    throw new Error('transport detail must not appear in bridge logs');
+  };
+  assert.equal(f.emit('approval/asked', approvalAsk), undefined);
+  await gate.entered;
+  assert.equal(approvalNotices(f).length, 1);
+  const result = Promise.withResolvers();
+  f.hooks.reply = request => { result.resolve(request); return ok(); };
+  assert.equal(f.emit('approval/decided', { id: approvalAsk.id, outcome: 'allowed-once' }), undefined);
+  f.answer(1);
+  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  assert.match((await result.promise).data.content, /RESULT/);
+  gate.release();
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 1);
+  assert.ok(f.log.every(({ text }) => !text.includes('transport detail')));
+});
+
+test('approval notices retry transient failures with the same recipient and UUID', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  f.hooks.createMessage = () => {
+    if (approvalNotices(f).length === 1) throw Object.assign(new Error('private transport detail'), { status: 429 });
+    return ok();
+  };
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  const [first, second] = approvalNotices(f).map(({ request }) => request.data);
+  assert.ok(first.uuid);
+  assert.deepEqual(second, first);
+});
+
+test('approval notices cancel the retry when the approval is decided', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  const started = Promise.withResolvers();
+  f.hooks.createMessage = () => {
+    started.resolve();
+    throw Object.assign(new Error('temporarily unavailable'), { status: 503 });
+  };
+  f.emit('approval/asked', approvalAsk);
+  await started.promise;
+  await new Promise(setImmediate);
+  f.emit('approval/decided', { id: approvalAsk.id, outcome: 'allowed-once' });
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 1);
+});
+
+test('approval notices stop on a permanent failure and log only a safe code', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  f.hooks.createMessage = () => { throw new Error('private transport detail'); };
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 1);
+  assert.ok(f.log.some(({ text }) => text.includes('APPROVAL_NOTIFICATION_FAILED')));
+  assert.ok(f.log.every(({ text }) => !text.includes('private transport detail')));
+});
+
+test('approval notices recheck pending state and authorization after observing a pending approval', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await startApprovalTurn(f);
+  let probes = 0;
+  f.hooks.sessionState = () => ({ pendingInput: ++probes === 1 ? ['approval'] : [] });
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  assert.equal(probes, 2);
+  assert.equal(approvalNotices(f).length, 0);
+
+  probes = 0;
+  f.hooks.sessionState = () => {
+    if (++probes === 2) f.config.allowOpenIds = 'ou_other';
+    return { pendingInput: ['approval'] };
+  };
+  f.emit('approval/asked', { ...approvalAsk, id: 'withdrawn-during-probe' });
+  await f.bridge.idle();
+  assert.equal(probes, 2);
+  assert.equal(approvalNotices(f).length, 0);
+});
+
 function questionSessions(fixture) {
   const second = { session: { id: 't', cwd: '/other', header: { title: 'Second' } } };
   fixture.sessions.push({ sessionId: 't', title: 'Second', cwd: fixture.sessions[0].cwd });
@@ -176,6 +381,7 @@ test('watches private chats on interaction, isolates card actions and persists m
   f.config.allowOpenIds += '；ou_owner';
   const second = questionSessions(f);
   await f.bridge.receive(dm('status', '/status'));
+  await f.bridge.idle();
   assert.deepEqual((await f.readState()).questionState.subscriptions.map(item => item.sessionId), ['s']);
   const watched = f.bridge.onQuestion(ask(f.agent, 'first'), () => new Promise(() => {}));
   await new Promise(setImmediate);
@@ -227,21 +433,21 @@ test('group question controls require live opt-in and send only to the subscribe
   await f.bridge.receive(group('disabled', '/watch'));
   assert.match(f.texts('disabled')[0], /当前聊天未启用/);
   await f.bridge.receive(group('nav-off', '/sessions'));
-  assert.doesNotMatch(f.replies('nav-off', 'interactive')[0].request.data.content, /"取关"|"关注"/);
+  assert.doesNotMatch(JSON.stringify(cardKitMenu(f, 'nav-off').card), /"取关"|"关注"/);
   assert.deepEqual((await f.readState()).questionState.subscriptions, []);
   f.config.groupQuestionNotifications = true;
   await f.bridge.reconfigure();
   await f.bridge.receive(group('nav-on', '/sessions'));
-  const { request } = f.replies('nav-on', 'interactive')[0];
-  const card = JSON.parse(request.data.content);
-  const buttons = cardButtons(card);
+  const { buttons, event, entityId } = cardKitMenu(f, 'nav-on');
   const unwatch = buttons.find(item => item.action === 'unwatch' && item.id === 's');
-  const menuId = `reply-${f.calls.findIndex(call => call.request === request) + 1}`;
-  const click = value => f.bridge.onAction({ openId: 'owner', chatId: 'chat', messageId: menuId, value });
+  const click = value => f.bridge.onAction({ ...event, value });
   assert.equal((await click({ ...unwatch, id: 'missing' })).toast.type, 'error');
-  assert.equal((await click(unwatch)).toast.type, 'success');
-  const watch = { ...unwatch, action: 'watch' };
-  assert.equal((await click(watch)).toast.type, 'success');
+  assert.equal((await click(unwatch)).toast.type, 'info');
+  await f.bridge.idle();
+  const watch = cardButtons(cardKitUpdates(f, entityId).at(-1).card).find(item => item.action === 'watch' && item.id === 's');
+  assert.ok(watch);
+  assert.equal((await click(watch)).toast.type, 'info');
+  await f.bridge.idle();
   const desktop = Promise.withResolvers();
   const waiting = f.bridge.onQuestion(ask(f.agent, 'group-call'), () => desktop.promise);
   await new Promise(setImmediate);
@@ -523,32 +729,63 @@ test('serializes one chat through a failed dispatch and admits the next chat ind
   assert.deepEqual(f.prompts.map(prompt => prompt.content[0].text), ['blocked', 'different chat', 'after refusal']);
 });
 
-function cardButtons(card) {
-  function values(element) {
-    if (element.tag === 'button') return [element.value];
-    return [...(element.elements ?? []), ...(element.actions ?? []), ...(element.columns ?? [])].flatMap(values);
+function cardButtonElements(card) {
+  function buttons(element) {
+    if (element.tag === 'button') return [element];
+    return [...(element.elements ?? []), ...(element.actions ?? []), ...(element.columns ?? [])].flatMap(buttons);
   }
-  return values(card);
+  return buttons(card.body ?? card);
 }
 
-function menuEvent(fixture, trigger) {
+function cardButtons(card) {
+  return cardButtonElements(card).map(button => button.value ?? button.behaviors.find(behavior => behavior.type === 'callback').value);
+}
+
+function menuReply(fixture, trigger, index) {
   const replies = fixture.replies(trigger, 'interactive');
-  assert.equal(replies.length, 1);
-  const [{ request }] = replies;
+  if (index === undefined) assert.equal(replies.length, 1);
+  const reply = replies[index ?? 0];
+  assert.ok(reply);
   return {
-    messageId: `reply-${fixture.calls.indexOf(replies[0]) + 1}`,
-    chatId: 'chat', openId: 'owner',
-    buttons: cardButtons(JSON.parse(request.data.content)),
+    event: { messageId: `reply-${fixture.calls.indexOf(reply) + 1}`, chatId: 'chat', openId: 'owner' },
+    content: JSON.parse(reply.request.data.content),
   };
 }
 
-function patchedButtons(fixture) {
-  const { request } = fixture.calls.findLast(({ kind }) => kind === 'patch');
+function menuEvent(fixture, trigger, index) {
+  const { event, content } = menuReply(fixture, trigger, index);
+  assert.ok(content.elements);
+  return { ...event, buttons: cardButtons(content) };
+}
+
+function cardKitMenu(fixture, trigger, index) {
+  const { event, content } = menuReply(fixture, trigger, index);
+  const entityId = content.data?.card_id;
+  assert.ok(entityId);
+  assert.deepEqual(content, { type: 'card', data: { card_id: entityId } });
+  const create = fixture.calls.find(({ kind }, index) => kind === 'card' && `entity-${index + 1}` === entityId);
+  assert.ok(create);
+  assert.equal(create.request.data.type, 'card_json');
+  const card = JSON.parse(create.request.data.data);
+  assert.equal(card.schema, '2.0');
+  return { event, entityId, card, buttons: cardButtons(card) };
+}
+
+function cardKitUpdates(fixture, entityId) {
+  return fixture.calls.filter(({ kind, request }) => kind === 'cardUpdate' && request.path.card_id === entityId)
+    .map(({ request }) => {
+      assert.equal(request.data.card.type, 'card_json');
+      return { sequence: request.data.sequence, card: JSON.parse(request.data.card.data) };
+    });
+}
+
+function patchedButtons(fixture, messageId) {
+  const { request } = fixture.calls.findLast(({ kind, request }) => kind === 'patch' && request.path.message_id === messageId);
   return cardButtons(JSON.parse(request.data.content));
 }
 
 test('navigation paginates, refreshes in place, and enforces owner, card, chat, and current workspace', async t => {
-  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
   f.agent.status = 'running';
   for (let index = 0; index < 7; ++index) f.workspaces.push({ id: `w${index}`, title: `Repo ${index}` });
   f.workspaces[0].id = '1';
@@ -556,37 +793,357 @@ test('navigation paginates, refreshes in place, and enforces owner, card, chat, 
   f.workspaces[0].sessionIds.push('1');
   f.sessions.push({ sessionId: '1', title: 'Numeric session ID', cwd: f.sessions[0].cwd });
   await f.bridge.receive(message('menu', '/workspace'));
-  const { buttons, ...event } = menuEvent(f, 'menu');
+  const { buttons, event, entityId } = cardKitMenu(f, 'menu');
   const next = buttons.find(button => button.action === 'page');
   for (const overrides of [{ openId: 'other' }, { chatId: 'elsewhere' }, { messageId: 'old-card' }]) {
     assert.equal((await f.bridge.onAction({ ...event, ...overrides, value: next })).toast.type, 'error');
   }
   assert.equal((await f.bridge.onAction({ ...event, value: { ...next, page: '1' } })).toast.content, '操作不可用。');
   assert.equal((await f.bridge.onAction({ ...event, value: { ...next, action: 'switch' } })).toast.content, '操作不可用。');
-  assert.equal(f.calls.filter(call => call.kind === 'patch').length, 0);
-  assert.equal((await f.bridge.onAction({ ...event, value: next })).toast.type, 'success');
-  const secondPage = patchedButtons(f);
+  assert.deepEqual(cardKitUpdates(f, entityId), []);
+  assert.equal((await f.bridge.onAction({ ...event, value: next })).toast.type, 'info');
+  await f.bridge.idle();
+  const secondPage = cardButtons(cardKitUpdates(f, entityId).at(-1).card);
   assert.ok(secondPage.some(button => button.id === 'w6'));
   const previous = secondPage.find(button => button.action === 'page');
-  assert.equal((await f.bridge.onAction({ ...event, value: previous })).toast.type, 'success');
-  const refreshed = patchedButtons(f);
-  assert.equal((await f.bridge.onAction({ ...event, value: refreshed.find(button => button.action === 'refresh') })).toast.type, 'success');
-  assert.equal((await f.bridge.onAction({ ...event, value: refreshed.find(button => button.id === '1') })).toast.type, 'success');
-  const sessionButtons = patchedButtons(f);
-  assert.match(f.calls.findLast(call => call.kind === 'patch').request.data.content, /运行中/);
-  const switchButton = sessionButtons.find(button => button.action === 'switch' && button.id === '1');
-  assert.equal((await f.bridge.onAction({ ...event, value: { ...switchButton, id: 'missing-session' } })).toast.type, 'error');
-  assert.equal((await f.bridge.onAction({ ...event, value: switchButton })).toast.type, 'success');
+  assert.equal((await f.bridge.onAction({ ...event, value: previous })).toast.type, 'info');
+  await f.bridge.idle();
+  const firstPage = cardButtons(cardKitUpdates(f, entityId).at(-1).card);
+  const refresh = firstPage.find(button => button.action === 'refresh');
+  assert.equal((await f.bridge.onAction({ ...event, value: refresh })).toast.type, 'info');
+  await f.bridge.idle();
+  const refreshed = cardButtons(cardKitUpdates(f, entityId).at(-1).card);
+  const enter = refreshed.find(button => button.id === '1');
+  assert.equal((await f.bridge.onAction({ ...event, value: { ...enter, id: 'missing' } })).toast.type, 'error');
+  assert.equal((await f.bridge.onAction({ ...event, value: enter })).toast.type, 'info');
+  await f.bridge.idle();
+  const updates = cardKitUpdates(f, entityId);
+  assert.deepEqual(updates.map(({ sequence }) => sequence), [2, 3, 4, 5]);
+  const confirmation = updates.at(-1).card;
+  assert.equal(confirmation.schema, '2.0');
+  const [result] = confirmation.body.elements[0].columns;
+  assert.equal(result.elements[0].content, '已切换到工作区 `Workspace`');
+  assert.deepEqual(cardButtonElements(confirmation).map(button => [button.text.content, button.disabled]), [
+    ['重新选择', false], ['会话管理', false],
+  ]);
+  const [reselect] = cardButtons(confirmation);
+  assert.equal((await f.readState()).chats.chat.workspaceId, '1');
+  assert.equal((await f.bridge.onAction({ ...event, value: enter })).toast.type, 'error');
+  assert.equal((await f.bridge.onAction({ ...event, value: refresh })).toast.type, 'error');
+  assert.equal((await f.bridge.onAction({ ...event, openId: 'other', value: reselect })).toast.type, 'error');
+  assert.equal(cardKitUpdates(f, entityId).length, 4);
+  assert.equal(f.replies(event.messageId, 'interactive').length, 0);
+  assert.equal(f.calls.filter(call => call.kind === 'patch').length, 0);
+  await f.bridge.receive(message('sessions-menu', '/sessions'));
+  const sessionList = cardKitMenu(f, 'sessions-menu');
+  assert.match(JSON.stringify(sessionList.card), /运行中/);
+  const switchButton = sessionList.buttons.find(button => button.action === 'switch' && button.id === '1');
+  assert.equal((await f.bridge.onAction({ ...sessionList.event, value: { ...switchButton, id: 'missing-session' } })).toast.type, 'error');
+  assert.equal((await f.bridge.onAction({ ...sessionList.event, value: switchButton })).toast.type, 'info');
+  await f.bridge.idle();
   assert.equal((await f.readState()).chats.chat.sessionId, '1');
-  const newButton = sessionButtons.find(button => button.action === 'new');
-  assert.equal((await f.bridge.onAction({ ...event, value: newButton })).toast.type, 'success');
+  await f.bridge.receive(message('sessions-for-new', '/sessions'));
+  const listForNew = cardKitMenu(f, 'sessions-for-new');
+  const newButton = listForNew.buttons.find(button => button.action === 'new');
+  assert.equal((await f.bridge.onAction({ ...listForNew.event, value: newButton })).toast.type, 'info');
+  await f.bridge.idle();
   assert.deepEqual(f.creations, [{ workspaceId: '1' }]);
+  assert.ok(cardButtons(cardKitUpdates(f, listForNew.entityId).at(-1).card).some(button => button.action === 'new'));
   await f.bridge.receive(message('change', '/use empty'));
-  assert.equal((await f.bridge.onAction({ ...event, value: switchButton })).toast.content, '菜单已过期或无权操作，请重新发送命令。');
-  assert.ok(f.calls.filter(call => call.kind === 'patch').every(call => call.request.path.message_id === event.messageId));
+  const refreshSession = listForNew.buttons.find(button => button.action === 'refresh');
+  assert.equal((await f.bridge.onAction({ ...listForNew.event, value: refreshSession })).toast.content, '菜单已过期或无权操作，请重新发送命令。');
+  assert.equal(cardKitUpdates(f, listForNew.entityId).length, 1);
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  await f.bridge.idle();
+  const debug = await readFile(join(f.dir, 'debug.log'), 'utf8');
+  assert.ok(!debug.includes(refreshed.find(button => button.id === '1').token));
+  const entries = debug.trim().split('\n').map(JSON.parse);
+  const saved = entries.find(row => row.source === 'callback' && row.stage === 'workspace-saved' && row.action === 'use');
+  const trace = entries.filter(row => row.traceId === saved.traceId);
+  assert.deepEqual(trace.map(row => row.stage), ['callback-received', 'callback-accepted', 'workspace-save-start', 'workspace-saved', 'callback-response', 'card-send-start', 'card-send-result']);
+  assert.equal(trace[3].workspaceId, '1');
+  assert.equal(trace[4].toast, 'info');
+  assert.equal(trace[4].deferred, true);
+  assert.equal(trace[5].operation, 'cardkit-update');
+  assert.equal(trace[6].businessCode, 0);
   await f.bridge.stop();
   assert.equal(await f.bridge.onAction({ ...event, value: switchButton }), undefined);
 });
+
+async function openSessionList(f) {
+  f.sessions.push({ sessionId: 't', title: 'Second', cwd: f.workspaces[0].path });
+  await f.bridge.receive(message('session-select', '/sessions', { chatType: 'p2p' }));
+  const { buttons, event, entityId, card } = cardKitMenu(f, 'session-select');
+  const select = buttons.find(button => button.action === 'switch' && button.id === 't');
+  assert.ok(select, 'the second session is available to switch to');
+  return { buttons, event, entityId, card, select, click: value => f.bridge.onAction({ ...event, value }) };
+}
+
+async function confirmSession(f) {
+  const list = await openSessionList(f);
+  assert.equal((await list.click(list.select)).toast.type, 'info');
+  await f.bridge.idle();
+  const reselect = cardButtons(cardKitUpdates(f, list.entityId).at(-1).card).find(button => button.action === 'reselect');
+  assert.ok(reselect);
+  return { ...list, reselect };
+}
+
+test('session selection acknowledges before replacing the original CardKit list with confirmation', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { buttons, event, entityId, card, select, click } = await openSessionList(f);
+  assert.match(JSON.stringify(card), /选择会话/);
+  assert.ok(buttons.some(button => button.action === 'watch'));
+  assert.equal((await click(select)).toast.type, 'info');
+  assert.deepEqual(cardKitUpdates(f, entityId), []);
+  await f.bridge.idle();
+  const [confirmation] = cardKitUpdates(f, entityId);
+  assert.equal(confirmation.sequence, 2);
+  assert.match(JSON.stringify(confirmation.card), /已切换到会话 `Second`/);
+  assert.deepEqual(cardButtons(confirmation.card).map(button => button.action), ['reselect']);
+  assert.deepEqual(cardButtonElements(confirmation.card).map(button => [button.text.content, button.disabled]), [['重新选择', false]]);
+  assert.equal((await f.readState()).chats.chat.sessionId, 't');
+  assert.equal((await click(select)).toast.type, 'error');
+  assert.equal((await click(buttons.find(button => button.action === 'watch'))).toast.type, 'error');
+  assert.equal(cardKitUpdates(f, entityId).length, 1);
+  assert.equal(f.replies(event.messageId, 'interactive').length, 0);
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+});
+
+test('switching from an older card keeps the latest numeric session mapping', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { select, click } = await openSessionList(f);
+  f.sessions.push({ sessionId: 'latest', title: 'Latest', cwd: f.workspaces[0].path, updatedAt: 100 });
+  await f.bridge.receive(message('latest-list', '/sessions'));
+  const ids = (await f.readState()).chats.chat.sessions.map(item => item.id);
+  assert.ok(ids.includes('latest'));
+  assert.equal((await click(select)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.equal((await f.readState()).chats.chat.sessionId, 't');
+  assert.deepEqual((await f.readState()).chats.chat.sessions.map(item => item.id), ids);
+  await f.bridge.receive(message('numeric-switch', `/switch ${ids.indexOf('latest') + 1}`));
+  assert.equal((await f.readState()).chats.chat.sessionId, 'latest');
+});
+
+test('stopping during session binding persistence skips the confirmation update', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { select, click, entityId } = await openSessionList(f);
+  await f.bridge.idle();
+  const committing = f.gate();
+  const rename = fs.rename;
+  const restore = mockBuiltin(t, fs, 'rename', async (from, to) => {
+    if (to === f.statePath) await committing.wait();
+    return rename(from, to);
+  });
+  try {
+    const switching = click(select);
+    await committing.entered;
+    const stop = f.bridge.stop();
+    committing.release();
+    assert.equal(await switching, undefined);
+    await stop;
+    assert.deepEqual(cardKitUpdates(f, entityId), []);
+  } finally {
+    restore();
+  }
+});
+
+test('a failed session confirmation PUT preserves the binding and allows the original switch to retry', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, select, click } = await openSessionList(f);
+  f.hooks.cardUpdate = () => ({ code: 722 });
+  assert.equal((await click(select)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.equal((await f.readState()).chats.chat.sessionId, 't');
+  assert.deepEqual(f.texts(event.messageId), ['会话已切换，卡片更新失败，请重试。']);
+  delete f.hooks.cardUpdate;
+  assert.equal((await click(select)).toast.type, 'info');
+  await f.bridge.idle();
+  const updates = cardKitUpdates(f, entityId);
+  assert.deepEqual(updates.map(update => update.sequence), [2, 3]);
+  assert.deepEqual(updates[1].card, updates[0].card);
+  assert.equal((await f.readState()).chats.chat.sessionId, 't');
+});
+
+test('session reselect works when the confirmation PUT times out after Feishu may have applied it', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, select, click } = await openSessionList(f);
+  f.hooks.cardUpdate = () => { throw Object.assign(new Error('transport timed out'), { code: 'ETIMEDOUT' }); };
+  assert.equal((await click(select)).toast.type, 'info');
+  await f.bridge.idle();
+  const [attempt] = cardKitUpdates(f, entityId);
+  const [reselect] = cardButtons(attempt.card);
+  assert.equal(reselect.action, 'reselect');
+  delete f.hooks.cardUpdate;
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.notEqual(cardKitMenu(f, event.messageId).entityId, entityId);
+  const updates = cardKitUpdates(f, entityId);
+  assert.deepEqual(updates.map(update => update.sequence), [2, 3]);
+  assert.deepEqual(cardButtonElements(updates.at(-1).card).map(button => button.disabled), [true]);
+});
+
+test('session reselect retries a failed list reply and disables only the original confirmation', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, reselect, click } = await confirmSession(f);
+  f.hooks.reply = () => ({ code: 722 });
+  assert.deepEqual((await click(reselect)).toast, { type: 'error', content: '列表发送失败，请重试。' });
+  assert.equal(f.replies(event.messageId, 'interactive').length, 1);
+  assert.equal(cardKitUpdates(f, entityId).length, 1);
+  f.config.enableFeishuCard = false;
+  delete f.hooks.reply;
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
+  const [failed, sent] = f.replies(event.messageId, 'interactive');
+  assert.equal(failed.request.data.uuid, sent.request.data.uuid);
+  assert.equal(failed.request.data.content, sent.request.data.content);
+  const list = cardKitMenu(f, event.messageId, 1);
+  assert.notEqual(list.entityId, entityId);
+  assert.notEqual(list.buttons[0].token, reselect.token);
+  assert.match(JSON.stringify(list.card), /选择会话.*当前会话.*Second/);
+  const updates = cardKitUpdates(f, entityId);
+  assert.deepEqual(updates.map(update => update.sequence), [2, 3]);
+  assert.deepEqual(cardButtonElements(updates.at(-1).card).map(button => [button.text.content, button.disabled]), [['重新选择', true]]);
+  await click(reselect);
+  await f.bridge.idle();
+  assert.equal(f.replies(event.messageId, 'interactive').length, 2);
+  assert.equal(cardKitUpdates(f, entityId).length, 2);
+});
+
+test('session reselect retries a failed disable PUT without creating or replying with another list', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, reselect, click } = await confirmSession(f);
+  f.hooks.cardUpdate = () => ({ code: 722 });
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
+  const list = cardKitMenu(f, event.messageId);
+  assert.notEqual(list.entityId, entityId);
+  assert.deepEqual(f.texts(event.messageId), ['列表已发送，按钮状态更新失败。']);
+  delete f.hooks.cardUpdate;
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.equal(f.replies(event.messageId, 'interactive').length, 1);
+  assert.equal(f.calls.filter(call => call.kind === 'card').length, 2);
+  const updates = cardKitUpdates(f, entityId);
+  assert.deepEqual(updates.map(update => update.sequence), [2, 3, 4]);
+  assert.deepEqual(updates.at(-1).card, updates[1].card);
+  assert.deepEqual(cardButtonElements(updates.at(-1).card).map(button => button.disabled), [true]);
+});
+
+test('a slow session reselect reports reply failure after acknowledging and remains retryable', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, reselect, click } = await confirmSession(f);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivery = f.gate();
+  f.hooks.reply = async request => {
+    if (request.data.msg_type === 'interactive') {
+      await delivery.wait(request);
+      return { code: 722 };
+    }
+    return ok({ message_id: `reply-${f.calls.length}` });
+  };
+  const result = click(reselect);
+  const sending = await delivery.entered;
+  assert.equal(sending.path.message_id, event.messageId);
+  t.mock.timers.tick(2400);
+  assert.equal((await result).toast.type, 'info');
+  assert.deepEqual(f.texts(event.messageId), []);
+  t.mock.timers.reset();
+  delivery.release();
+  await f.bridge.idle();
+  assert.deepEqual(f.texts(event.messageId), ['列表发送失败，请重试。']);
+  assert.equal(cardKitUpdates(f, entityId).length, 1);
+  delete f.hooks.reply;
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.equal(f.replies(event.messageId, 'interactive').length, 2);
+  assert.deepEqual(cardButtonElements(cardKitUpdates(f, entityId).at(-1).card).map(button => button.disabled), [true]);
+});
+
+test('session reselect rejects an unconsumed confirmation after changing workspaces', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, reselect, click } = await confirmSession(f);
+  await f.bridge.receive(message('change-workspace', '/use empty'));
+  assert.equal((await f.readState()).chats.chat.workspaceId, 'empty');
+  assert.deepEqual((await click(reselect)).toast, { type: 'error', content: '工作区已切换，请重新打开当前工作区的会话列表。' });
+  assert.equal(f.replies(event.messageId, 'interactive').length, 0);
+  assert.equal(cardKitUpdates(f, entityId).length, 1);
+});
+
+test('session pagination, refresh and subscription retries update the same CardKit list after the ACK', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  for (let index = 0; index < 8; ++index) {
+    f.sessions.push({ sessionId: `extra-${index}`, title: `Extra ${index}`, cwd: f.workspaces[0].path, updatedAt: index + 1 });
+  }
+  await f.bridge.receive(message('session-pages', '/sessions', { chatType: 'p2p' }));
+  const { buttons, event, entityId, card } = cardKitMenu(f, 'session-pages');
+  const click = value => f.bridge.onAction({ ...event, value });
+  const updates = () => cardKitUpdates(f, entityId);
+  const latestCard = () => updates().at(-1).card;
+  const button = (currentCard, action, id) => cardButtons(currentCard).find(value => value.action === action && (id === undefined || value.id === id));
+  const update = async value => {
+    assert.ok(value);
+    const prior = updates().length;
+    assert.equal((await click(value)).toast.type, 'info');
+    assert.equal(updates().length, prior, 'the callback returns before the CardKit PUT');
+    await f.bridge.idle();
+    assert.equal(updates().length, prior + 1);
+  };
+
+  assert.match(JSON.stringify(card), /第 1\/2 页/);
+  await update(button(card, 'page'));
+  assert.match(JSON.stringify(latestCard()), /第 2\/2 页/);
+  await update(button(latestCard(), 'refresh'));
+  assert.match(JSON.stringify(latestCard()), /第 2\/2 页/);
+  const target = button(latestCard(), 'watch');
+  assert.ok(target);
+  assert.equal(button(card, 'watch', target.id), undefined);
+  const subscribed = async () => (await f.readState()).questionState.subscriptions.filter(item => item.sessionId === target.id).length;
+  assert.equal(await subscribed(), 0);
+
+  for (const [action, nextAction, count, feedback] of [
+    ['watch', 'unwatch', 1, '已关注，卡片更新失败，请重试。'],
+    ['unwatch', 'watch', 0, '已取消关注，卡片更新失败，请重试。'],
+  ]) {
+    const value = button(latestCard(), action, target.id);
+    f.hooks.cardUpdate = () => ({ code: 722 });
+    await update(value);
+    assert.equal(await subscribed(), count);
+    assert.equal(f.texts(event.messageId).at(-1), feedback);
+    delete f.hooks.cardUpdate;
+    await update(value);
+    assert.equal(await subscribed(), count);
+    const updated = latestCard();
+    assert.match(JSON.stringify(updated), /第 2\/2 页/);
+    assert.equal(button(updated, action, target.id), undefined);
+    assert.ok(button(updated, nextAction, target.id));
+  }
+  await update(button(latestCard(), 'page'));
+  assert.match(JSON.stringify(latestCard()), /第 1\/2 页/);
+  assert.equal(f.replies('session-pages', 'interactive').length, 1);
+  assert.equal(f.replies(event.messageId, 'interactive').length, 0);
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+});
+
+for (const locked of [false, true]) {
+  test(`stopping a session callback before the ${locked ? 'locked retry' : 'first PUT'} skips that CardKit update`, async t => {
+    const f = await setup(t, { config: { enableFeishuCard: true } });
+    const { select, click, entityId } = await openSessionList(f);
+    const put = Promise.withResolvers();
+    f.hooks.cardUpdate = () => {
+      put.resolve();
+      return { code: 200810 };
+    };
+    assert.equal((await click(select)).toast.type, 'info');
+    assert.deepEqual(cardKitUpdates(f, entityId), []);
+    if (locked) {
+      await put.promise;
+      await new Promise(setImmediate);
+    }
+    await f.bridge.stop();
+    await f.bridge.idle();
+    assert.equal(cardKitUpdates(f, entityId).length, locked ? 1 : 0);
+  });
+}
 
 test('list card positions match the numbered commands after ordering', async t => {
   const f = await setup(t, {
@@ -606,8 +1163,9 @@ test('list card positions match the numbered commands after ordering', async t =
   assert.deepEqual((await f.readState()).chats.chat.workspaces.map(item => item.id), ['w', 'empty']);
   const dm = (id, text) => message(id, text, { chatType: 'p2p' });
   await f.bridge.receive(dm('session-order', '/sessions'));
-  const card = f.replies('session-order', 'interactive')[0].request.data.content;
+  const card = JSON.stringify(cardKitMenu(f, 'session-order').card);
   assert.match(card, /当前工作区.*当前会话.*1\. Session.*2\. Running item.*3\. Latest idle.*4\. Older item/);
+  await assert.rejects(readFile(join(f.dir, 'debug.log'), 'utf8'), { code: 'ENOENT' });
   assert.deepEqual((await f.readState()).chats.chat.sessions.map(item => item.id), ['s', 'running', 'latest', 'older']);
   await f.bridge.receive(dm('watch-number', '/watch 2'));
   assert.match(f.texts('watch-number')[0], /已关注：Running item/);
@@ -623,50 +1181,192 @@ test('help tabs and read-only shortcuts keep navigation tied to the original cal
   const { buttons, ...event } = menuEvent(f, 'help-card');
   const click = value => f.bridge.onAction({ ...event, value });
   const select = (items, id) => items.find(button => button.id === id);
+  const switchTab = async (target, value) => {
+    assert.equal(value.action, 'help-tab');
+    const prior = f.calls.length;
+    const response = await f.bridge.onAction({ ...target, value });
+    assert.deepEqual({ toast: response.toast.type, calls: f.calls.slice(prior).map(call => call.kind) },
+      { toast: 'info', calls: [] }, 'the callback returns an info ACK before the IM PATCH');
+    assert.equal(response.card, undefined);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.calls.length, prior, 'the IM PATCH is delayed after the ACK');
+    await f.bridge.idle();
+    const updates = f.calls.slice(prior);
+    assert.deepEqual(updates.map(call => call.kind), ['patch']);
+    const [{ request }] = updates;
+    assert.equal(request.path.message_id, target.messageId);
+    const card = JSON.parse(request.data.content);
+    assert.equal(card.schema, undefined);
+    assert.equal(card.header.template, 'blue');
+    assert.equal(card.config.update_multi, true);
+    const tabs = cardButtonElements(card).filter(button => button.value.action === 'help-tab');
+    assert.deepEqual(tabs.map(button => button.value.id), ['sessions', 'questions', 'maintenance']);
+    assert.deepEqual(tabs.filter(button => button.type === 'primary').map(button => button.value.id), [value.id]);
+    return cardButtons(card);
+  };
   assert.equal((await f.bridge.onAction({ ...event, openId: 'other', value: select(buttons, 'questions') })).toast.type, 'error');
   assert.equal((await click({ ...select(buttons, 'questions'), id: 'unknown' })).toast.type, 'error');
   assert.equal((await click({ ...select(buttons, 'workspaces'), id: 'new' })).toast.type, 'error');
   assert.ok(!buttons.some(button => button.id === 'new'));
   assert.equal((await click(select(buttons, 'workspaces'))).toast.type, 'success');
-  assert.equal((await click(patchedButtons(f).find(button => button.action === 'help-back'))).toast.type, 'success');
-  assert.equal((await click(patchedButtons(f).find(button => button.action === 'help-open' && button.id === 'sessions'))).toast.type, 'success');
-  assert.equal((await click(patchedButtons(f).find(button => button.action === 'help-back'))).toast.type, 'success');
-  await click(select(patchedButtons(f), 'questions'));
-  const questions = patchedButtons(f);
-  await click(select(questions, 'watching'));
-  assert.match(f.texts(event.messageId).at(-1), /关注的会话/);
-  await click(select(questions, 'pending'));
-  assert.match(f.texts(event.messageId).at(-1), /没有待回答/);
-  await click(select(questions, 'maintenance'));
-  await click(select(patchedButtons(f), 'status'));
-  assert.match(f.texts(event.messageId).at(-1), /排队/);
+  assert.equal(f.replies('help-card', 'interactive').length, 2);
+  assert.equal(f.replies(event.messageId, 'interactive').length, 0);
+  const workspace = cardKitMenu(f, 'help-card', 1);
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  const back = workspace.buttons.find(button => button.action === 'help-back');
+  assert.equal((await f.bridge.onAction({ ...workspace.event, value: back })).toast.type, 'success');
+  assert.equal(f.replies('help-card', 'interactive').length, 3);
+  assert.equal(f.replies(workspace.event.messageId, 'interactive').length, 0);
+  assert.deepEqual(cardKitUpdates(f, workspace.entityId), []);
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  const { buttons: newButtons, ...newHelp } = menuEvent(f, 'help-card', 2);
+  assert.notEqual(newButtons[0].token, buttons[0].token);
+  const clickNew = value => f.bridge.onAction({ ...newHelp, value });
+  assert.ok(select(await switchTab(event, select(buttons, 'questions')), 'pending'));
+  assert.equal((await clickNew(newButtons.find(button => button.action === 'help-open' && button.id === 'sessions'))).toast.type, 'success');
+  assert.equal(f.replies('help-card', 'interactive').length, 4);
+  const sessionList = cardKitMenu(f, 'help-card', 3);
+  assert.match(JSON.stringify(sessionList.card), /选择会话/);
+  assert.equal(f.replies(newHelp.messageId, 'interactive').length, 0);
+  assert.equal(f.calls.some(call => call.kind === 'patch' && call.request.path.message_id === newHelp.messageId), false);
+  const sessionBack = sessionList.buttons.find(button => button.action === 'help-back');
+  assert.equal((await f.bridge.onAction({ ...sessionList.event, value: sessionBack })).toast.type, 'success');
+  assert.equal(f.replies('help-card', 'interactive').length, 5);
+  assert.equal(f.replies(sessionList.event.messageId, 'interactive').length, 0);
+  assert.deepEqual(cardKitUpdates(f, sessionList.entityId), []);
+  const returnedHelp = menuEvent(f, 'help-card', 4);
+  assert.notEqual(returnedHelp.buttons[0].token, newButtons[0].token);
+  const questions = await switchTab(newHelp, select(newButtons, 'questions'));
+  await clickNew(select(questions, 'watching'));
+  assert.match(f.texts(newHelp.messageId).at(-1), /关注的会话/);
+  await clickNew(select(questions, 'pending'));
+  assert.match(f.texts(newHelp.messageId).at(-1), /没有待回答/);
+  const maintenance = await switchTab(newHelp, select(questions, 'maintenance'));
+  await clickNew(select(maintenance, 'status'));
+  assert.match(f.texts(newHelp.messageId).at(-1), /排队/);
+  const sessions = await switchTab(newHelp, select(maintenance, 'sessions'));
+  assert.ok(sessions.some(button => button.action === 'help-open' && button.id === 'sessions'));
   await f.bridge.receive(message('group-help', '/help', { chatType: 'group' }));
   const { buttons: groupButtons, ...group } = menuEvent(f, 'group-help');
-  await f.bridge.onAction({ ...group, value: select(groupButtons, 'questions') });
-  await f.bridge.onAction({ ...group, value: select(patchedButtons(f), 'pending') });
+  const groupQuestions = await switchTab(group, select(groupButtons, 'questions'));
+  await f.bridge.onAction({ ...group, value: select(groupQuestions, 'pending') });
   assert.match(f.texts(group.messageId).at(-1), /当前聊天未启用/);
 });
 
-test('a slow help list callback acknowledges the click before updating the card', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('a failed help tab PATCH replies to the help card and the same button can retry', async t => {
   const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('help-tab-retry', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'help-tab-retry');
+  const value = buttons.find(button => button.action === 'help-tab' && button.id === 'questions');
+  const click = () => f.bridge.onAction({ ...event, value });
+  const patches = () => f.calls.filter(call => call.kind === 'patch');
+
+  f.hooks.patch = () => ({ code: 722 });
+  assert.equal((await click()).toast.type, 'info');
+  assert.deepEqual(f.texts(event.messageId), []);
+  await f.bridge.idle();
+  assert.equal(patches().length, 1);
+  assert.deepEqual(f.texts(event.messageId), ['帮助卡切换失败，请重试。']);
+  assert.deepEqual(f.texts('help-tab-retry'), []);
+
+  delete f.hooks.patch;
+  assert.equal((await click()).toast.type, 'info');
+  await f.bridge.idle();
+  assert.deepEqual(patches().map(({ request }) => request.path.message_id), [event.messageId, event.messageId]);
+  assert.ok(patchedButtons(f, event.messageId).some(button => button.action === 'help-open' && button.id === 'pending'));
+  assert.deepEqual(f.texts(event.messageId), ['帮助卡切换失败，请重试。']);
+  assert.equal(f.replies('help-tab-retry', 'interactive').length, 1);
+});
+
+test('stopping after a help tab ACK skips the delayed IM PATCH', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('help-tab-stop', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'help-tab-stop');
+  const value = buttons.find(button => button.action === 'help-tab' && button.id === 'questions');
+  assert.equal((await f.bridge.onAction({ ...event, value })).toast.type, 'info');
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  await f.bridge.stop();
+  await f.bridge.idle();
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  assert.deepEqual(f.texts(event.messageId), []);
+});
+
+test('reconnecting drops queued help clicks and late failure replies from the old connection', async t => {
+  const config = { appId: 'test-app', appSecret: 'first-secret', allowOpenIds: 'owner', enableFeishuCard: true };
+  let connections = 0;
+  const f = await setup(t, {
+    start: false,
+    makeExtras: ({ connection: _unused, ...extras }) => ({
+      ...extras,
+      readConfig: () => config,
+      async connectFeishu() { connections++; return f.newConnection(); },
+    }),
+  });
+  await f.bridge.start();
+  await f.bridge.receive(message('help-reconnect', '/help'));
+  const { buttons, ...event } = menuEvent(f, 'help-reconnect');
+  const click = id => f.bridge.onAction({ ...event, value: buttons.find(button => button.id === id) });
+  const pendingPatch = f.gate();
+  f.hooks.patch = async () => {
+    await pendingPatch.wait();
+    return { code: 722 };
+  };
+  assert.equal((await click('questions')).toast.type, 'info');
+  await pendingPatch.entered;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const queued = click('maintenance');
+  t.mock.timers.tick(2400);
+  assert.equal((await queued).toast.type, 'info');
+  config.appSecret = 'second-secret';
+  await f.bridge.reconfigure();
+  assert.equal(connections, 2);
+  pendingPatch.release();
+  await f.bridge.idle();
+  assert.deepEqual(f.calls.filter(call => call.kind === 'patch').map(call => call.request.path.message_id), [event.messageId]);
+  assert.deepEqual(f.texts(event.messageId), []);
+});
+
+test('skips an interactive workspace list while the transport is unavailable', async t => {
+  const f = await setup(t, { start: false, config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('offline-workspaces', '/workspaces'));
+  assert.equal(f.replies('offline-workspaces', 'interactive').length, 0);
+  assert.equal(f.calls.some(call => call.kind === 'card'), false);
+});
+
+test('a slow help shortcut acknowledges the click before delivering the new CardKit list', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
   await f.bridge.receive(message('slow-help', '/help'));
   const { buttons, ...event } = menuEvent(f, 'slow-help');
   const query = f.gate();
   f.services.sessionController.list = async () => { await query.wait(); return { items: f.sessions }; };
-  const patch = f.gate();
-  f.hooks.patch = () => patch.wait();
+  const creation = f.gate();
+  f.hooks.card = async request => {
+    const entityId = `entity-${f.calls.length}`;
+    await creation.wait(request);
+    return ok({ card_id: entityId });
+  };
   const result = f.bridge.onAction({ ...event, value: buttons.find(button => button.action === 'help-open' && button.id === 'sessions') });
   await query.entered;
   t.mock.timers.tick(2400);
   assert.match((await result).toast.content, /正在处理/);
+  assert.equal(f.replies('slow-help', 'interactive').length, 1);
+  assert.equal(f.calls.some(call => call.kind === 'card'), false);
   query.release();
-  await patch.entered;
-  patch.release();
+  const created = await creation.entered;
+  assert.equal(created.data.type, 'card_json');
+  creation.release();
+  await f.bridge.idle();
+  assert.match(JSON.stringify(cardKitMenu(f, 'slow-help', 1).card), /选择会话/);
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  const debug = (await readFile(join(f.dir, 'debug.log'), 'utf8')).trim().split('\n').map(JSON.parse);
+  const trace = debug.filter(row => row.source === 'callback');
+  assert.ok(trace.findIndex(row => row.stage === 'callback-response' && row.deferred) < trace.findIndex(row => row.stage === 'card-send-start'));
+  assert.equal(trace.find(row => row.stage === 'callback-response').toast, 'info');
 });
 
-test('stopping the bridge while a help shortcut loads prevents a late card update', async t => {
-  const f = await setup(t, { config: { enableFeishuCard: true } });
+test('stopping the bridge while a help shortcut loads prevents a late CardKit list', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
   await f.bridge.receive(message('help-before-stop', '/help'));
   const { buttons, ...event } = menuEvent(f, 'help-before-stop');
   const query = f.gate();
@@ -677,11 +1377,14 @@ test('stopping the bridge while a help shortcut loads prevents a late card updat
   const stop = f.bridge.stop();
   query.release();
   await Promise.all([stop, result]);
-  assert.ok(!f.calls.some(call => call.kind === 'patch'));
+  await f.bridge.idle();
+  assert.equal(f.replies('help-before-stop', 'interactive').length, 1);
+  assert.equal(f.calls.some(call => ['card', 'cardUpdate', 'patch'].includes(call.kind)), false);
+  assert.match(await readFile(join(f.dir, 'debug.log'), 'utf8'), /card-send-skipped/);
 });
 
 test('reports failed navigation or card action and falls back to text', async t => {
-  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
   f.hooks.reply = request => {
     if (request.path.message_id.startsWith('bad-menu') && request.data.msg_type === 'interactive') return { code: 722 };
     return ok({ message_id: `reply-${f.calls.length}` });
@@ -691,7 +1394,7 @@ test('reports failed navigation or card action and falls back to text', async t 
   await f.bridge.receive(message('bad-menu-help', '/help'));
   assert.match(f.texts('bad-menu-help')[0], /\/resend/);
   await f.bridge.receive(message('menu', '/list'));
-  const { buttons, ...event } = menuEvent(f, 'menu');
+  const { buttons, event } = cardKitMenu(f, 'menu');
   f.services.sessionController.create = async () => { throw Object.assign(new Error('secret'), { code: 723 }); };
   const result = await f.bridge.onAction({ ...event, value: buttons.find(button => button.action === 'new') });
   assert.deepEqual(result.toast, { type: 'error', content: '操作失败，请重试。' });
@@ -699,6 +1402,20 @@ test('reports failed navigation or card action and falls back to text', async t 
   assert.match(log, /"stage":"navigation-send","errorCode":722/);
   assert.match(log, /"stage":"navigation-action","errorCode":723/);
   assert.doesNotMatch(log, /secret/);
+  f.hooks.cardUpdate = () => {
+    throw Object.assign(new Error('secret'), { response: { status: 429, data: { code: 724 }, headers: { 'x-request-id': 'request-724', authorization: 'secret' } } });
+  };
+  const refresh = buttons.find(button => button.action === 'refresh');
+  assert.equal((await f.bridge.onAction({ ...event, value: refresh })).toast.type, 'info');
+  await f.bridge.idle();
+  f.hooks.cardUpdate = () => { throw { response: { status: 500, headers: { 'x-tt-logid': 'trace-500' } } }; };
+  assert.equal((await f.bridge.onAction({ ...event, value: refresh })).toast.type, 'info');
+  await f.bridge.idle();
+  const debug = await readFile(join(f.dir, 'debug.log'), 'utf8');
+  assert.doesNotMatch(debug, /secret|authorization/);
+  const failures = debug.trim().split('\n').map(JSON.parse).filter(row => row.stage === 'card-send-result' && row.failed);
+  assert.ok(failures.some(row => row.businessCode === 722));
+  assert.ok(failures.some(row => row.businessCode === 724 && row.httpStatus === 429 && row.requestId === 'request-724'));
 });
 
 test('handles plain commands, filters internal sessions, and creates a session from the current cwd', async t => {
@@ -1332,7 +2049,7 @@ test('bounds recent results and deduplication state when persisted history is al
 });
 
 test('connects with current config, restarts on credential change, and invalidates the previous card menu', async t => {
-  const credentials = { allowOpenIds: 'owner', enableFeishuCard: true };
+  const credentials = { allowOpenIds: 'owner,ou_owner', enableFeishuCard: true };
   const connections = [];
   const f = await setup(t, {
     start: false,
@@ -1371,12 +2088,16 @@ test('connects with current config, restarts on credential change, and invalidat
   await callbacks.onNotice({ kind: 'bot-added', chatId: 'chat' });
   assert.equal(f.calls.length, 0);
   await callbacks.onMessage(message('menu', '/workspace'));
-  const { buttons, ...event } = menuEvent(f, 'menu');
-  await callbacks.onMessage(message('admitted'));
+  const { buttons, event } = cardKitMenu(f, 'menu');
+  await callbacks.onMessage(message('admitted', 'hello', { openId: approverOpenId }));
   f.claim(0, 1);
   await f.bridge.idle();
   await f.bridge.reconfigure();
   assert.equal(connections.length, 1, 'same credentials leave the socket alone');
+  const approvalSend = f.gate();
+  f.hooks.createMessage = request => approvalSend.wait(request);
+  f.emit('approval/asked', approvalAsk);
+  await approvalSend.entered;
   const originalStop = connection.stop;
   connection.stop = async () => {
     await originalStop();
@@ -1393,6 +2114,9 @@ test('connects with current config, restarts on credential change, and invalidat
   assert.ok(!persisted.includes('first-secret'));
   assert.ok(!persisted.includes(credentials.appSecret));
   assert.equal(f.prompts.length, 1, 'reconnect must not resubmit in-flight work');
+  const drained = await Promise.race([f.bridge.idle().then(() => true), new Promise(resolve => setTimeout(resolve, 150, false))]);
+  approvalSend.release();
+  assert.equal(drained, true, 'credential rotation cancels an approval send from the previous connection');
 });
 
 test('stops a socket which completes after bridge shutdown', async t => {
@@ -1456,9 +2180,14 @@ test('does not prompt after shutdown interrupts inbound resource download', asyn
 
 test('logs a thrown transport error through the default logger and remains responsive', async t => {
   const logs = [];
-  t.mock.method(console, 'error', text => logs.push(text));
+  t.mock.method(console, 'warn', text => logs.push(text));
   t.mock.method(console, 'info', text => logs.push(text));
   const f = await setup(t, { services: { logger: undefined } });
+  const list = f.services.sessionController.list;
+  f.services.sessionController.list = async () => { throw new Error('controller temporarily failed'); };
+  await f.bridge.receive(message('query-fallback', '/sessions'));
+  f.services.sessionController.list = list;
+  assert.match(logs.shift(), /会话列表走查询接口/);
   f.hooks.reply = () => { throw new Error('reply temporarily failed'); };
   await f.bridge.receive(message('failed', '/help'));
   assert.match(logs[0], /飞书回复失败: reply temporarily failed/);
@@ -1891,6 +2620,52 @@ test('bypasses attachment transport after shutdown during result persistence', a
   }
 });
 
+test('log levels apply live to activity and full Feishu message details', async t => {
+  let callbacks;
+  const hostLogs = [];
+  const f = await setup(t, {
+    start: false,
+    config: { appId: 'id', appSecret: 'secret', logLevel: 'WARN', enableFeishuCard: true },
+    services: { logger: { info: text => hostLogs.push(['INFO', text]), warn: text => hostLogs.push(['WARN', text]) } },
+    makeExtras: ({ connection: _unused, ...extras }) => ({
+      ...extras,
+      connectFeishu: async options => { callbacks = options; return f.newConnection(); },
+    }),
+  });
+  await f.bridge.start();
+  const file = join(f.dir, 'feishu-messages.log');
+  const activity = join(f.dir, 'activity.log');
+  const rows = async path => (await readFile(path, 'utf8')).trim().split('\n').map(JSON.parse);
+  const details = '完整正文'.repeat(1_000);
+  f.hooks.reply = () => ({ code: 722 });
+  for (const level of ['WARN', 'INFO', 'DEBUG']) {
+    f.config.logLevel = level;
+    callbacks.log.info(`status-${level}`);
+    callbacks.log.error(`warning-${level}`);
+    callbacks.traceMessage()?.({ direction: 'inbound', payload: { text: details } });
+    callbacks.traceMessage()?.({ direction: 'outbound', payload: { text: details } });
+    await callbacks.onMessage(message(`levels-${level}`, '/help'));
+    await f.bridge.idle();
+    const entries = (await rows(activity)).filter(row => row.messageId === `levels-${level}`);
+    assert.ok(entries.some(row => row.level === 'WARN' && row.kind === 'navigation-failed'));
+    assert.equal(entries.some(row => row.level === 'INFO' && row.kind === 'inbound'), level !== 'WARN');
+    assert.equal(hostLogs.some(([severity, text]) => severity === 'INFO' && text.endsWith(`status-${level}`)), level !== 'WARN');
+    assert.ok(hostLogs.some(([severity, text]) => severity === 'WARN' && text.endsWith(`warning-${level}`)));
+    if (level !== 'DEBUG') await assert.rejects(readFile(file), { code: 'ENOENT' });
+  }
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  assert.deepEqual((await rows(file)).map(row => [row.level, row.direction, row.payload.text]), [
+    ['DEBUG', 'inbound', details], ['DEBUG', 'outbound', details],
+  ]);
+  await fs.truncate(file, 10 * 1024 * 1024 + 1);
+  callbacks.traceMessage()({ direction: 'inbound', payload: { text: '轮转后正文' } });
+  await f.bridge.idle();
+  assert.equal((await fs.stat(file + '.1')).size, 10 * 1024 * 1024 + 1);
+  assert.equal((await rows(file))[0].payload.text, '轮转后正文');
+  f.config.logLevel = 'INFO';
+  assert.equal(callbacks.traceMessage(), undefined);
+});
+
 test('logs and retries failed Host startup and Feishu connection without replacing pending work', async t => {
   let attempt = 0;
   const f = await setup(t, {
@@ -2032,22 +2807,350 @@ test('shutdown between outbox commit and result delivery preserves a replayable 
   assert.equal(f.prompts.length, 1);
 });
 
-test('does not refresh navigation after shutdown interrupts workspace selection', async t => {
-  const f = await setup(t, { config: { enableFeishuCard: true } });
+test('updates the original workspace card after a slow selection has acknowledged the click', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
+  await f.bridge.receive(message('workspace-slow', '/workspaces'));
+  const { buttons, event, entityId } = cardKitMenu(f, 'workspace-slow');
   const listing = f.gate();
-  await f.bridge.receive(message('menu', '/workspace'));
-  const { buttons, ...event } = menuEvent(f, 'menu');
   const list = f.services.sessionController.list;
   f.services.sessionController.list = async () => {
     await listing.wait();
     return list();
   };
-  const action = f.bridge.onAction({ ...event, value: buttons[0] });
+  const enter = buttons.find(button => button.action === 'use' && button.id === 'empty');
+  assert.ok(enter);
+  const result = f.bridge.onAction({ ...event, value: enter });
+  await listing.entered;
+  t.mock.timers.tick(2400);
+  assert.deepEqual((await result).toast, { type: 'info', content: '正在处理，请稍候。' });
+  assert.deepEqual(cardKitUpdates(f, entityId), []);
+  t.mock.timers.reset();
+  listing.release();
+  await f.bridge.idle();
+  const [update] = cardKitUpdates(f, entityId);
+  assert.equal(update.sequence, 2);
+  assert.match(JSON.stringify(update.card), /已切换到工作区 `Empty`/);
+  assert.equal(f.calls.some(call => call.kind === 'patch'), false);
+  assert.equal(f.replies(event.messageId, 'interactive').length, 0);
+});
+
+async function confirmWorkspace(f, id = 'empty') {
+  await f.bridge.receive(message('workspace-list', '/workspaces'));
+  const { event, entityId, buttons } = cardKitMenu(f, 'workspace-list');
+  const select = buttons.find(button => button.action === 'use' && button.id === id);
+  assert.equal((await f.bridge.onAction({ ...event, value: select })).toast.type, 'info');
+  await f.bridge.idle();
+  const [reselect, sessions] = cardButtons(cardKitUpdates(f, entityId).at(-1).card);
+  return { event, entityId, reselect, sessions, click: value => f.bridge.onAction({ ...event, value }) };
+}
+
+function assertDisabledWorkspaceButtons(f, entityId, sequences = [2, 3]) {
+  const updates = cardKitUpdates(f, entityId);
+  assert.deepEqual(updates.map(update => update.sequence), sequences);
+  assert.deepEqual(cardButtonElements(updates.at(-1).card).map(button => button.disabled), [true, true]);
+}
+
+test('/use replies with the Enter confirmation card and supports both follow-up actions', async t => {
+  const initialState = { chats: { chat: { workspaceId: 'empty' } } };
+  const options = { state: initialState, config: { enableFeishuCard: true } };
+  const reference = await setup(t, options);
+  const entered = await confirmWorkspace(reference, 'w');
+  const enteredCard = cardKitUpdates(reference, entered.entityId).at(-1).card;
+  const withoutTokens = card => JSON.parse(JSON.stringify(card, (key, value) => key === 'token' ? undefined : value));
+
+  for (const [target, action] of [['2', 'reselect'], ['Workspace', 'workspace-sessions']]) {
+    await t.test(action, async t => {
+      const f = await setup(t, options);
+      if (action === 'workspace-sessions') questionSessions(f);
+      f.sessions.push({ sessionId: 'outside', title: 'Outside the workspace', cwd: '/empty' });
+      if (target === '2') await f.bridge.receive(message('listed-workspaces', '/workspaces'));
+
+      await f.bridge.receive(message('use-command', `/use ${target}`));
+      await f.bridge.idle();
+      const { event, entityId, card, buttons } = cardKitMenu(f, 'use-command');
+      assert.deepEqual(f.texts('use-command'), []);
+      assert.deepEqual(cardKitUpdates(f, entityId), []);
+      assert.deepEqual(buttons.map(button => button.action), ['reselect', 'workspace-sessions']);
+      assert.deepEqual(cardButtonElements(card).map(button => button.text.content), ['重新选择', '会话管理']);
+      assert.notEqual(buttons[0].token, entered.reselect.token);
+      assert.deepEqual(withoutTokens(card), withoutTokens(enteredCard));
+      const chat = (await f.readState()).chats.chat;
+      assert.equal(chat.workspaceId, 'w');
+      assert.equal(chat.sessionId, action === 'reselect' ? 's' : undefined);
+
+      const value = buttons.find(button => button.action === action);
+      assert.equal((await f.bridge.onAction({ ...event, value })).toast.type, 'info');
+      await f.bridge.idle();
+      const list = cardKitMenu(f, event.messageId);
+      assert.notEqual(list.entityId, entityId);
+      if (action === 'reselect') {
+        assert.match(JSON.stringify(list.card), /选择工作区.*当前工作区.*Workspace/);
+      } else {
+        assert.match(JSON.stringify(list.card), /选择会话.*当前工作区.*Workspace/);
+        assert.deepEqual(list.buttons.filter(button => button.action === 'switch').map(button => button.id), ['s', 't']);
+      }
+      assertDisabledWorkspaceButtons(f, entityId, [2]);
+      assert.equal((await f.bridge.onAction({ ...event, value })).toast.type, 'success');
+      assert.equal(f.replies(event.messageId, 'interactive').length, 1);
+    });
+  }
+});
+
+test('/use replies with the existing error for an unknown workspace when cards are enabled', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('unknown-workspace', '/use missing'));
+  assert.deepEqual(f.texts('unknown-workspace'), ['没有这个工作区。先发送 /workspaces。']);
+  assert.equal(f.replies('unknown-workspace', 'interactive').length, 0);
+  assert.equal(f.calls.some(call => call.kind === 'card'), false);
+  const chat = (await f.readState()).chats.chat;
+  assert.equal(chat.workspaceId, 'w');
+  assert.equal(chat.sessionId, 's');
+});
+
+test('/use preserves the text result when confirmation cards are disabled or delivery fails', async t => {
+  for (const failure of ['disabled', 'create', 'reply']) {
+    await t.test(failure, async t => {
+      const f = await setup(t, { config: { enableFeishuCard: failure !== 'disabled' } });
+      if (failure === 'create') f.hooks.card = () => ({ code: 722 });
+      if (failure === 'reply') {
+        f.hooks.reply = request => request.data.msg_type === 'interactive'
+          ? { code: 722 }
+          : ok({ message_id: `reply-${f.calls.length}` });
+      }
+      await f.bridge.receive(message('use-text', '/use Empty'));
+      assert.deepEqual(f.texts('use-text'), ['已使用工作区 Empty。\n这个范围内没有可继续的会话。']);
+      assert.equal(f.calls.filter(call => call.kind === 'card').length, failure === 'disabled' ? 0 : 1);
+      assert.equal(f.replies('use-text', 'interactive').length, failure === 'reply' ? 1 : 0);
+      const chat = (await f.readState()).chats.chat;
+      assert.equal(chat.workspaceId, 'empty');
+      assert.equal(chat.sessionId, undefined);
+    });
+  }
+});
+
+test('/use does not send a late text fallback through a replacement connection', async t => {
+  const config = { appId: 'test-app', appSecret: 'first-secret', allowOpenIds: 'owner', enableFeishuCard: true };
+  let connections = 0;
+  const f = await setup(t, {
+    start: false,
+    makeExtras: ({ connection: _unused, ...extras }) => ({
+      ...extras,
+      readConfig: () => config,
+      async connectFeishu() { connections++; return f.newConnection(); },
+    }),
+  });
+  await f.bridge.start();
+  const pendingReply = f.gate();
+  f.hooks.reply = async request => {
+    if (request.data.msg_type === 'interactive') {
+      await pendingReply.wait();
+      return { code: 722 };
+    }
+    return ok();
+  };
+  const command = f.bridge.receive(message('use-before-reconnect', '/use Empty'));
+  await pendingReply.entered;
+  config.appSecret = 'second-secret';
+  await f.bridge.reconfigure();
+  assert.equal(connections, 2);
+  pendingReply.release();
+  await command;
+  assert.equal(f.replies('use-before-reconnect', 'interactive').length, 1);
+  assert.deepEqual(f.texts('use-before-reconnect'), []);
+});
+
+test('/use skips confirmation delivery when shutdown interrupts session listing', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const listing = f.gate();
+  f.services.sessionController.list = async () => {
+    await listing.wait();
+    return { items: f.sessions };
+  };
+  const command = f.bridge.receive(message('use-before-stop', '/use Empty'));
+  await listing.entered;
+  const stop = f.bridge.stop();
+  listing.release();
+  await Promise.all([command, stop]);
+  assert.equal(f.calls.some(call => call.kind === 'card'), false);
+  assert.equal(f.replies('use-before-stop', 'interactive').length, 0);
+  assert.deepEqual(f.texts('use-before-stop'), []);
+});
+
+test('workspace reselect replies with a fresh CardKit list and consumes the confirmation', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, reselect, sessions, click } = await confirmWorkspace(f);
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
+  const list = cardKitMenu(f, event.messageId);
+  assert.notEqual(list.entityId, entityId);
+  assert.notEqual(list.buttons[0].token, reselect.token);
+  assert.match(JSON.stringify(list.card), /选择工作区.*当前工作区.*Empty.*当前/);
+  assertDisabledWorkspaceButtons(f, entityId);
+  assert.equal((await click(sessions)).toast.type, 'success');
+  assert.equal(f.replies(event.messageId, 'interactive').length, 1);
+  assert.equal(cardKitUpdates(f, entityId).length, 2);
+});
+
+test('workspace session management replies with a fresh session list for the selected workspace', async t => {
+  const f = await setup(t, { state: { chats: { chat: { workspaceId: 'empty' } } }, config: { enableFeishuCard: true } });
+  questionSessions(f);
+  f.sessions.push({ sessionId: 'outside', title: 'Outside the workspace', cwd: '/empty' });
+  const { event, entityId, sessions, click } = await confirmWorkspace(f, 'w');
+  assert.equal((await click(sessions)).toast.type, 'info');
+  await f.bridge.idle();
+  const list = cardKitMenu(f, event.messageId);
+  assert.notEqual(list.entityId, entityId);
+  assert.notEqual(list.buttons[0].token, sessions.token);
+  assert.deepEqual(list.buttons.filter(button => button.action === 'switch').map(button => button.id), ['s', 't']);
+  assert.match(JSON.stringify(list.card), /选择会话.*当前工作区.*Workspace/);
+  assertDisabledWorkspaceButtons(f, entityId);
+});
+
+test('concurrent confirmation clicks send only the winning list', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, reselect, sessions, click } = await confirmWorkspace(f);
+  const delivery = f.gate();
+  f.hooks.reply = async request => {
+    const messageId = `reply-${f.calls.length}`;
+    await delivery.wait(request);
+    return ok({ message_id: messageId });
+  };
+  const first = click(sessions);
+  const sending = await Promise.race([delivery.entered, first]);
+  assert.equal(sending.path?.message_id, event.messageId);
+  assert.equal(cardKitUpdates(f, entityId).length, 1);
+  const second = click(reselect);
+  delivery.release();
+  assert.deepEqual((await Promise.all([first, second])).map(result => result.toast.type), ['info', 'success']);
+  await f.bridge.idle();
+  const list = cardKitMenu(f, event.messageId);
+  assert.ok(list.buttons.some(button => button.action === 'new'));
+  assertDisabledWorkspaceButtons(f, entityId);
+});
+
+test('workspace session management rejects a stale confirmation after changing workspaces', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, reselect, sessions, click } = await confirmWorkspace(f);
+  await f.bridge.receive(message('change-workspace', '/use w'));
+  assert.equal((await f.readState()).chats.chat.workspaceId, 'w');
+  assert.deepEqual((await click(sessions)).toast, { type: 'error', content: '工作区已切换，请从最新确认卡进入会话管理。' });
+  assert.equal(f.replies(event.messageId, 'interactive').length, 0);
+  assert.equal(cardKitUpdates(f, entityId).length, 1);
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.match(JSON.stringify(cardKitMenu(f, event.messageId).card), /当前工作区.*Workspace.*当前/);
+});
+
+test('workspace confirmation retries a failed list reply before disabling its buttons', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, reselect, click } = await confirmWorkspace(f);
+  f.hooks.reply = () => ({ code: 722 });
+  assert.deepEqual((await click(reselect)).toast, { type: 'error', content: '列表发送失败，请重试。' });
+  assert.equal(f.replies(event.messageId, 'interactive').length, 1);
+  assert.equal(cardKitUpdates(f, entityId).length, 1);
+  assert.deepEqual(f.texts(event.messageId), []);
+  delete f.hooks.reply;
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
+  const replies = f.replies(event.messageId, 'interactive');
+  assert.equal(replies.length, 2);
+  assert.equal(replies[0].request.data.uuid, replies[1].request.data.uuid);
+  assert.equal(replies[0].request.data.content, replies[1].request.data.content);
+  assert.notEqual(cardKitMenu(f, event.messageId, 1).entityId, entityId);
+  assertDisabledWorkspaceButtons(f, entityId);
+});
+
+test('workspace confirmation retries failed button disabling without replying with another list', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, entityId, reselect, sessions, click } = await confirmWorkspace(f);
+  f.hooks.cardUpdate = () => ({ code: 722 });
+  assert.deepEqual((await click(sessions)).toast, { type: 'info', content: '正在处理，请稍候。' });
+  await f.bridge.idle();
+  assert.equal(f.replies(event.messageId, 'interactive').length, 1);
+  assert.deepEqual(f.texts(event.messageId), ['列表已发送，按钮状态更新失败。']);
+  assertDisabledWorkspaceButtons(f, entityId);
+  delete f.hooks.cardUpdate;
+  assert.equal((await click(reselect)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.equal(f.replies(event.messageId, 'interactive').length, 1);
+  assertDisabledWorkspaceButtons(f, entityId, [2, 3, 4]);
+});
+
+test('workspace confirmation replies with text when interactive lists are disabled', async t => {
+  for (const [action, command] of [['reselect', '/workspaces'], ['sessions', '/sessions']]) {
+    await t.test(action, async t => {
+      const f = await setup(t, { config: { enableFeishuCard: true } });
+      const confirmation = await confirmWorkspace(f);
+      const { event, entityId, click } = confirmation;
+      f.config.enableFeishuCard = false;
+      assert.equal((await click(confirmation[action])).toast.type, 'info');
+      await f.bridge.idle();
+      await f.bridge.receive(message('list-text', command));
+      assert.equal(f.texts(event.messageId).length, 1);
+      assert.deepEqual(f.texts(event.messageId), f.texts('list-text'));
+      assert.equal(f.replies(event.messageId, 'interactive').length, 0);
+      assertDisabledWorkspaceButtons(f, entityId);
+    });
+  }
+});
+
+test('workspace confirmation returns its callback before the first CardKit PUT and waits again before retrying a lock', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  await f.bridge.receive(message('workspace-locked', '/workspaces'));
+  const { buttons, event, entityId } = cardKitMenu(f, 'workspace-locked');
+  const value = buttons.find(button => button.action === 'use' && button.id === 'empty');
+  const starts = [];
+  f.hooks.cardUpdate = request => {
+    starts.push(performance.now());
+    if (request.data.sequence === 2) throw Object.assign(new Error('locked'), { response: { data: { code: 200810 } } });
+    return ok();
+  };
+  const response = await f.bridge.onAction({ ...event, value });
+  const returnedAt = performance.now();
+  assert.deepEqual(response.toast, { type: 'info', content: '正在处理，请稍候。' });
+  assert.deepEqual(starts, [], 'the callback has returned before the transport starts the first PUT');
+  await f.bridge.idle();
+  const updates = cardKitUpdates(f, entityId);
+  assert.deepEqual(updates.map(update => update.sequence), [2, 3]);
+  assert.deepEqual(updates[0].card, updates[1].card);
+  assert.ok(starts[0] - returnedAt >= 450, 'the first PUT waits about 500 ms after the callback');
+  assert.ok(starts[1] - starts[0] >= 300, 'the retry waits another 350 ms after the lock');
+});
+
+test('a failed workspace confirmation update keeps the original Enter action retryable', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'DEBUG' } });
+  await f.bridge.receive(message('workspace-confirmation-failed', '/workspaces'));
+  const { buttons, event } = cardKitMenu(f, 'workspace-confirmation-failed');
+  const value = buttons.find(button => button.action === 'use' && button.id === 'empty');
+  f.hooks.cardUpdate = () => ({ code: 722 });
+  assert.deepEqual((await f.bridge.onAction({ ...event, value })).toast, { type: 'info', content: '正在处理，请稍候。' });
+  await f.bridge.idle();
+  assert.equal((await f.readState()).chats.chat.workspaceId, 'empty');
+  assert.deepEqual(f.texts(event.messageId), ['工作区已切换，卡片更新失败，请重试。']);
+  delete f.hooks.cardUpdate;
+  assert.equal((await f.bridge.onAction({ ...event, value })).toast.type, 'info');
+  await f.bridge.idle();
+  assert.deepEqual(f.calls.filter(call => call.kind === 'cardUpdate').map(call => call.request.data.sequence), [2, 3]);
+});
+
+test('does not refresh navigation after shutdown interrupts workspace selection', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const listing = f.gate();
+  await f.bridge.receive(message('menu', '/workspace'));
+  const { buttons, event } = cardKitMenu(f, 'menu');
+  const list = f.services.sessionController.list;
+  f.services.sessionController.list = async () => {
+    await listing.wait();
+    return list();
+  };
+  const action = f.bridge.onAction({ ...event, value: buttons.find(button => button.action === 'use' && button.id === 'empty') });
   await listing.entered;
   const stop = f.bridge.stop();
   listing.release();
   await Promise.all([action, stop]);
-  assert.ok(!f.calls.some(call => call.kind === 'patch'));
+  assert.equal(f.calls.some(call => call.kind === 'cardUpdate' || call.kind === 'patch'), false);
+  assert.equal(f.replies(event.messageId, 'interactive').length, 0);
 });
 
 test('accepts Host ownership before a turn number arrives and delivers once the turn exists', async t => {

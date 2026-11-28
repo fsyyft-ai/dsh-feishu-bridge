@@ -4,8 +4,9 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { Client } from '@larksuiteoapi/node-sdk'
 
-import { normalizeAction, sendQuestionCard, sendQuestionPrivate, sendStartupPrivate, stopSending } from '../dist/feishu.js'
+import { normalizeAction, sendApprovalNotice, sendQuestionCard, sendQuestionPrivate, sendStartupPrivate, stopSending } from '../dist/feishu.js'
 
 const card = { schema: '2.0', body: { elements: [{ tag: 'markdown', element_id: 'status', content: '待答' }] } }
 const receipt = { code: 0, data: { message_id: 'om_question' } }
@@ -59,6 +60,61 @@ test('question helpers generate default UUIDs and reject stopped connections or 
 
   const rejected = fakeTransport({ response: { code: 230001, msg: 'rejected' } })
   await assert.rejects(sendQuestionCard(rejected.client, 'oc_group', card, 'uuid'), { code: 230001 })
+})
+
+test('approval notices reject invalid open IDs before calling the transport', async () => {
+  const { client, requests } = fakeTransport()
+  await assert.rejects(sendApprovalNotice(client, 'oc_group', '审批通知'), /INVALID_OPEN_ID/)
+  assert.deepEqual(requests, [])
+})
+
+test('approval notices pass the UUID and abort signal through the real SDK to its HTTP adapter', async () => {
+  const started = Promise.withResolvers()
+  const fixtureCredential = 'approval-fixture'
+  const client = new Client({
+    appId: 'test-app', appSecret: fixtureCredential,
+    logger: { error() {}, warn() {}, info() {}, debug() {}, trace() {} },
+    httpInstance: {
+      async post(url) {
+        assert.match(url, /\/tenant_access_token\/internal$/)
+        return { code: 0, ['tenant_access_token']: 'approval-fixture', expire: 7200 }
+      },
+      request(request) {
+        if (!request.signal) return Promise.resolve(receipt)
+        started.resolve(request)
+        return new Promise((resolve, reject) => {
+          request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true })
+        })
+      },
+    },
+  })
+  const controller = new AbortController()
+  const result = sendApprovalNotice(client, 'ou_person', '审批通知', { uuid: 'approval-uuid', signal: controller.signal })
+  const { headers, ...request } = await Promise.race([started.promise, result])
+  assert.equal(headers.Authorization, 'Bearer approval-fixture')
+  assert.deepEqual(request, {
+    method: 'POST', url: 'https://open.feishu.cn/open-apis/im/v1/messages', signal: controller.signal,
+    params: { receive_id_type: 'open_id' },
+    data: { receive_id: 'ou_person', msg_type: 'text', content: '{"text":"审批通知"}', uuid: 'approval-uuid' },
+  })
+  controller.abort()
+  await assert.rejects(result, { name: 'AbortError' })
+  assert.equal(await sendApprovalNotice(client, 'ou_person', '审批通知'), receipt)
+})
+
+test('approval notices retain the generated UUID for legacy calls and skip stopped clients and aborted calls', async () => {
+  const { client, requests } = fakeTransport()
+  assert.equal(await sendApprovalNotice(client, 'ou_person', '审批通知'), receipt)
+  assert.match(requests[0].data.uuid, /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/)
+  const controller = new AbortController()
+  const options = { uuid: 'approval-uuid', signal: controller.signal }
+  assert.equal(await sendApprovalNotice(client, 'ou_person', '审批通知', options), receipt)
+  assert.equal(requests[1].data.uuid, options.uuid)
+  controller.abort()
+  await assert.rejects(sendApprovalNotice(client, 'ou_person', '审批通知', options), { name: 'AbortError' })
+  stopSending(client)
+  await assert.rejects(sendApprovalNotice(client, 'ou_person', '审批通知'), /连接已停止/)
+  assert.equal(requests.length, 2)
 })
 
 test('normalizes form values separately from button payload, identity, and routing', () => {

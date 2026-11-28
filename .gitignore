@@ -109,6 +109,9 @@ out/
 node_modules/
 *.tgz
 
+# Playwright MCP 浏览器调试产物。
+/.playwright-mcp/
+
 # Python 相关
 # 虚拟环境
 .venv/

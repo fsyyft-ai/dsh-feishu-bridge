@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { releaseVersion } from '../.github/scripts/npm-version.mjs'
+import { isVersionConflict, publishRelease, releaseVersion } from '../.github/scripts/npm-version.mjs'
 
 const base = '0.0.1'
 const develop = 'refs/heads/develop'
@@ -120,4 +120,112 @@ test('the package version must be a canonical stable base', () => {
   for (const invalidBase of ['v0.0.1', '0.0.1-pre.1', '0.0.1+build', '0.0']) {
     assert.throws(() => releaseVersion(invalidBase, develop), invalidBase)
   }
+})
+
+const runId = '123456'
+const first = `${base}-pre.r001`
+const second = `${base}-pre.r002`
+const request = { base, ref: feature, runId }
+const conflict = new Error('npm rejected an existing version')
+const localId = 'f4ac1227-b38d-4bfe-9418-b398be47c159'
+const otherLocalId = '9bbbf6de-1184-4949-a97d-9de616d7263e'
+
+test('local and GitHub prereleases advance the same sequence', () => {
+  const published = { [first]: { githubActionsRunId: runId }, [second]: { localReleaseId: localId } }
+  const expected = { version: `${base}-pre.r003`, tag: 'pre' }
+  assert.deepEqual(releaseVersion(base, releaseTag, published, undefined, otherLocalId), expected)
+  assert.deepEqual(releaseVersion(base, feature, published, '123457'), expected)
+  assert.equal(releaseVersion(base, undefined, published, undefined, localId), null)
+  assert.equal(releaseVersion(base, feature, published, runId), null)
+  assert.throws(() => releaseVersion(base, undefined, published, undefined, 'invalid'), /local release UUID/)
+})
+
+test('both publishers can recover from a collision with the other publisher', async () => {
+  const github = recordRelease({ outcomes: [conflict], manifests: [{ localReleaseId: otherLocalId }] })
+  assert.equal(await publishRelease(request, github.dependencies), true)
+  assert.deepEqual(github.calls, ['list', ['publish', first], 'sleep', ['get', first], 'list', ['publish', second]])
+  const local = recordRelease({ outcomes: [conflict], manifests: [{ githubActionsRunId: runId }] })
+  assert.equal(await publishRelease({ base, localId }, local.dependencies), true)
+  assert.deepEqual(local.calls, github.calls)
+})
+
+function recordRelease({ outcomes = [], manifests = [], listed = {} } = {}) {
+  const calls = []
+  return { calls, dependencies: {
+    listVersions: async () => { calls.push('list'); return listed },
+    getVersion: async version => { calls.push(['get', version]); return manifests.shift() },
+    publish: async ({ version }) => {
+      calls.push(['publish', version])
+      const outcome = outcomes.shift()
+      if (outcome !== undefined && outcome !== conflict) throw outcome
+      return outcome
+    },
+    sleep: async milliseconds => {
+      assert.ok(milliseconds >= 30_000 && milliseconds <= 120_000)
+      assert.equal(milliseconds % 1000, 0)
+      calls.push('sleep')
+    },
+  } }
+}
+
+test('publish success returns without a follow-up query or delay, and reruns skip published versions', async () => {
+  const fresh = recordRelease()
+  assert.equal(await publishRelease(request, fresh.dependencies), true)
+  assert.deepEqual(fresh.calls, ['list', ['publish', first]])
+
+  const rerun = recordRelease({ listed: { [first]: { githubActionsRunId: runId } } })
+  assert.equal(await publishRelease(request, rerun.dependencies), false)
+  assert.deepEqual(rerun.calls, ['list'])
+})
+
+test('a duplicate from another run is excluded even when the refreshed version list is stale', async () => {
+  const { calls, dependencies } = recordRelease({ outcomes: [conflict], manifests: [{ githubActionsRunId: '123455' }] })
+  assert.equal(await publishRelease(request, dependencies), true)
+  assert.deepEqual(calls, ['list', ['publish', first], 'sleep', ['get', first], 'list', ['publish', second]])
+})
+
+test('a temporarily invisible duplicate is checked again and skipped if it belongs to the current run', async () => {
+  const { calls, dependencies } = recordRelease({ outcomes: [conflict], manifests: [undefined, { githubActionsRunId: runId }] })
+  assert.equal(await publishRelease(request, dependencies), false)
+  assert.deepEqual(calls, ['list', ['publish', first], 'sleep', ['get', first], 'sleep', ['get', first]])
+})
+
+test('the retry budget limits confirmed collisions to three total publish attempts', async () => {
+  const { calls, dependencies } = recordRelease({
+    outcomes: [conflict, conflict, conflict],
+    manifests: [{ githubActionsRunId: '123454' }, { githubActionsRunId: '123455' }],
+  })
+  await assert.rejects(publishRelease(request, dependencies), error => error === conflict)
+  assert.deepEqual(calls.filter(call => Array.isArray(call) && call[0] === 'publish'), [
+    ['publish', first], ['publish', second], ['publish', `${base}-pre.r003`],
+  ])
+  assert.equal(calls.filter(call => call === 'sleep').length, 2)
+})
+
+test('an unresolved collision eventually reports the original error without another upload', async () => {
+  const { calls, dependencies } = recordRelease({ outcomes: [conflict], manifests: [{}, undefined] })
+  await assert.rejects(publishRelease(request, dependencies), error => error === conflict)
+  assert.deepEqual(calls, ['list', ['publish', first], 'sleep', ['get', first], 'sleep', ['get', first]])
+})
+
+test('ordinary errors fail immediately, and a confirmed stable version collision skips the upload', async () => {
+  const denied = new Error('403: no permission to publish')
+  const failed = recordRelease({ outcomes: [denied] })
+  await assert.rejects(publishRelease(request, failed.dependencies), error => error === denied)
+  assert.deepEqual(failed.calls, ['list', ['publish', first]])
+
+  const stable = recordRelease({ outcomes: [conflict], manifests: [{}] })
+  assert.equal(await publishRelease({ ...request, ref: releaseTag }, stable.dependencies), false)
+  assert.deepEqual(stable.calls, ['list', ['publish', base], 'sleep', ['get', base]])
+})
+
+test('only explicit npm version conflicts qualify for retry', () => {
+  assert.equal(isVersionConflict(`npm error You cannot publish over the previously published versions: ${first}.`), true)
+  assert.equal(isVersionConflict('npm error 403 Forbidden - PUT https://registry.npmjs.org/pkg - Cannot publish over existing version'), true)
+  assert.equal(isVersionConflict('npm error code EPUBLISHCONFLICT'), true)
+  for (const output of [
+    'npm error code E403\nnpm error 403 You do not have permission to publish',
+    'npm error code E409\nnpm error 409 Conflict',
+    'npm error code ECONNRESET',
+  ]) assert.equal(isVersionConflict(output), false, output)
 })

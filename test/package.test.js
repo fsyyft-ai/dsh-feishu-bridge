@@ -6,13 +6,14 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import { stageRelease } from '../.github/scripts/npm-version.mjs';
 
 const workspace = fileURLToPath(new URL('../', import.meta.url));
 const packageName = '@fsyyft-ai/dsh-feishu-bridge';
@@ -51,21 +52,19 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
     ...args,
     '--userconfig', join(scratch, 'user.npmrc'),
     '--globalconfig', join(scratch, 'global.npmrc'),
-    '--offline',
+    '--registry', 'https://registry.npmjs.org/',
+    '--cache', join(scratch, 'npm-cache'),
   ], cwd);
 
   const project = JSON.parse(await readFile(join(workspace, 'package.json'), 'utf8'));
-  const { version } = project;
+  const version = `${project.version}-pre.r001`;
+  const localReleaseId = 'f4ac1227-b38d-4bfe-9418-b398be47c159';
   const projectLock = JSON.parse(await readFile(join(workspace, 'package-lock.json'), 'utf8'));
 
-  // Run the actual prepack hook in isolation so coverage keeps the readable build.
+  // Use the same staging and prepack steps as both release entry points.
   const release = join(scratch, 'release');
-  const buildInputs = ['src', 'tsconfig.json', 'tsconfig.client.json', '.github/scripts/minify-dist.mjs'];
-  for (const path of [...publishedResources, ...buildInputs]) {
-    await cp(join(workspace, path), join(release, path), { recursive: path === 'src' });
-  }
-  await symlink(join(workspace, 'node_modules'), join(release, 'node_modules'), 'junction');
-  const packs = JSON.parse(npm(['pack', release, '--json'], scratch));
+  await stageRelease(workspace, release, project, { version, tag: 'pre' }, { localId: localReleaseId });
+  const packs = JSON.parse(npm(['pack', release, '--json', '--offline'], scratch));
   assert.equal(packs.length, 1);
   const [packed] = packs;
   assert.equal(packed.name, packageName);
@@ -104,8 +103,11 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
   };
   await writeFile(join(consumer, 'package.json'), JSON.stringify(consumerManifest));
   await writeFile(join(consumer, 'package-lock.json'), JSON.stringify(consumerLock));
-  // npm ci primes the tarballs in the configured cache. The consumer uses them offline.
-  npm(['ci', '--ignore-scripts', '--no-audit', '--no-fund'], consumer);
+  const install = ['ci', '--ignore-scripts', '--no-audit', '--no-fund'];
+  // Prime the locked tarballs even when the invoking npm cache starts empty.
+  npm([...install, '--prefer-offline'], consumer);
+  // npm ci removes node_modules before reinstalling from the cache.
+  npm([...install, '--offline'], consumer);
 
   const installed = join(consumer, 'node_modules', packageName);
   for (const path of compiledFiles) {
@@ -125,6 +127,8 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
   const manifest = JSON.parse(await readFile(join(installed, 'package.json'), 'utf8'));
   assert.equal(manifest.name, packageName);
   assert.equal(manifest.version, version);
+  assert.equal(manifest.localReleaseId, localReleaseId);
+  assert.equal(manifest.githubActionsRunId, undefined);
   assert.equal(manifest.license, 'MIT');
   assert.equal(manifest.type, 'module');
   assert.equal(manifest.exports['.'].types, './dist/index.d.ts');

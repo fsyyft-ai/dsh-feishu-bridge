@@ -27,6 +27,7 @@ type Im = {
 export interface FeishuClient {
   im: { v1: Im } | Im
   cardkit: { v1: { card: Pick<SdkCard, 'create' | 'update' | 'batchUpdate'> } }
+  request?: LarkClient['request']
 }
 
 export interface FeishuConnectionStatus {
@@ -59,6 +60,7 @@ export interface FeishuSdk {
 }
 
 type NoticeKind = 'bot-added' | 'p2p-entered'
+type TraceMessage = (entry: Record<string, unknown>) => void
 interface ConnectOptions {
   appId: string
   appSecret: string
@@ -67,6 +69,7 @@ interface ConnectOptions {
   onNotice?(event: FeishuNotice): unknown
   onAction?(event: FeishuAction): unknown
   log?: Pick<Console, 'info' | 'error'>
+  traceMessage?: () => TraceMessage | undefined
   sdk?: FeishuSdk
 }
 
@@ -80,9 +83,111 @@ function assertActive(client: FeishuClient) {
   if (stoppedClients.has(client)) throw new Error('飞书连接已停止')
 }
 
+const credentialField = /^(?:.*authorization|cookie|setcookie|credentials?|auth|[a-z]*(?:token|secret|passwor[d])|apikey|encryptkey|appticket|clientassertion|privatekey|signature)$/i
+const isCredentialField = (key: string) => credentialField.test(key.replace(/[-_]/g, ''))
+const redacted = '[redacted]'
+
+function traceSnapshot(value: unknown, redactSecret: (text: string) => string, ancestors: WeakSet<object>, depth = 0): unknown {
+  if (depth > 64) return '[depth limit]'
+  const snapshot = (item: unknown) => traceSnapshot(item, redactSecret, ancestors, depth + 1)
+  if (typeof value === 'string') {
+    if (/^\s*(?:\{|\[|")/.test(value)) {
+      let parsed: unknown
+      try { parsed = JSON.parse(value) } catch { /* Plain message text. */ }
+      if (parsed !== undefined) return JSON.stringify(snapshot(parsed))
+    }
+    return redactSecret(value)
+  }
+  if (typeof value === 'bigint') return redactSecret(String(value))
+  if (typeof value === 'function' || typeof value === 'symbol') return undefined
+  if (!value || typeof value !== 'object') return value
+  const data = fields(value)
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || isBinaryStream(value)
+    || typeof data.getReadableStream === 'function' || (data.type === 'Buffer' && Array.isArray(data.data))) return '[binary]'
+  if (ancestors.has(value)) return '[circular]'
+  ancestors.add(value)
+  try {
+    if (Array.isArray(value)) return value.map(snapshot)
+    return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(value)).flatMap(([key, descriptor]) => {
+      if (!descriptor.enumerable || !('value' in descriptor) || ['headers', 'stack'].includes(key.toLowerCase())) return []
+      return [[redactSecret(key), isCredentialField(key) ? redacted : snapshot(descriptor.value)]]
+    }))
+  } finally {
+    ancestors.delete(value)
+  }
+}
+
+function createTraceEmitter(getTrace: NonNullable<ConnectOptions['traceMessage']>, appSecret: string) {
+  const redactSecret = (text: string) => appSecret ? text.replaceAll(appSecret, () => redacted) : text
+  return (entry: () => Record<string, unknown>) => {
+    try {
+      const trace = getTrace()
+      if (!trace) return
+      const result = trace(fields(traceSnapshot(entry(), redactSecret, new WeakSet())))
+      // A callback typed as void can still return a promise at runtime.
+      if (result !== undefined) void Promise.resolve(result).catch(() => {})
+    } catch { /* Debug tracing cannot affect delivery. */ }
+  }
+}
+
+type TraceEmitter = ReturnType<typeof createTraceEmitter>
+let traceRequestId = 0
+function traceClient(client: FeishuClient, emit: TraceEmitter) {
+  function wrap<T extends object, K extends keyof T>(api: T, key: K, operation: string) {
+    const method = api[key]
+    if (typeof method !== 'function') return
+    const wrapped = new Proxy(method, {
+      apply(target, receiver, args) {
+        const base = { direction: 'outbound', operation, requestId: ++traceRequestId }
+        emit(() => {
+          const { data, path, params, method, url } = fields(args[0])
+          return { ...base, phase: 'attempt', request: {
+            method, url: typeof url === 'string' ? url.split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/]+/i, '') : undefined, path, params, data,
+          } }
+        })
+        const settled = (outcome: 'resolved' | 'rejected', value: unknown) => emit(() => {
+          const result = fields(value)
+          const http = outcome === 'rejected' ? fields(result.response) : result
+          const httpStatus = http.status ?? result.status ?? result.statusCode
+          const isHttpResponse = outcome === 'rejected' || (typeof http.status === 'number' && 'config' in http)
+          const response = isHttpResponse ? http.data : value
+          return { ...base, phase: 'result', outcome, httpStatus, code: fields(response).code ?? result.code, response }
+        })
+        let result: unknown
+        try {
+          result = Reflect.apply(target, receiver, args)
+        } catch (error) {
+          settled('rejected', error)
+          throw error
+        }
+        const observe = async () => {
+          try { settled('resolved', await result) } catch (error) { settled('rejected', error) }
+        }
+        void observe()
+        return result
+      },
+    })
+    Reflect.set(api, key, wrapped)
+  }
+  const sdkIm = im(client)
+  wrap(sdkIm.message, 'create', 'im.message.create')
+  wrap(sdkIm.message, 'reply', 'im.message.reply')
+  wrap(sdkIm.message, 'patch', 'im.message.patch')
+  wrap(sdkIm.messageReaction, 'create', 'im.messageReaction.create')
+  wrap(sdkIm.messageReaction, 'delete', 'im.messageReaction.delete')
+  wrap(sdkIm.messageResource, 'get', 'im.messageResource.get')
+  wrap(sdkIm.image, 'create', 'im.image.create')
+  wrap(sdkIm.file, 'create', 'im.file.create')
+  const cards = client.cardkit.v1.card
+  wrap(cards, 'create', 'cardkit.card.create')
+  wrap(cards, 'update', 'cardkit.card.update')
+  wrap(cards, 'batchUpdate', 'cardkit.card.batchUpdate')
+  wrap(client, 'request', 'client.request')
+}
+
 const GLOBAL_CONNECTION = '__feishuBridgeConnection'
 const connections = globalThis as typeof globalThis & { [GLOBAL_CONNECTION]?: StartingConnection }
-export async function connectFeishu({ appId, appSecret, domain, onMessage, onNotice, onAction, log = console, sdk }: ConnectOptions): Promise<FeishuConnection> {
+export async function connectFeishu({ appId, appSecret, domain, onMessage, onNotice, onAction, log = console, sdk, traceMessage }: ConnectOptions): Promise<FeishuConnection> {
   // Reserve ownership before the first await so concurrent reconnects cannot both win.
   const previous = connections[GLOBAL_CONNECTION]
   let active = true
@@ -114,8 +219,11 @@ export async function connectFeishu({ appId, appSecret, domain, onMessage, onNot
     if (!active) throw new Error('飞书连接已停止')
     const base = { appId, appSecret, domain: domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu }
     const client = new lark.Client({ ...base, appType: lark.AppType.SelfBuild })
-    const notice = async (kind: NoticeKind, event: unknown) => {
+    const emit = traceMessage && createTraceEmitter(traceMessage, appSecret)
+    if (emit) traceClient(client, emit)
+    const notice = async (kind: NoticeKind, operation: string, event: unknown) => {
       if (!ownsConnection()) return
+      emit?.(() => ({ direction: 'inbound', operation, event }))
       try {
         await onNotice?.(normalizeNotice(kind, event))
       } catch (error) {
@@ -125,6 +233,7 @@ export async function connectFeishu({ appId, appSecret, domain, onMessage, onNot
     const dispatcher = new lark.EventDispatcher({}).register({
       'im.message.receive_v1': async event => {
         if (!ownsConnection()) return
+        emit?.(() => ({ direction: 'inbound', operation: 'im.message.receive_v1', event }))
         try {
           await onMessage(normalizeEvent(event))
         } catch (error) {
@@ -133,15 +242,19 @@ export async function connectFeishu({ appId, appSecret, domain, onMessage, onNot
       },
       'card.action.trigger': async event => {
         if (!ownsConnection()) return {}
+        const operation = 'card.action.trigger'
+        emit?.(() => ({ direction: 'inbound', operation, event }))
+        let response: unknown = {}
         try {
-          return (await onAction?.(normalizeAction(event))) ?? {}
+          response = (await onAction?.(normalizeAction(event))) ?? {}
         } catch (error) {
           log.error(`飞书卡片处理失败: ${errorMessage(error)}`)
         }
-        return {}
+        emit?.(() => ({ direction: 'outbound', operation, phase: 'result', response }))
+        return response
       },
-      'im.chat.member.bot.added_v1': event => notice('bot-added', event),
-      'im.chat.access_event.bot_p2p_chat_entered_v1': event => notice('p2p-entered', event),
+      'im.chat.member.bot.added_v1': event => notice('bot-added', 'im.chat.member.bot.added_v1', event),
+      'im.chat.access_event.bot_p2p_chat_entered_v1': event => notice('p2p-entered', 'im.chat.access_event.bot_p2p_chat_entered_v1', event),
     })
     ws = new lark.WSClient({ ...base, loggerLevel: lark.LoggerLevel.warn })
     handle.client = client
@@ -330,9 +443,13 @@ function assertDelivery(client: FeishuClient, options?: DeliveryOptions) {
   if (options?.isActive && !options.isActive()) throw new Error('DELIVERY_REVOKED')
 }
 
+function assertOpenId(openId: string) {
+  if (!/^ou_[A-Za-z0-9]+$/.test(openId)) throw permanentError('INVALID_OPEN_ID', 'INVALID_OPEN_ID')
+}
+
 async function sendInteractiveCard(client: FeishuClient, receiverType: 'open_id' | 'chat_id', receiverId: string, card: unknown, uuid: string, operation: string) {
   assertActive(client)
-  if (receiverType === 'open_id' && !/^ou_[A-Za-z0-9]+$/.test(receiverId)) throw new Error('INVALID_OPEN_ID')
+  if (receiverType === 'open_id') assertOpenId(receiverId)
   return checkResponse(await im(client).message.create({
     params: { receive_id_type: receiverType },
     data: { receive_id: receiverId, msg_type: 'interactive', content: JSON.stringify(validateElementIds(card)), uuid },
@@ -349,6 +466,27 @@ export function sendQuestionPrivate(client: FeishuClient, openId: string, card: 
 
 export function sendQuestionCard(client: FeishuClient, chatId: string, card: unknown, uuid: string = randomUUID()) {
   return sendInteractiveCard(client, 'chat_id', chatId, card, uuid, '发送待答卡片')
+}
+
+export interface ApprovalNoticeRequest {
+  uuid: string
+  signal: AbortSignal
+}
+
+/** Send a short approval notice privately to the original request sender. */
+export async function sendApprovalNotice(client: FeishuClient, openId: string, text: string, options?: ApprovalNoticeRequest) {
+  assertActive(client)
+  assertOpenId(openId)
+  options?.signal.throwIfAborted()
+  const request = {
+    params: { receive_id_type: 'open_id' },
+    data: { receive_id: openId, msg_type: 'text', content: JSON.stringify({ text }), uuid: options?.uuid ?? randomUUID() },
+  } as const
+  // The generated message.create wrapper discards AbortSignal. Client.request forwards it to Axios.
+  const response = client.request
+    ? await client.request<Awaited<ReturnType<SdkIm['message']['create']>>>({ method: 'POST', url: 'open-apis/im/v1/messages', ...request, signal: options?.signal })
+    : await im(client).message.create(request)
+  return checkResponse(response, '发送审批通知')
 }
 
 export async function sendTextToChat(client: FeishuClient, chatId: string, text: unknown) {
@@ -596,6 +734,42 @@ export async function refreshNavigation(client: FeishuClient, cardMessageId: str
   return checkResponse(await im(client).message.patch({
     path: { message_id: cardMessageId }, data: { content: JSON.stringify(validateElementIds(card)) },
   }), '更新导航卡片')
+}
+
+export interface WorkspaceNavigationDelivery {
+  uuid: string
+  cardId?: string
+}
+
+export async function replyWorkspaceNavigation(client: FeishuClient, messageId: string, card: unknown, delivery: WorkspaceNavigationDelivery = { uuid: randomUUID() }) {
+  assertActive(client)
+  if (!delivery.cardId) {
+    const created = checkResponse(await client.cardkit.v1.card.create({
+      data: { type: 'card_json', data: JSON.stringify(validateElementIds(card)) },
+    }), '创建工作区导航卡片')
+    if (!created.data?.card_id) throw new Error('飞书没有返回卡片 ID')
+    delivery.cardId = created.data.card_id
+  }
+
+  assertActive(client)
+  const cardId = delivery.cardId
+  const sent = checkResponse(await im(client).message.reply({
+    path: { message_id: messageId },
+    data: { msg_type: 'interactive', content: JSON.stringify({ type: 'card', data: { card_id: cardId } }), uuid: delivery.uuid },
+  }), '回复工作区导航卡片')
+  const replyId = sent.data?.message_id
+  if (!replyId) throw new Error('飞书没有返回导航消息 ID')
+  return { cardId, messageId: replyId }
+}
+
+/** The caller advances the sequence per card before each attempt, including after a timeout. */
+export async function updateWorkspaceNavigation(client: FeishuClient, cardId: string, card: unknown, sequence: number) {
+  assertActive(client)
+  if (!Number.isSafeInteger(sequence) || sequence < 1) throw new RangeError('卡片更新序号必须是正整数')
+  return checkResponse(await client.cardkit.v1.card.update({
+    path: { card_id: cardId },
+    data: { sequence, uuid: randomUUID(), card: { type: 'card_json', data: JSON.stringify(validateElementIds(card)) } },
+  }), '更新工作区导航卡片')
 }
 
 export async function replyResult(client: FeishuClient, messageId: string, text: unknown, deliveryKey?: Delivery) {
