@@ -358,7 +358,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     await saveState()
     if (!new Set(splitIds(liveConfig().allowOpenIds)).has(event.openId)) {
       await recordUnauthorized(event)
-      await safeReply(event, `未授权。把这个 open_id 加到插件配置 allowOpenIds：\n${event.openId || '（没有 open_id）'}`)
+      const openId = /^[a-zA-Z0-9_-]+$/.test(event.openId) ? `\`${event.openId}\`` : '（没有可用的 open_id）'
+      await safeReply(event, `用户未授权。\n需要您把这个 open_id 加到插件配置 allowOpenIds：${openId}`, replyResult)
       return
     }
     const text = messageText(event)
@@ -1251,10 +1252,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     return writing
   }
 
-  async function safeReply(event: Pick<MessageRoute, 'messageId'>, text: string) {
+  async function safeReply(event: Pick<MessageRoute, 'messageId'>, text: string, reply = replyText) {
     if (stopped || !connection) return
     try {
-      await replyText(connection.client, event.messageId, text)
+      await reply(connection.client, event.messageId, text)
     } catch (error) {
       log.error(`飞书回复失败: ${error instanceof Error ? error.message : String(error)}`)
     }

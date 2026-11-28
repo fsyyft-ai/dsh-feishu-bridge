@@ -415,11 +415,15 @@ test('prevents unauthorized, app and unmentioned group inputs from reaching the 
   await f.bridge.receive(message('missing-chat', 'ignored', { chatId: '' }));
   await f.bridge.receive(message('app', 'ignored', { senderType: 'app' }));
   await f.bridge.receive(message('group', 'ignored', { chatType: 'group' }));
-  await f.bridge.receive(message('denied', 'secret of untrusted sender', { openId: 'blocked', userId: 'private-sender' }));
+  const openId = 'ou_example0123456789';
+  await f.bridge.receive(message('denied', 'secret of untrusted sender', { openId, userId: 'private-sender' }));
   await f.bridge.receive(message('unknown', 'ignored', { openId: '', messageType: undefined }));
   assert.equal(f.prompts.length, 0);
-  assert.match(f.texts('denied')[0], /未授权.*\nblocked/);
-  assert.match(f.texts('unknown')[0], /没有 open_id/);
+  const cardElements = id => f.replies(id, 'interactive').map(({ request }) => JSON.parse(request.data.content).body.elements);
+  assert.deepEqual(cardElements('denied'), [[{
+    tag: 'markdown', content: `用户未授权。\n需要您把这个 open_id 加到插件配置 allowOpenIds：\`${openId}\``,
+  }]]);
+  assert.match(cardElements('unknown')[0][0].content, /没有可用的 open_id/);
   const deniedLog = await readFile(join(f.dir, 'unauthorized.log'), 'utf8');
   assert.match(deniedLog, /private-sender/);
   const activity = await readFile(join(f.dir, 'activity.log'), 'utf8');
