@@ -8,15 +8,22 @@
  * 根据 Git 引用和 npm 已发布记录分配版本，并在发布时处理明确的版本冲突。
  */
 import { spawnSync } from 'node:child_process'
-import { randomInt } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { randomInt, randomUUID } from 'node:crypto'
+import { cp, glob, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { parseEnv } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import semver from 'semver'
 
 export const registry = 'https://registry.npmjs.org/'
 
 const isRunId = value => typeof value === 'string' && /^[1-9][0-9]*$/.test(value)
+const isLocalId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
+const sameAttempt = (manifest, runId, localId) => localId === undefined
+  ? manifest?.githubActionsRunId === runId
+  : manifest?.localReleaseId === localId
 
 /**
  * 为指定 Git 引用分配 npm 版本。分支在基础版本内递增预发布序号，正式标签发布清单中的确切版本。
@@ -25,29 +32,33 @@ const isRunId = value => typeof value === 'string' && /^[1-9][0-9]*$/.test(value
  * @param {string} ref - GitHub Actions 提供的完整 Git 引用。
  * @param {Record<string, { githubActionsRunId?: string }>} published - npm 已发布清单，以版本号为键。
  * @param {string} [runId] - GitHub Actions 运行 ID，分支发布用它识别同一次运行的重跑。
+ * @param {string} [localId] - 本地发布 UUID，只用于预发布。
  * @returns {{ version: string, tag: 'pre' | 'latest' } | null} 发布版本和 dist-tag。目标已发布时返回 `null`。
  * @throws {Error} 基础版本、Git 引用或运行 ID 不符合发布规则时抛出异常。
  */
-export function releaseVersion(base, ref, published = {}, runId) {
+export function releaseVersion(base, ref, published = {}, runId, localId) {
   if (semver.valid(base) !== base || semver.prerelease(base)) {
     throw new Error(`Expected a stable base version in package.json, got ${base}`)
   }
 
-  if (ref?.startsWith('refs/tags/')) {
+  if (localId !== undefined && !isLocalId(localId)) throw new Error('Expected a local release UUID')
+  if (localId === undefined && ref?.startsWith('refs/tags/')) {
     if (ref !== `refs/tags/v${base}`) throw new Error(`Release tag must match package.json: expected v${base}, got ${ref}`)
     return Object.hasOwn(published, base) ? null : { version: base, tag: 'latest' }
   }
 
-  if (!/^refs\/heads\/.+/.test(ref)) throw new Error(`Expected a branch or release tag ref, got ${ref}`)
-  if (!isRunId(runId)) throw new Error('Expected a positive GitHub Actions run ID')
+  if (localId === undefined) {
+    if (!/^refs\/heads\/.+/.test(ref)) throw new Error(`Expected a branch or release tag ref, got ${ref}`)
+    if (!isRunId(runId)) throw new Error('Expected a positive GitHub Actions run ID')
+  }
 
   const prefix = `${base}-pre.r`
   let next = 1n
   for (const [version, manifest] of Object.entries(published)) {
-    if (!version.startsWith(prefix) || !isRunId(manifest?.githubActionsRunId)) continue
+    if (!version.startsWith(prefix) || !(isRunId(manifest?.githubActionsRunId) || isLocalId(manifest?.localReleaseId))) continue
     const suffix = version.slice(prefix.length)
     if (!/^[0-9]+$/.test(suffix)) continue
-    if (manifest.githubActionsRunId === runId) return null
+    if (sameAttempt(manifest, runId, localId)) return null
     const number = BigInt(suffix)
     if (number >= next) next = number + 1n
   }
@@ -92,11 +103,11 @@ export function isVersionConflict(output) {
 }
 
 /** Publish returns an error for a version conflict, throws for other failures, and returns undefined on success. */
-export async function publishRelease({ base, ref, runId }, { listVersions, getVersion, publish, sleep = delay }) {
+export async function publishRelease({ base, ref, runId, localId }, { listVersions, getVersion, publish, sleep = delay }) {
   const occupied = {}
   let retriesLeft = 2
   for (;;) {
-    const release = releaseVersion(base, ref, { ...await listVersions(), ...occupied }, runId)
+    const release = releaseVersion(base, ref, { ...await listVersions(), ...occupied }, runId, localId)
     if (!release) return false
     const conflict = await publish(release)
     if (!conflict) return true
@@ -109,57 +120,114 @@ export async function publishRelease({ base, ref, runId }, { listVersions, getVe
       await sleep(seconds * 1000)
       const manifest = await getVersion(release.version)
       if (!manifest) continue
-      if (release.tag === 'latest' || manifest.githubActionsRunId === runId) return false
-      if (!isRunId(manifest.githubActionsRunId)) continue
+      if (release.tag === 'latest' || sameAttempt(manifest, runId, localId)) return false
+      if (!isRunId(manifest.githubActionsRunId) && !isLocalId(manifest.localReleaseId)) continue
       occupied[release.version] = manifest
       break
     }
   }
 }
 
-function publishPackage({ name, runId, tempDir, env }, { version, tag }) {
-  const { NODE_AUTH_TOKEN: token, ...buildEnv } = env
-  if (!token) throw new Error('Set the NPM_TOKEN repository secret before publishing.')
-  if (!tempDir) throw new Error('RUNNER_TEMP is required for packing the release.')
+const projectRoot = fileURLToPath(new URL('../../', import.meta.url))
 
-  const runBuild = args => {
-    const result = spawnSync('npm', args, { env: buildEnv, stdio: 'inherit' })
-    if (result.error) throw result.error
-    if (result.status !== 0) throw new Error(`npm ${args[0]} failed (${result.signal ?? result.status})`)
-  }
-  if (tag === 'pre') {
-    runBuild(['version', version, '--no-git-tag-version', '--ignore-scripts'])
-    runBuild(['pkg', 'set', `githubActionsRunId=${runId}`])
-  }
-  runBuild(['pack', '--pack-destination', tempDir])
-
-  const tarball = join(tempDir, `${name.replace(/^@/, '').replace('/', '-')}-${version}.tgz`)
-  const result = spawnSync('npm', [
-    'publish', tarball, '--access', 'public', '--tag', tag, '--ignore-scripts', '--registry', registry,
-  ], { env: { ...buildEnv, NODE_AUTH_TOKEN: token }, encoding: 'utf8' })
+function runNpm(args, options) {
+  const cli = process.env.npm_execpath
+  const result = spawnSync(cli ? process.execPath : 'npm', cli ? [cli, ...args] : args, options)
   if (result.error) throw result.error
-  process.stdout.write(result.stdout.replaceAll(token, '***'))
-  process.stderr.write(result.stderr.replaceAll(token, '***'))
-  if (result.status === 0) return
-  const error = new Error(`npm publish ${name}@${version} failed (${result.signal ?? result.status})`)
-  if (isVersionConflict(result.stderr)) return error
-  throw error
+  return result
+}
+
+function runBuild(args, cwd, env) {
+  const result = runNpm(args, { cwd, env, stdio: 'inherit' })
+  if (result.status !== 0) throw new Error(`npm ${args[0]} failed (${result.signal ?? result.status})`)
+}
+
+/** Stage the current checkout for prepack without changing tracked manifests. */
+export async function stageRelease(root, staging, manifest, release, { runId, localId } = {}) {
+  const files = ['README.md', 'LICENSE', 'src', 'tsconfig.json', 'tsconfig.client.json', '.github/scripts/minify-dist.mjs',
+    ...manifest.files.filter(path => path !== 'dist/')]
+  for await (const path of glob(files, { cwd: root })) await cp(join(root, path), join(staging, path), { recursive: true })
+  await symlink(join(root, 'node_modules'), join(staging, 'node_modules'), 'junction')
+  const provenance = release.tag !== 'pre' ? {} : localId === undefined ? { githubActionsRunId: runId } : { localReleaseId: localId }
+  await writeFile(join(staging, 'package.json'), `${JSON.stringify({ ...manifest, version: release.version, ...provenance }, null, 2)}\n`)
+}
+
+async function publishPackage({ manifest, runId, localId, token, buildEnv }, release) {
+  const { version, tag } = release
+  const { name } = manifest
+  const tempDir = await mkdtemp(join(tmpdir(), 'dsh-npm-release-'))
+  const staging = join(tempDir, 'package')
+  try {
+    await stageRelease(projectRoot, staging, manifest, release, { runId, localId })
+    runBuild(['pack', '--pack-destination', tempDir], staging, buildEnv)
+    const tarball = join(tempDir, `${name.replace(/^@/, '').replace('/', '-')}-${version}.tgz`)
+    const auth = join(tempDir, 'publish.npmrc')
+    await writeFile(auth, '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n', { mode: 0o600 })
+    const result = runNpm(['publish', tarball, '--access', 'public', '--tag', tag, '--ignore-scripts', '--registry', registry, '--userconfig', auth], {
+      cwd: staging, env: { ...buildEnv, NODE_AUTH_TOKEN: token }, encoding: 'utf8',
+    })
+    process.stdout.write(result.stdout.replaceAll(token, '***'))
+    process.stderr.write(result.stderr.replaceAll(token, '***'))
+    if (result.status === 0) return
+    const error = new Error(`npm publish ${name}@${version} failed (${result.signal ?? result.status})`)
+    if (isVersionConflict(result.stderr)) return error
+    throw error
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+}
+
+async function localToken() {
+  try {
+    const env = parseEnv(await readFile(join(projectRoot, '.env'), 'utf8'))
+    return env.NPM_TOKEN?.trim()
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
 }
 
 if (import.meta.main) {
-  const { name, version: base } = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'))
-  const { GITHUB_REF: ref, GITHUB_RUN_ID: runId, RUNNER_TEMP: tempDir } = process.env
+  const manifest = JSON.parse(await readFile(join(projectRoot, 'package.json'), 'utf8'))
+  const { name, version: base } = manifest
+  const { GITHUB_REF: ref, GITHUB_RUN_ID: runId, NODE_AUTH_TOKEN, NPM_TOKEN, ...buildEnv } = process.env
   const [mode] = process.argv.slice(2)
-  if (mode === '--publish') {
-    const uploaded = await publishRelease({ base, ref, runId }, {
+  if (mode === '--publish' || mode === '--local-pre') {
+    const local = mode === '--local-pre'
+    const token = local ? await localToken() : NODE_AUTH_TOKEN
+    if (!token) throw new Error(local ? 'Fill in NPM_TOKEN in the project .env before publishing.' : 'Set the NPM_TOKEN repository secret before publishing.')
+    const localId = local ? randomUUID() : undefined
+    if (local) {
+      runBuild(['run', 'typecheck'], projectRoot, buildEnv)
+      runBuild(['test'], projectRoot, buildEnv)
+    }
+    let publishedVersion
+    const uploaded = await publishRelease({ base, ref, runId, localId }, {
       listVersions: () => publishedVersions(name),
       getVersion: async version => {
         const manifest = await registryManifest(`${encodeURIComponent(name)}/${encodeURIComponent(version)}`)
         if (manifest?.version === version) return manifest
       },
-      publish: release => publishPackage({ name, runId, tempDir, env: process.env }, release),
+      publish: async release => {
+        publishedVersion = release.version
+        return publishPackage({ manifest, runId, localId, token, buildEnv }, release)
+      },
     })
     if (!uploaded) console.log('This release is already published.')
+    if (local && publishedVersion) {
+      console.log(`npm release: ${name}@${publishedVersion}`)
+      try {
+        const { syncNpmMirror } = await import('./npm-mirror.mjs')
+        await syncNpmMirror({ packageName: name, version: publishedVersion })
+        console.log(`Ready to install from npmmirror: ${name}@${publishedVersion}`)
+      } catch (error) {
+        throw new Error(`npm release exists. Retry synchronization with npm run release:sync -- ${publishedVersion}. ${error.message}`)
+      }
+    }
+  } else if (mode === '--sync') {
+    const version = process.argv[3]
+    const { syncNpmMirror } = await import('./npm-mirror.mjs')
+    await syncNpmMirror({ packageName: name, version })
+    console.log(`Ready to install from npmmirror: ${name}@${version}`)
   } else if (mode === undefined) {
     const release = releaseVersion(base, ref, await publishedVersions(name), runId)
     if (release) console.log(`${release.version} ${release.tag}`)

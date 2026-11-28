@@ -35,7 +35,9 @@
     "build": "tsc --project tsconfig.json && tsc --project tsconfig.client.json",
     "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.client.json --noEmit",
     "test": "npm run build && c8 --all --src dist --include \"dist/**/*.js\" --100 --per-file node --test \"test/**/*.test.js\"",
-    "prepack": "npm run build && node .github/scripts/minify-dist.mjs"
+    "prepack": "npm run build && node .github/scripts/minify-dist.mjs",
+    "release:pre": "node .github/scripts/npm-version.mjs --local-pre",
+    "release:sync": "node .github/scripts/npm-version.mjs --sync"
   },
   "dsh": {
     "bundle": {

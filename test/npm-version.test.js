@@ -127,6 +127,27 @@ const first = `${base}-pre.r001`
 const second = `${base}-pre.r002`
 const request = { base, ref: feature, runId }
 const conflict = new Error('npm rejected an existing version')
+const localId = 'f4ac1227-b38d-4bfe-9418-b398be47c159'
+const otherLocalId = '9bbbf6de-1184-4949-a97d-9de616d7263e'
+
+test('local and GitHub prereleases advance the same sequence', () => {
+  const published = { [first]: { githubActionsRunId: runId }, [second]: { localReleaseId: localId } }
+  const expected = { version: `${base}-pre.r003`, tag: 'pre' }
+  assert.deepEqual(releaseVersion(base, releaseTag, published, undefined, otherLocalId), expected)
+  assert.deepEqual(releaseVersion(base, feature, published, '123457'), expected)
+  assert.equal(releaseVersion(base, undefined, published, undefined, localId), null)
+  assert.equal(releaseVersion(base, feature, published, runId), null)
+  assert.throws(() => releaseVersion(base, undefined, published, undefined, 'invalid'), /local release UUID/)
+})
+
+test('both publishers can recover from a collision with the other publisher', async () => {
+  const github = recordRelease({ outcomes: [conflict], manifests: [{ localReleaseId: otherLocalId }] })
+  assert.equal(await publishRelease(request, github.dependencies), true)
+  assert.deepEqual(github.calls, ['list', ['publish', first], 'sleep', ['get', first], 'list', ['publish', second]])
+  const local = recordRelease({ outcomes: [conflict], manifests: [{ githubActionsRunId: runId }] })
+  assert.equal(await publishRelease({ base, localId }, local.dependencies), true)
+  assert.deepEqual(local.calls, github.calls)
+})
 
 function recordRelease({ outcomes = [], manifests = [], listed = {} } = {}) {
   const calls = []
