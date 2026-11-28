@@ -8,6 +8,30 @@ SPDX-License-Identifier: MIT
 
 本文件记录项目的主要变更，格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.5]
+
+### 新增
+
+- **工具权限审批提醒。** 飞书发起的任务等待 DSH 工具权限审批时，私聊提醒原发起人打开对应会话处理。同一目标的自动续轮也适用。 [使用说明](README.md#启动通知与会话待答)
+- **工作区与会话切换确认卡。** 点击「进入」或使用 `/use` 会显示同款工作区确认卡，提供「重新选择」和「会话管理」。点击会话的「切换」会在原卡显示会话确认，提供「重新选择」。确认卡中的工作区名或会话标题使用行内代码。
+- **可即时切换的桥接日志级别。** 插件设置支持 `WARN`、`INFO` 和 `DEBUG`，默认 `INFO`，保存后立即生效。DEBUG 额外记录导航诊断及飞书消息追踪，覆盖入站事件、回调应答、出站请求和结果。消息追踪保存在本机，结构化凭据与回调令牌会脱敏。 [日志说明](README.md#日志与运行状态)
+
+### 变更
+
+- **优化工作区与会话列表。** 列表改用 CardKit 2.0，弱化状态、时间、路径等辅助信息。工作区列表将长路径缩为 `/data/…`，会话列表优先缩写为 `/development/…`，其次缩写为 `/data/…`。从帮助卡打开工作区或会话列表时，原帮助卡保留。
+- **防止确认卡重复发送列表。** 后续按钮在新列表发出后才置灰。发送失败可重试，列表已发出但按钮置灰失败时，重试只补做置灰。关闭卡片或 `/use` 确认卡发送失败时，仍可收到文本结果。
+
+### 修复
+
+- **修复工作区和会话卡片点击后原卡未更新。** 先应答飞书回调，再异步更新原卡。会话列表的「关注／取关」会在同一页更新按钮。用旧卡切换会话时，保留最新列表的数字命令映射。
+- **修复 `/help` 页签切换后跳回默认页。** 切换时先应答，再原地更新帮助卡。更新失败会提示重试。重连后，旧连接排队中的导航点击及迟到回复会被丢弃。
+- **修复 `feishu_send` 文件和图片发送失败。** 工具通过宿主文件系统服务读取对应会话工作目录下的附件。
+
+### 开发与发布
+
+- 新增本地预发布命令 `npm run release:pre`，与 GitHub Actions 共用预发布序号。默认上传官方 npm 后结束，可加 `-- --sync` 验证官方安装包并同步 npmmirror，也可用 `npm run release:sync -- <版本号>` 单独执行同步。
+- CI 发布成功后立即释放发布队列，仅在 npm 明确报告版本冲突时退避重试。打包测试使用独立缓存验证离线安装。 [npm 发布流程](.github/docs/npm-release-flow.md) · [DSH 插件市场投稿指南](docs/dsh-market-submission.md)
+
 ## [0.1.4]
 
 ### 新增
@@ -60,7 +84,8 @@ SPDX-License-Identifier: MIT
 
 - 首次发布可安装的 DSH Host 插件基础结构，提供图标和中英文元数据。
 
-[未发布]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.4...develop
+[未发布]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.5...develop
+[0.1.5]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.1...v0.1.2
