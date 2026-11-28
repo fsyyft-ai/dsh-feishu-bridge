@@ -20,10 +20,10 @@ const pluginName = 'dsh-feishu-bridge';
 const publishedFiles = [
   'LICENSE',
   'README.md',
+  'assets/icon.svg',
   'cordis.patch.yml',
   'dist/index.d.ts',
   'dist/index.js',
-  'icon.svg',
   'locale/en.json',
   'locale/zh.json',
   'package.json',
@@ -110,7 +110,7 @@ for (const locale of ['en', 'zh']) {
   assert.equal(meta.title, name);
   assert.ok(meta.description.trim());
 }
-assert.match(exportedFile('icon', 'icon.svg'), /<svg(?:\s|>)/i);
+assert.match(exportedFile('icon', 'assets/icon.svg'), /<svg(?:\s|>)/i);
 `);
   run(process.execPath, [probe], consumer);
 

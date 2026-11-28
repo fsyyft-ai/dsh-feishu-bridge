@@ -14,13 +14,13 @@
       "default": "./dist/index.js"
     },
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./assets/icon.svg"
   },
   "files": [
     "dist/",
     "cordis.patch.yml",
     "locale/*.json",
-    "icon.svg"
+    "assets/icon.svg"
   ],
   "engines": {
     "node": ">=24",

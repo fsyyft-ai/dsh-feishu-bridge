@@ -2,9 +2,12 @@
 # Licensed under the MIT License. See the LICENSE file in the project root.
 # SPDX-License-Identifier: MIT
 
-# 配置 Git LFS。
-# git lfs install
-**/*.[pP][dD][fF] filter=lfs diff=lfs merge=lfs -text
+# 克隆后可运行 git lfs install 和 git lfs pull 获取资源本体。
+
+# 图片及 PDF。
+*.[sS][vV][gG] filter=lfs diff=lfs merge=lfs -text
+*.[sS][vV][gG][zZ] filter=lfs diff=lfs merge=lfs -text
+*.[pP][dD][fF] filter=lfs diff=lfs merge=lfs -text
 **/*.[pP][nN][gG] filter=lfs diff=lfs merge=lfs -text
 **/*.[jJ][pP][gG] filter=lfs diff=lfs merge=lfs -text
 **/**/*.[7][zZ] filter=lfs diff=lfs merge=lfs -text
@@ -12,4 +15,54 @@
 **/**/*.[wW][aA][sS][mM] filter=lfs diff=lfs merge=lfs -text
 **/third_party/**/*.[aA] filter=lfs diff=lfs merge=lfs -text
 **/third_party/**/*.[sS][oO] filter=lfs diff=lfs merge=lfs -text
+
+# Word 文档和模板。
+*.[dD][oO][cC] filter=lfs diff=lfs merge=lfs -text
+*.[dD][oO][cC][xXmM] filter=lfs diff=lfs merge=lfs -text
+*.[dD][oO][tT] filter=lfs diff=lfs merge=lfs -text
+*.[dD][oO][tT][xXmM] filter=lfs diff=lfs merge=lfs -text
+*.[rR][tT][fF] filter=lfs diff=lfs merge=lfs -text
+
+# Excel 工作簿、模板及加载项。
+*.[xX][lL][sS] filter=lfs diff=lfs merge=lfs -text
+*.[xX][lL][sS][xXmMbB] filter=lfs diff=lfs merge=lfs -text
+*.[xX][lL][tT] filter=lfs diff=lfs merge=lfs -text
+*.[xX][lL][tT][xXmM] filter=lfs diff=lfs merge=lfs -text
+*.[xX][lL][aA] filter=lfs diff=lfs merge=lfs -text
+*.[xX][lL][aA][mM] filter=lfs diff=lfs merge=lfs -text
+
+# PowerPoint 演示文稿、放映、模板及加载项。
+*.[pP][pP][tTsS][xXmM] filter=lfs diff=lfs merge=lfs -text
+*.[pP][pP][tTsSaA] filter=lfs diff=lfs merge=lfs -text
+*.[pP][pP][aA][mM] filter=lfs diff=lfs merge=lfs -text
+*.[pP][oO][tT] filter=lfs diff=lfs merge=lfs -text
+*.[pP][oO][tT][xXmM] filter=lfs diff=lfs merge=lfs -text
+*.[sS][lL][dD][xXmM] filter=lfs diff=lfs merge=lfs -text
+*.[tT][hH][mM][xX] filter=lfs diff=lfs merge=lfs -text
+
+# Visio、Project、Access、Publisher 和 OneNote。
+*.[vV][sS][dDsStTwW] filter=lfs diff=lfs merge=lfs -text
+*.[vV][sS][dDsStT][xXmM] filter=lfs diff=lfs merge=lfs -text
+*.[mM][pP][pP] filter=lfs diff=lfs merge=lfs -text
+*.[mM][pP][tT] filter=lfs diff=lfs merge=lfs -text
+*.[mM][dD][bBeE] filter=lfs diff=lfs merge=lfs -text
+*.[aA][cC][cC][dD][bBeEtTrR] filter=lfs diff=lfs merge=lfs -text
+*.[pP][uU][bB] filter=lfs diff=lfs merge=lfs -text
+*.[oO][nN][eE] filter=lfs diff=lfs merge=lfs -text
+*.[oO][nN][eE][pP][kK][gG] filter=lfs diff=lfs merge=lfs -text
+*.[oO][nN][eE][tT][oO][cC]2 filter=lfs diff=lfs merge=lfs -text
+
+# Outlook 邮件和数据文件、XPS 文档。
+*.[mM][sS][gG] filter=lfs diff=lfs merge=lfs -text
+*.[pPoO][sS][tT] filter=lfs diff=lfs merge=lfs -text
+*.[xX][pP][sS] filter=lfs diff=lfs merge=lfs -text
+*.[oO][xX][pP][sS] filter=lfs diff=lfs merge=lfs -text
+
+# OpenDocument 与 Apple iWork。
+*.[oO][dD][tTsSpPgGfFbBcCiImM] filter=lfs diff=lfs merge=lfs -text
+*.[oO][tT][tTsSpPgGfFhH] filter=lfs diff=lfs merge=lfs -text
+*.[pP][aA][gG][eE][sS] filter=lfs diff=lfs merge=lfs -text
+*.[nN][uU][mM][bB][eE][rR][sS] filter=lfs diff=lfs merge=lfs -text
+*.[kK][eE][yY] filter=lfs diff=lfs merge=lfs -text
+
 # 查看哪些文件被 Git LFS 管理：git lfs ls-files
