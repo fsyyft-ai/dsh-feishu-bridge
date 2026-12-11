@@ -47,6 +47,7 @@ import { FEISHU_ONLY_REACTION_EMOJI_KEYS, REACTION_EMOJIS } from './reaction-emo
     injectSender: boolean
     startupNotification: boolean
     groupQuestionNotifications: boolean
+    groupFailureNotifications: boolean
     progressStyle: string
     progressVisibleLimit: number
     compactTimeoutSeconds: number
@@ -108,7 +109,7 @@ import { FEISHU_ONLY_REACTION_EMOJI_KEYS, REACTION_EMOJIS } from './reaction-emo
   type EmojiField = 'ackEmoji' | 'reactionEmoji' | 'doneEmoji'
   type EmojiMessageKey = `emoji_${string}`
   type NumberField = 'progressVisibleLimit' | 'compactTimeoutSeconds'
-  type ToggleField = 'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'startupNotification' | 'groupQuestionNotifications'
+  type ToggleField = 'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'startupNotification' | 'groupQuestionNotifications' | 'groupFailureNotifications'
   type SelectField = 'progressStyle' | 'logLevel'
   type ValueEvent = { target: { value: string } }
   type CheckEvent = { target: { checked: boolean } }
@@ -123,6 +124,7 @@ import { FEISHU_ONLY_REACTION_EMOJI_KEYS, REACTION_EMOJIS } from './reaction-emo
     enableFeishuCard: true, replyFooterTemplate: DEFAULT_REPLY_FOOTER_TEMPLATE,
     groupReplyAll: true, injectSender: false, progressStyle: 'card',
     startupNotification: true, groupQuestionNotifications: false, progressVisibleLimit: 10, compactTimeoutSeconds: 300,
+    groupFailureNotifications: false,
     logLevel: 'INFO',
   }
   const replyFooterVariables = REPLY_FOOTER_VARIABLES.map(name => `{${name}}`).join(' · ')
@@ -193,6 +195,8 @@ import { FEISHU_ONLY_REACTION_EMOJI_KEYS, REACTION_EMOJIS } from './reaction-emo
     "startupNotification": "Startup private notification",
     "startupNotificationHint": "On by default. Send a private startup notice to each authorized user after 30 seconds, with a five-minute per-user cooldown across restarts.",
     "groupQuestionNotifications": "Group question notifications",
+    "groupFailureNotifications": "Group failure notifications",
+    "groupFailureNotificationsHint": "Notify subscribed groups when a turn fails and needs attention. Requires group question notifications.",
     "groupQuestionNotificationsHint": "Off by default. Enable pending question notifications in subscribed group chats.",
     "injectSender": "Append sender information (inject_sender)",
     "injectSenderHint": "When enabled, the sender’s Feishu Open ID (open_id, starts with ou_), chat ID and message ID are added to the model context as hints. Authorization is checked separately.",
@@ -282,6 +286,8 @@ import { FEISHU_ONLY_REACTION_EMOJI_KEYS, REACTION_EMOJIS } from './reaction-emo
     "startupNotification": "启动私聊通知",
     "startupNotificationHint": "默认开启。连接启动 30 秒后向每位授权用户发送私聊通知。每位用户 5 分钟内只通知一次，重启后继续去重。",
     "groupQuestionNotifications": "群聊待答通知",
+    "groupFailureNotifications": "群聊异常通知",
+    "groupFailureNotificationsHint": "默认关闭。开启群聊待答通知并关注会话后，向原群发送需要人工处理的异常。",
     "groupQuestionNotificationsHint": "默认关闭。开启后，已订阅的群聊可以收到待答问题通知。",
     "injectSender": "附加发送者信息（inject_sender）",
     "injectSenderHint": "开启后，发送者的飞书 Open ID（open_id，以 ou_ 开头）、chat ID 与 message ID 会作为提示写入模型上下文。授权另行检查。",
@@ -547,7 +553,8 @@ import { FEISHU_ONLY_REACTION_EMOJI_KEYS, REACTION_EMOJIS } from './reaction-emo
             number('compactTimeoutSeconds', 0, 2147483, 'compactTimeoutHint'),
             toggle('groupReplyAll', 'groupHint'), toggle('injectSender', 'injectSenderHint'),
             toggle('startupNotification', 'startupNotificationHint'),
-            toggle('groupQuestionNotifications', 'groupQuestionNotificationsHint')),
+            toggle('groupQuestionNotifications', 'groupQuestionNotificationsHint'),
+            toggle('groupFailureNotifications', 'groupFailureNotificationsHint')),
           section('scope', h('p', null, t('replyToTrigger')), h('p', null, t('outputScope'))),
           select('logLevel', ['WARN', 'INFO', 'DEBUG'], 'logLevelHint'),
           h('div', { style: { display: 'grid', gap: '8px' } },

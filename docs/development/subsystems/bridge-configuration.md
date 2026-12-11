@@ -37,6 +37,7 @@ SPDX-License-Identifier: MIT
 | 正式答复页脚 | 支持单行纯文本和配置页列出的变量，最多 512 字符，留空或只输入普通空格可关闭。[正式回复签名](../../../README.md#正式回复签名) |
 | 附加发送者信息 | 默认关闭。开启后，发送者的飞书 Open ID（`open_id`，以 `ou_` 开头）、chat ID 和 message ID 会作为提示写入模型上下文。`sender_id` 是前缀中的字段名，字段值为用户在当前应用内的 Open ID。桥接在写入前缀之前独立检查白名单。 |
 | 启动私聊通知与群聊待答 | 启动私聊默认开启。群聊待答默认关闭，开启后已订阅的群聊可收到待答卡。两者使用各自的开关与收件规则，关闭「启用飞书卡片」后仍可按原规则发送。 |
+| 群聊异常通知 | 默认关闭。开启群聊待答和群聊异常通知后，已关注会话的群每轮失败只收到一张主动通知。私聊关注不依赖群聊开关。 |
 | 压缩最大时长 | 仅用于 `/compact`，默认 300 秒。接受 0–2147483 的整数，0 表示无限等待。到期请求取消，实际结果可在会话中查看。[会话历史压缩](session-compaction.md) |
 
 请求回复固定引用原始飞书消息，普通会话结果固定回传由飞书发起的请求。
@@ -84,7 +85,7 @@ SPDX-License-Identifier: MIT
 | CONFIG-11 | 同一连接依次设置 WARN、INFO、DEBUG，再退回 INFO。用受控消息和回调检查活动摘要、未授权日志、DEBUG 正文、轮转及权限。 | WARN 保留失败摘要，INFO 添加日常活动，DEBUG 添加消息与导航详情。DEBUG 的凭据、令牌和附件二进制按规则替换，切回 INFO 停止追加 DEBUG。日志超过阈值后在下一次写入前轮转，新文件用 `0600`。 | [`log levels apply live to activity and full Feishu message details`](../../../test/bridge/bridge.test.js#L3382)、[`transport tracing follows live enablement and snapshots raw events and card acknowledgements`](../../../test/feishu.test.js#L148)、[`transport tracing observes each outgoing Feishu call and preserves SDK identity, receiver and binary delivery`](../../../test/feishu.test.js#L227)、[`continues queued operations after transient state and activity storage failures`](../../../test/bridge/bridge.test.js#L2643)、[`[CONFIG-11] rotates unauthorized and navigation logs only above their threshold and restores private modes`](../../../test/bridge-configuration-scenarios.test.js#L219)。 | 待补充，需使用真实测试消息验证同连接热更新、日志脱敏与诊断仍可读。 |
 | CONFIG-12 | 在可运行测试环境中让启动或活动诊断路径暂时不可写，恢复后重新配置或触发下一次写入。 | 写入故障有受限告警，同一持续故障不反复刷屏。修复后可恢复快照或日志写入。 | [`reconfigure can recover from a failed connection diagnostics write`](../../../test/bridge/bridge.test.js#L2904)、[`reports a local log write outage once and resumes writing after recovery`](../../../test/bridge/bridge.test.js#L1055)、[`[CONFIG-12] a failed startup probe keeps the socket closed until diagnostics can be written`](../../../test/bridge-configuration-scenarios.test.js#L271)。 | 待补充，需核对诊断故障期间的实际连接状态及后续可用性。 |
 
-入站白名单、群消息提及和发送者上下文见 [DELIVERY-01、DELIVERY-02、DELIVERY-07](chat-message-delivery.md#业务测试矩阵)。启动通知与群聊待答的实际投递分别见 [STARTUP-01、STARTUP-02](startup-notification.md#业务测试矩阵)和[会话关注与待答](session-questions.md)。
+群聊异常通知的开关及多人去重见 [FAILURE-03](session-questions.md#异常通知联调)。入站白名单、群消息提及和发送者上下文见 [DELIVERY-01、DELIVERY-02、DELIVERY-07](chat-message-delivery.md#业务测试矩阵)。启动通知与群聊待答的实际投递分别见 [STARTUP-01、STARTUP-02](startup-notification.md#业务测试矩阵)和[会话关注与待答](session-questions.md)。
 
 ### 自动化断言
 

@@ -30,7 +30,7 @@ dsh-feishu-bridge/
 │   │   ├── plugin-development.md             # 插件开发、验收与发布
 │   │   ├── python-environment.md             # Python 脚本与依赖管理
 │   │   ├── user-preferences.md               # 用户沟通偏好
-│   │   └── worktree-workflow.md              # Git worktree 工作流的兼容入口
+│   │   └── worktree-workflow.md              # 工作区选择、Agent 分工与 worktree 交付
 │   ├── skills/engineering-retrospective/
 │   │   ├── SKILL.md                         # 工程复盘操作流程
 │   │   └── scripts/                         # 复盘范围、登记、统计与隔离测试
@@ -92,6 +92,7 @@ dsh-feishu-bridge/
 | `AGENTS.md` | 初始化脚本创建的软链接，指向 `.agents/AGENTS.md` |
 | `.claude`、`.dsh` | 初始化脚本创建的目录软链接，指向 `.agents/` |
 | `.venv/` | 初始化脚本创建或复用的 Python 虚拟环境 |
+| `.worktrees/<任务名>/` | 主工作区根目录下按需创建的[任务工作区](worktree-workflow.md#工作区与验证环境) |
 | `node_modules/` | npm 安装的本地依赖 |
 | `dist/` | Host ESM 文件和类型声明，以及 esbuild 生成的 Web 入口 `client.js` |
 | `*.tgz` | `npm pack` 生成的发布归档 |

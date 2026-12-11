@@ -8,6 +8,28 @@ SPDX-License-Identifier: MIT
 
 本文件记录项目的主要变更，格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.10]
+
+### 新增
+
+- **关注的会话执行失败时，飞书会主动提醒。** 即使当前聊天已切到其他会话，只要关注的主会话因错误结束本轮，私聊就会收到异常卡。卡片显示会话、工作区、模型、发生时间和脱敏后的错误摘要，包括未知错误（`UNKNOWN`）。自动重试期间、正常完成或主动停止时不提醒。 [关注会话](README.md#启动通知与会话待答)
+- **在异常卡上处理失败的任务。** DSH 允许继续执行时，可点击「重试」从失败处继续，无需重发原任务。「切换会话」和「切换模型」会切到发生异常的会话，可用 `/back` 返回。「忽略」只关闭本次提醒，保留关注。会话开始新一轮后，旧卡自动失效。
+- **可为群聊开启异常通知。** 「群聊异常通知」默认关闭。开启「群聊待答通知」和「群聊异常通知」并在群内关注会话后，同一轮失败时每个群只收到一张异常卡，群内仍有操作权限的关注者均可处理。
+
+### 变更
+
+- **失败回执显示具体原因。** 飞书发起或通过 `/follow` 跟进的任务执行失败时，回执会在可用时显示错误类型和 HTTP 状态码。原聊天也关注了该会话时，插件会尽量将异常操作合并到结果卡，其他关注者仍会独立收到通知。
+
+### 修复
+
+- **修复从卡片切换会话后标题显示为 ID 的问题。** 从 `/pending`、问答、计划评审或异常卡切换会话时，插件优先读取 DSH 的最新标题。再次选择同一会话可修正 `/status` 和模型菜单中误存的标题，同时保留 `/back` 的返回位置。 [#3](https://github.com/fsyyft-ai/dsh-feishu-bridge/issues/3)
+- **修复预发布版异常卡重复显示错误原因的问题。** 合并失败回执时，错误摘要只显示一次，保留已生成的部分答复和页脚。
+
+### 开发与发布
+
+- 补充[会话异常通知与待答的测试矩阵](docs/development/subsystems/session-questions.md#业务测试矩阵)，覆盖跨聊天和跨轮次回传、旧卡失效及会话标题恢复。
+- 更新 [Git worktree 工作流](.agents/rules/worktree-workflow.md)，明确按任务确认工作区与 Agent 分工、新工作区的跨平台初始化、`.env` 复制和合并前后的核对步骤。
+
 ## [0.1.9]
 
 ### 变更
@@ -171,6 +193,7 @@ SPDX-License-Identifier: MIT
 
 - 首次发布可安装的 DSH Host 插件基础结构，提供图标和中英文元数据。
 
+[0.1.10]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.6...v0.1.7

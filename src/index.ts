@@ -52,6 +52,7 @@ export const Config = Schema.object({
   startupFooterMarkdown: Schema.string().default(welcomeMarkdown).volatile(),
   replyFooterTemplate: Schema.string().default(DEFAULT_REPLY_FOOTER_TEMPLATE).volatile(),
   groupQuestionNotifications: Schema.boolean().default(false).volatile(),
+  groupFailureNotifications: Schema.boolean().default(false).volatile(),
   progressStyle: Schema.union([Schema.const('card'), Schema.const('none')]).default('card').volatile(),
   progressVisibleLimit: Schema.number().step(1).min(1).max(64).default(10).volatile(),
   compactTimeoutSeconds: Schema.number().step(1).min(0).max(MAX_COMPACT_TIMEOUT_SECONDS).default(300).volatile(),
