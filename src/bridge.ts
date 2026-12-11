@@ -67,7 +67,7 @@ import type { NavigationItem, NavigationKind, NavigationMenu } from './navigatio
 import { arrayValues, errorCode, errorMessage, hostService, modelCatalogReader, numberValue, readValue, record, requiredHostService, serializeModelSelection, stringValue } from './bridge/host.js'
 import type { Agent, Attachment, BridgeConfig, BridgeContext, PromptPart, SessionListItem } from './bridge/host.js'
 import { attachmentParts, restoreState } from './bridge/state.js'
-import { bridgeStoragePaths, migrateBridgeStorage } from './bridge/storage.js'
+import { bridgeStoragePaths, MigrationVerificationError, migrateBridgeStorage } from './bridge/storage.js'
 import type { Activity, AttachmentType, BridgeCard, ChatBinding, Diagnostic, Interrupted, LiveConfig, MessageRoute, OwnedItem, PendingItem, Progress, ReactionConfig, RetainedResult, SessionSnapshot, ToolKind, ToolRow, WorkspaceSnapshot } from './bridge/types.js'
 
 export type { BridgeConfig, BridgeContext } from './bridge/host.js'
@@ -429,7 +429,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   async function start() {
     if (!loaded) {
       if (extras.statePath === undefined) await migrateBridgeStorage(statePath, storage.legacyDirectory).catch(error => {
-        log.warn('STATE_MIGRATION_FAILED')
+        log.warn(error instanceof MigrationVerificationError ? `STATE_MIGRATION_VERIFICATION_FAILED ${error.message}` : 'STATE_MIGRATION_FAILED')
         throw error
       })
       await loadState()

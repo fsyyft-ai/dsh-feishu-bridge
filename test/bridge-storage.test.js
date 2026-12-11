@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import files, { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import os, { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { createBridge } from '../dist/bridge.js'
 import { bridgeStoragePaths, migrateBridgeStorage } from '../dist/bridge/storage.js'
@@ -248,3 +248,50 @@ test('[CONFIG-09] migration keeps historical startup notifications and debug log
   assert.equal(await readFile(statePath, 'utf8'), 'previous state.json')
   for (const file of excluded) assert.equal(await readFile(join(legacyDirectory, file), 'utf8'), `previous ${file}`)
 })
+
+for (const change of ['missing directory', 'replacement directory', 'missing file', 'modified file']) {
+  test(`[CONFIG-09] a ${change} after publish stops startup and prompts manual recovery`, async t => {
+    const { home, statePath, legacyDirectory, destination, parent } = await setup(t)
+    const previousState = JSON.stringify({ seen: ['already-seen'] })
+    await mkdir(legacyDirectory, { recursive: true })
+    await writeFile(join(legacyDirectory, 'state.json'), previousState)
+    const warnings = []
+    const connectFeishu = t.mock.fn(async () => ({
+      client: {}, getConnectionStatus: () => ({ state: 'open', online: true }), async stop() {},
+    }))
+    const restoreHome = mockBuiltin(t, os, 'homedir', () => home)
+    const bridge = createBridge({ get() {}, logger: { info() {}, warn: text => warnings.push(text) } }, {
+      appId: 'app', appSecret: 'synthetic-secret', allowOpenIds: 'ou_operator',
+    }, { connectFeishu })
+    const rename = files.rename
+    const moved = join(parent, 'moved-migration')
+    const restoreRename = mockBuiltin(t, files, 'rename', async (source, target) => {
+      assert.equal(target, destination)
+      await rename(source, target)
+      if (change === 'missing directory') await rename(target, moved)
+      if (change === 'replacement directory') {
+        await rename(target, moved)
+        await mkdir(target)
+        await writeFile(statePath, previousState)
+      }
+      if (change === 'missing file') await rm(statePath)
+      if (change === 'modified file') await writeFile(statePath, '{}')
+    })
+    try {
+      await assert.rejects(bridge.start(), /迁移发布后校验失败.*检查运行目录.*重新启动/)
+      assert.equal(connectFeishu.mock.callCount(), 0)
+      assert.equal(warnings.length, 1)
+      assert.match(warnings[0], /STATE_MIGRATION_VERIFICATION_FAILED.*检查运行目录.*重新启动/)
+      assert.equal(await readFile(join(legacyDirectory, 'state.json'), 'utf8'), previousState)
+      assert.ok((await readdir(parent)).every(name => name === 'moved-migration' || name === basename(destination)))
+      if (change === 'missing directory') await assert.rejects(readdir(destination), { code: 'ENOENT' })
+      if (change === 'replacement directory') assert.equal(await readFile(statePath, 'utf8'), previousState)
+      if (change === 'missing file') assert.deepEqual(await readdir(destination), [])
+      if (change === 'modified file') assert.equal(await readFile(statePath, 'utf8'), '{}')
+    } finally {
+      restoreRename()
+      restoreHome()
+      await bridge.stop()
+    }
+  })
+}
