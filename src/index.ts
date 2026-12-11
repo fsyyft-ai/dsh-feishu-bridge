@@ -10,6 +10,7 @@ import { setImmediate } from 'node:timers/promises'
 import Schema from '@deepseek-ai/schemastery'
 import { createBridge } from './bridge.js'
 import type { BridgeConfig, BridgeContext, BridgeOptions } from './bridge.js'
+import type { ApprovalOutcome, ApprovalRequest } from './approval-interaction.js'
 import { MAX_COMPACT_TIMEOUT_SECONDS } from './command-timeout.js'
 import { hostService, record } from './bridge/host.js'
 import type { QuestionAnswer, QuestionRequest } from './questions/types.js'
@@ -94,6 +95,7 @@ export interface HostContext extends BridgeContext, SendToolContext {
   }
   effect(setup: () => EffectCleanup, label: string): void
   on<K extends keyof HostEvents>(event: K, handler: (...args: HostEvents[K]) => void, options: { global: true }): Dispose
+  on(event: 'approval/request', handler: (request: ApprovalRequest, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>, options: { global: true; prepend: true }): Dispose
   on(event: 'user-questions/request', handler: (request: QuestionRequest, next: () => Promise<QuestionAnswer | undefined>) => Promise<QuestionAnswer | undefined>, options: { global: true; prepend: true }): Dispose
 }
 
@@ -104,7 +106,7 @@ export function activateHost(
   makeBridge: (ctx: BridgeContext, config: BridgeConfig, options: BridgeOptions) => Pick<
     ReturnType<typeof createBridge>,
     'nativeSend' | 'nativeSendStatus' | 'start' | 'stop' | 'reconfigure' | 'onClaimed' | 'onStream' | 'onEvent' | 'diagnostics' |
-    'onQuestion' | 'onQuestionProjection'
+    'onApproval' | 'onQuestion' | 'onQuestionProjection'
   >,
 ): () => Promise<void> {
   let secret = ''
@@ -144,6 +146,7 @@ export function activateHost(
     if (key === 'userQuestions') bridge.onQuestionProjection(session)
   })
   const disposers = [
+    ctx.on('approval/request', (request, next) => bridge.onApproval(request, next), { global: true, prepend: true }),
     ctx.on('user-questions/request', (request, next) => bridge.onQuestion(request, next), { global: true, prepend: true }),
     ctx.on('agent/created', agent => bridge.onQuestionProjection(record(agent)?.session), { global: true }),
     ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => bridge.onClaimed(agent, message, turn), { global: true }),

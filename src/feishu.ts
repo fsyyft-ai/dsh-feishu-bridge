@@ -308,7 +308,7 @@ function normalizeFormValue(raw: unknown): FeishuAction['formValue'] {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const formValue: NonNullable<FeishuAction['formValue']> = {}
   for (const [key, item] of Object.entries(raw).slice(0, 40)) {
-    if (!/^q\d+_(choice|custom)$/.test(key)) continue
+    if (key !== 'plan_feedback' && !/^q\d+_(choice|custom)$/.test(key)) continue
     if (typeof item === 'string') formValue[key] = item.slice(0, 8001)
     else if (Array.isArray(item)) {
       formValue[key] = item.slice(0, 101).map(choice => typeof choice === 'string' ? choice.slice(0, 200) : null)
@@ -489,18 +489,38 @@ export interface ApprovalNoticeRequest {
 
 /** Send a short approval notice privately to the original request sender. */
 export async function sendApprovalNotice(client: FeishuClient, openId: string, text: string, options?: ApprovalNoticeRequest) {
+  return sendPrivateApproval(client, openId, 'text', JSON.stringify({ text: displayPathText(text) }), options)
+}
+
+/** 向本轮发起人私发审批卡，发送时遵循本次请求的取消信号。 */
+export async function sendApprovalCard(client: FeishuClient, openId: string, card: unknown, options: ApprovalNoticeRequest) {
+  return sendPrivateApproval(client, openId, 'interactive', serializeDisplayCard(card), options)
+}
+
+/** 关闭已有审批卡。长连已停用时，仍可用原卡所属应用提交终态。 */
+export async function closeApprovalCard(client: FeishuClient, messageId: string, card: unknown) {
+  const data = { content: serializeDisplayCard(card) }
+  const response = client.request
+    ? await client.request<Awaited<ReturnType<SdkIm['message']['patch']>>>({
+      method: 'PATCH', url: `open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, data, signal: AbortSignal.timeout(8000),
+    })
+    : await im(client).message.patch({ path: { message_id: messageId }, data })
+  return checkResponse(response, '关闭审批卡片')
+}
+
+async function sendPrivateApproval(client: FeishuClient, openId: string, messageType: 'text' | 'interactive', content: string, options?: ApprovalNoticeRequest) {
   assertActive(client)
   assertOpenId(openId)
   options?.signal.throwIfAborted()
   const request = {
     params: { receive_id_type: 'open_id' },
-    data: { receive_id: openId, msg_type: 'text', content: JSON.stringify({ text: displayPathText(text) }), uuid: options?.uuid ?? randomUUID() },
+    data: { receive_id: openId, msg_type: messageType, content, uuid: options?.uuid ?? randomUUID() },
   } as const
   // The generated message.create wrapper discards AbortSignal. Client.request forwards it to Axios.
   const response = client.request
     ? await client.request<Awaited<ReturnType<SdkIm['message']['create']>>>({ method: 'POST', url: 'open-apis/im/v1/messages', ...request, signal: options?.signal })
     : await im(client).message.create(request)
-  return checkResponse(response, '发送审批通知')
+  return checkResponse(response, messageType === 'interactive' ? '发送审批卡片' : '发送审批通知')
 }
 
 export async function sendTextToChat(client: FeishuClient, chatId: string, text: unknown) {

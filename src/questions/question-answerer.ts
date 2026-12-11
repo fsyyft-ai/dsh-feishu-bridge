@@ -7,6 +7,7 @@
 interface AnswerAttempt<Answer> {
   signal: AbortSignal
   tryAnswer(answer: Answer): boolean
+  tryReject(reason: unknown): boolean
 }
 
 export function questionErrorCode(error: unknown): unknown {
@@ -56,6 +57,7 @@ export function raceQuestionAnswer<Answer>(
     }
     const succeed = (answer: Answer) => finish(() => resolve(answer))
     const acceptLocal = (answer: Answer) => !local.signal.aborted && succeed(answer)
+    const rejectLocal = (reason: unknown) => !local.signal.aborted && finish(() => reject(reason))
     const restore = () => {
       if (request.signal === downstream.signal) request.signal = original
     }
@@ -75,7 +77,7 @@ export function raceQuestionAnswer<Answer>(
         rejectBoth(localFailure.reason, error)
       }
     })
-    Promise.resolve().then(() => accept({ signal: local.signal, tryAnswer: acceptLocal })).then(acceptLocal, error => {
+    Promise.resolve().then(() => accept({ signal: local.signal, tryAnswer: acceptLocal, tryReject: rejectLocal })).then(acceptLocal, error => {
       localFailure = { reason: error }
       if (downstreamFailure) rejectBoth(error, downstreamFailure.reason)
     })

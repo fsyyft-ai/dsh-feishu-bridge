@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { createBridge, reasoningOf, safeSummary, textOf } from '../../dist/bridge.js';
+import { normalizeAction } from '../../dist/feishu.js';
 
 const ok = (data = {}) => ({ code: 0, data });
 const message = (messageId, text = 'hello', overrides = {}) => ({
@@ -257,6 +258,182 @@ async function startApprovalTurn(f) {
   f.claim(0, 1);
   f.emit('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'edit', arguments: { file_path: '/private/secret' } });
 }
+
+test('live approval card privately binds the original message and closes the native wait when Feishu wins', async t => {
+  const f = await setup(t, { config: { allowOpenIds: `${approverOpenId},ou_other`, enableFeishuCard: true } });
+  await startApprovalTurn(f);
+  f.emit('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'edit', arguments: {
+    command: 'printf first; printf second', description: '显示第一项', workdir: '/workspace',
+  } });
+  f.emit('approval/asked', approvalAsk);
+  const request = { ...approvalAsk, agent: { id: 's' }, reason: '写入工作区外的文件 token=approval-secret' };
+  const downstream = Promise.withResolvers();
+  let downstreamSignal;
+  const result = f.bridge.onApproval(request, () => {
+    downstreamSignal = request.signal;
+    downstreamSignal.addEventListener('abort', () => downstream.resolve('cancelled'), { once: true });
+    return downstream.promise;
+  });
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 0);
+  const [created] = f.calls.filter(({ kind, request }) => kind === 'createMessage' && request.data.msg_type === 'interactive');
+  assert.equal(created.request.params.receive_id_type, 'open_id');
+  assert.equal(created.request.data.receive_id, approverOpenId);
+  assert.doesNotMatch(created.request.data.content, /approval-secret/);
+  assert.match(created.request.data.content, /printf first; printf second/);
+  assert.match(created.request.data.content, /执行目录：\/workspace/);
+  assert.doesNotMatch(created.request.data.content, /显示第一项/);
+  const card = JSON.parse(created.request.data.content);
+  const [allow, reject] = cardButtons(card).filter(action => action.action === 'approval-decide');
+  assert.equal(allow.decision, 'allow');
+  assert.equal(reject.decision, 'reject');
+  const event = { openId: approverOpenId, chatId: 'private', chatType: 'p2p', messageId: `created-${f.calls.indexOf(created) + 1}`, value: allow };
+  for (const forged of [{ openId: 'ou_other' }, { chatType: 'group' }, { messageId: 'different' }, { value: { ...allow, decision: 'always' } }]) {
+    assert.equal((await f.bridge.onAction({ ...event, ...forged })).toast.type, 'error');
+  }
+  assert.equal((await f.bridge.onAction(event)).toast.type, 'success');
+  assert.equal(await result, 'allowed-once');
+  assert.equal(downstreamSignal.aborted, true);
+  assert.equal((await f.bridge.onAction({ ...event, value: reject })).toast.type, 'error');
+  await f.bridge.idle();
+  const [updated] = f.calls.filter(({ kind, request }) => kind === 'patch' && request.path.message_id === event.messageId);
+  assert.match(updated.request.data.content, /已允许本次 · 飞书/);
+  assert.equal(cardButtons(JSON.parse(updated.request.data.content)).length, 0);
+});
+
+test('live approval does not send an interactive card on unowned turns or with cards disabled', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  const request = { ...approvalAsk, agent: { id: 's' } };
+  f.config.enableFeishuCard = true;
+  assert.equal(await f.bridge.onApproval(request, async () => 'rejected'), 'rejected');
+  f.config.enableFeishuCard = false;
+  await startApprovalTurn(f);
+  f.emit('approval/asked', approvalAsk);
+  assert.equal(await f.bridge.onApproval(request, async () => 'allowed-once'), 'allowed-once');
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 1);
+  assert.equal(f.calls.filter(({ kind, request }) => kind === 'createMessage' && request.data.msg_type === 'interactive').length, 0);
+});
+
+test('native approval outcomes close the Feishu card and preserve the localized request description', async t => {
+  const f = await setup(t, { start: false, config: { allowOpenIds: approverOpenId, enableFeishuCard: true } });
+  f.sessions.length = 0;
+  await f.bridge.start();
+  await startApprovalTurn(f);
+  const examples = [
+    [{ en: 'English', zh: '中文', 'zh-CN': '简体中文' }, '简体中文', 'rejected', /已拒绝 · DSH/],
+    [{ en: 'English', zh: '中文' }, '中文', 'allowed-once', /已允许本次 · DSH/],
+    [{ en: 'English' }, 'English', 'cancelled', /请求已失效/],
+  ];
+  f.hooks.createMessage = () => ok({ message_id: `private-card-${f.calls.length}`, chat_id: 'private' });
+  for (const [displayReason, text, outcome, status] of examples) {
+    const native = Promise.withResolvers();
+    const result = f.bridge.onApproval({ agent: { id: 's' }, toolName: 'edit', displayReason }, () => native.promise);
+    await f.bridge.idle();
+    const created = f.calls.findLast(({ kind }) => kind === 'createMessage');
+    assert.ok(created.request.data.content.includes(`原因：${text}`));
+    assert.ok(created.request.data.content.includes('会话：s'));
+    const event = { openId: approverOpenId, chatId: 'private', chatType: 'p2p', messageId: `private-card-${f.calls.indexOf(created) + 1}`, value: cardButtons(JSON.parse(created.request.data.content))[0] };
+    assert.equal((await f.bridge.onAction({ ...event, chatId: 'other' })).toast.type, 'error');
+    native.resolve(outcome);
+    assert.equal(await result, outcome);
+    assert.equal((await f.bridge.onAction(event)).toast.type, 'error');
+    await f.bridge.idle();
+    const updated = f.calls.findLast(({ kind, request }) => kind === 'patch' && request.path.message_id === event.messageId);
+    assert.match(updated.request.data.content, status);
+    assert.equal(cardButtons(JSON.parse(updated.request.data.content)).length, 0);
+  }
+});
+
+test('bridge reports missing approval receipts and failed patches without changing native decisions', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId, enableFeishuCard: true } });
+  await startApprovalTurn(f);
+  const request = { agent: { id: 's' }, toolName: 'edit' };
+  const native = Promise.withResolvers();
+  f.hooks.createMessage = () => ok();
+  const missing = f.bridge.onApproval(request, () => native.promise);
+  await f.bridge.idle();
+  native.resolve('allowed-once');
+  assert.equal(await missing, 'allowed-once');
+  assert.ok(f.log.some(({ text }) => text.includes('APPROVAL_CARD_DELIVERY_FAILED')));
+
+  delete f.hooks.createMessage;
+  f.hooks.patch = () => ({ code: 10, msg: 'private failure details' });
+  const desktop = Promise.withResolvers();
+  const presented = f.bridge.onApproval(request, () => desktop.promise);
+  await f.bridge.idle();
+  desktop.resolve('rejected');
+  assert.equal(await presented, 'rejected');
+  await f.bridge.idle();
+  assert.ok(f.log.some(({ text }) => text.includes('APPROVAL_CARD_UPDATE_FAILED')));
+  assert.doesNotMatch(JSON.stringify(f.log), /private failure details/);
+});
+
+test('a transient update failure retries the same original card after DSH decides', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId, enableFeishuCard: true } });
+  await startApprovalTurn(f);
+  const native = Promise.withResolvers();
+  const result = f.bridge.onApproval({ agent: { id: 's' }, toolName: 'edit' }, () => native.promise);
+  await f.bridge.idle();
+  let attempts = 0;
+  f.hooks.patch = () => ++attempts === 1 ? { code: 230020 } : ok();
+  native.resolve('rejected');
+  assert.equal(await result, 'rejected');
+  await f.bridge.idle();
+  const updates = f.calls.filter(({ kind }) => kind === 'patch').map(({ request }) => request);
+  assert.equal(updates.length, 2);
+  assert.deepEqual(updates[0], updates[1]);
+  assert.match(updates[1].data.content, /已拒绝 · DSH/);
+});
+
+test('stopping the bridge expires the delivered approval card and leaves the native approval live', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId, enableFeishuCard: true } });
+  await startApprovalTurn(f);
+  const native = Promise.withResolvers();
+  const request = { agent: { id: 's' }, toolName: 'edit' };
+  let delegatedSignal;
+  const result = f.bridge.onApproval(request, () => {
+    delegatedSignal = request.signal;
+    return native.promise;
+  });
+  await f.bridge.idle();
+  const created = f.calls.findLast(({ kind }) => kind === 'createMessage');
+  const messageId = `created-${f.calls.indexOf(created) + 1}`;
+  const [value] = cardButtons(JSON.parse(created.request.data.content));
+  await f.bridge.stop();
+  const patched = f.calls.find(({ kind, request }) => kind === 'patch' && request.path.message_id === messageId);
+  assert.match(patched.request.data.content, /请求已失效/);
+  assert.equal(cardButtons(JSON.parse(patched.request.data.content)).length, 0);
+  assert.equal((await f.bridge.onAction({ messageId, openId: approverOpenId, chatId: 'private', value })).toast.type, 'error');
+  assert.equal(delegatedSignal.aborted, false);
+  native.resolve('allowed-once');
+  assert.equal(await result, 'allowed-once');
+});
+
+test('Feishu plan review routes callback form feedback from the actual private card', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await f.bridge.receive(message('watch-plan', '/watch', { chatType: 'p2p', openId: approverOpenId }));
+  const native = Promise.withResolvers();
+  const review = f.bridge.onQuestion({ agent: f.agent, questions: [{
+    id: 'review', question: 'Approve?', detail: '# 第一个计划',
+    options: [{ label: 'Keep planning' }, { label: 'Approve' }], intent: { kind: 'plan-review', approve: 'Approve' },
+  }] }, () => native.promise);
+  await f.bridge.idle();
+  const delivery = f.calls.findLast(({ kind }) => kind === 'createMessage');
+  const card = JSON.parse(delivery.request.data.content);
+  const buttons = cardButtons(card);
+  assert.deepEqual(buttons.filter(button => button.action.startsWith('question-plan-')).map(button => button.action).sort(),
+    ['question-plan-approve', 'question-plan-close', 'question-plan-continue']);
+  const value = buttons.find(button => button.action === 'question-plan-continue');
+  const event = normalizeAction({ operator: { open_id: approverOpenId }, context: {
+    open_chat_id: 'chat', open_message_id: `created-${f.calls.indexOf(delivery) + 1}`, chat_type: 'p2p',
+  }, action: { value, form_value: { plan_feedback: '补上回滚步骤' } } });
+  assert.equal((await f.bridge.onAction(event)).toast.type, 'success');
+  assert.deepEqual(await review, { answers: [{ id: 'review', selected: ['Keep planning'], custom: '补上回滚步骤' }] });
+  native.resolve(undefined);
+  await f.bridge.idle();
+  assert.equal((await f.bridge.onAction(event)).toast.type, 'error');
+});
 
 test('approval notice privately alerts the live Feishu origin once without sending audit details', async t => {
   const f = await setup(t, { config: { allowOpenIds: `${approverOpenId},ou_other` } });

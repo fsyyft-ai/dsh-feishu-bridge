@@ -5,6 +5,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { planReview } from './plan-review.js'
 import type {
   ClosedQuestionState, Question, QuestionAnswerItem, QuestionEvent, QuestionMetadata, QuestionRecord,
   QuestionRoute, QuestionSnapshot, QuestionSubscription,
@@ -52,7 +53,7 @@ function subscription(input: unknown): QuestionSubscription {
 
 function copyQuestions(questions: unknown): Question[] {
   if (!Array.isArray(questions)) throw new TypeError('questions must be an array')
-  return questions.map(source => {
+  const copies = questions.map(source => {
     const question = object(source)
     return {
       id: required(question.id, 'question.id'),
@@ -66,6 +67,9 @@ function copyQuestions(questions: unknown): Question[] {
       }) : [],
     }
   })
+  const review = planReview(questions)
+  if (!review) return copies
+  return [{ ...copies[0], intent: { kind: 'plan-review', approve: review.approve, callId: review.callId } }]
 }
 
 function copyAnswers(input: unknown): QuestionAnswerItem[] {

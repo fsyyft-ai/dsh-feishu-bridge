@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path'
 import { setImmediate, setTimeout as delay } from 'node:timers/promises'
 import {
   closeCard,
+  closeApprovalCard,
   stopSending,
   connectFeishu,
   downloadResource,
@@ -30,6 +31,7 @@ import {
   replyWorkspaceNavigation,
   updateWorkspaceNavigation,
   getConnectionStatus,
+  sendApprovalCard,
   sendApprovalNotice,
   sendStartupPrivate,
   sendQuestionCard,
@@ -52,7 +54,9 @@ import { progressVisibleLimit } from './transport/cards.js'
 import { captureReplyFooter, formatTemplatedReplyFooter, latestReplyUsage } from './reply-footer.js'
 import { DEFAULT_REPLY_FOOTER_TEMPLATE, isReplyFooterTemplate } from './reply-footer-template.js'
 import { createStartupNotification } from './startup-notification.js'
-import { runApprovalNotification, waitForApprovalPending } from './approval-notification.js'
+import { retryApprovalCardUpdate, runApprovalNotification, waitForApprovalPending } from './approval-notification.js'
+import { createApprovalInteraction } from './approval-interaction.js'
+import type { ApprovalCardState, ApprovalOutcome, ApprovalRequest } from './approval-interaction.js'
 import { createQuestionHub } from './questions/question-hub.js'
 import type { QuestionAgent, QuestionAnswer, QuestionRequest, QuestionRoute } from './questions/types.js'
 
@@ -162,6 +166,44 @@ type StopTarget = {
 
 type StopRequest = { target: StopTarget; confirm: () => void }
 
+interface ApprovalRoute {
+  openId: string
+  client: FeishuConnection['client']
+  eligible: () => boolean
+  onActive: () => void
+  title: string
+  workspace: string
+  reason: string
+  operation?: string
+  directory?: string
+}
+
+/** 渲染单次工具权限请求及其最终结果。 */
+function approvalCard(request: ApprovalRequest, route: ApprovalRoute, state: ApprovalCardState) {
+  const plain = (content: string) => ({ tag: 'plain_text', content })
+  const status = state.status === 'pending' ? '等待决定'
+    : state.status === 'expired' ? '请求已失效'
+    : `已${state.decision === 'allowed-once' ? '允许本次' : '拒绝'} · ${state.source === 'feishu' ? '飞书' : 'DSH'}`
+  const lines = [
+    `会话：${route.title}`,
+    `工作区：${route.workspace}`,
+    `工具：${safeSummary(request.toolName, 100)}`,
+    route.operation && `操作摘要：${route.operation}`,
+    route.directory && `执行目录：${route.directory}`,
+    route.reason && `原因：${route.reason}`,
+    status,
+  ].filter(Boolean)
+  const actions = state.status === 'pending' ? [{ tag: 'action', actions: [
+    { tag: 'button', type: 'primary', text: plain('允许本次'), value: { action: 'approval-decide', token: state.token, decision: 'allow' } },
+    { tag: 'button', type: 'default', text: plain('拒绝'), value: { action: 'approval-decide', token: state.token, decision: 'reject' } },
+  ] }] : []
+  return {
+    config: { wide_screen_mode: true, update_multi: true },
+    header: { template: state.status === 'pending' ? 'orange' : 'grey', title: plain('DSH 请求工具权限') },
+    elements: [...lines.map(line => ({ tag: 'div', text: plain(String(line)) })), ...actions],
+  }
+}
+
 function packageVersion(): string {
   const manifest: unknown = createRequire(import.meta.url)('../package.json')
   const version = stringValue(record(manifest)?.version)
@@ -210,7 +252,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   const turnStarts = new Map<string, { turn: number; time: number }>()
   const stopRequests = new Map<string, StopRequest>()
   const stoppedQueueEntries = new WeakSet<PendingItem>()
-  const approvalNotices = new Map<string, Map<string, AbortController>>()
+  const approvalNotices = new Map<string, Map<string, { controller: AbortController; callId?: string; toolName?: string }>>()
   const approvalGoals = new WeakMap<PendingItem, { goalId: string; claimedTurn?: number }>()
   const tasks = new Set<Promise<unknown>>()
   const reactionStates = createReactionStates({
@@ -247,6 +289,23 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     report: code => log.warn(code),
   })
   const scheduleStartupNotice = () => startupNotice.schedule(liveConfig, () => connection?.client)
+  const approvals = createApprovalInteraction<ApprovalRoute>({
+    deliver: async (request, route, token, signal) => {
+      signal.throwIfAborted()
+      // If DSH decides during POST, preserve the receipt so the newly delivered card can be closed.
+      const response = await sendApprovalCard(route.client, route.openId, approvalCard(request, route, { status: 'pending', token }), {
+        uuid: token, signal: AbortSignal.timeout(8000),
+      })
+      const messageId = response?.data?.message_id
+      if (!messageId) throw new Error('APPROVAL_CARD_NOT_DELIVERED')
+      return { messageId, chatId: response.data?.chat_id }
+    },
+    patch: (request, route, receipt, state) => {
+      const card = approvalCard(request, route, state)
+      return retryApprovalCardUpdate(() => closeApprovalCard(route.client, receipt.messageId, card))
+    },
+    report: (_error, phase) => log.warn(`飞书审批卡: APPROVAL_CARD_${phase === 'deliver' ? 'DELIVERY' : 'UPDATE'}_FAILED`),
+  })
   const questions = createQuestionHub({
     allowed: () => new Set(splitIds(liveConfig().allowOpenIds)),
     groupEnabled: () => liveConfig().groupQuestionNotifications,
@@ -275,6 +334,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   return {
+    onApproval,
     onQuestion(request: QuestionRequest, next: () => Promise<QuestionAnswer | undefined>) {
       return connection ? questions.onQuestion(request, next) : next()
     },
@@ -304,7 +364,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     },
     onAction: handleAction,
     diagnostics: () => ({ ...diagnostic, configured: Boolean(liveConfig().appId && liveConfig().appSecret), credentialsVerified: false, connection: getConnectionStatus(connection).state || 'unknown', online: getConnectionStatus(connection).online === true, pending: pending.size, retainedResults: outbox.size }),
-    idle: async () => { while (tasks.size) await Promise.all([...tasks]); await nativeSender.idle(); await reactionStates.idle(); await questions.idle(); await startupNotice.idle(); await writing; await logWriting },
+    idle: async () => { while (tasks.size) await Promise.all([...tasks]); await nativeSender.idle(); await reactionStates.idle(); await approvals.idle(); await questions.idle(); await startupNotice.idle(); await writing; await logWriting },
     receive: handleMessage,
   }
 
@@ -383,10 +443,12 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const current = liveConfig()
     const next = credentialKey(current)
     if (extras.connection || (connection && next === connectedKey)) {
+      approvals.invalidate(route => !route.eligible())
       if (questionAudience !== questionAudienceKey(current)) await resumeQuestions(current)
       return
     }
     if (connection) {
+      approvals.invalidate()
       for (const sessionId of approvalNotices.keys()) cancelApprovalNotices(sessionId)
       stopSending(connection.client)
       for (const item of pending.values()) { if (item.card?.timer) clearTimeout(item.card.timer); item.card = undefined }
@@ -420,6 +482,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function stop() {
     stopped = true
+    approvals.invalidate()
     for (const sessionId of approvalNotices.keys()) cancelApprovalNotices(sessionId)
     startupNotice.stop()
     questions.stop()
@@ -429,7 +492,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     navigation.clear()
     reactionStates.stop()
     if (connection) await connection.stop().catch(() => {})
-    await Promise.allSettled([configuring, ...receiving, ...tasks, nativeSender.idle(), questions.idle(), startupNotice.idle()])
+    await Promise.allSettled([configuring, ...receiving, ...tasks, nativeSender.idle(), approvals.idle(), questions.idle(), startupNotice.idle()])
     await writing.catch(() => {})
     await logWriting
     pending.clear()
@@ -1062,8 +1125,40 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (pending.get(origin.requestId) === owner || approvalGoals.get(origin)?.claimedTurn === turn) return origin
   }
 
+  /** 将实时审批交给当前飞书发起人与 DSH 原生入口共同处理。 */
+  function onApproval(request: ApprovalRequest, next: () => Promise<ApprovalOutcome>) {
+    const sessionId = request.agent.id
+    const conn = connection
+    const owner = approvalOwner(sessionId)
+    const isEligible = () => !stopped && connection === conn && liveConfig().enableFeishuCard &&
+      approvalOwner(sessionId) === owner && !!owner && splitIds(liveConfig().allowOpenIds).includes(owner.openId)
+    if (!conn || !owner || !isEligible()) return next()
+    const session = record(request.agent)?.session
+    const metadata = targetMetadata(sessionId)
+    const turn = turns.get(sessionId)
+    const tool = request.callId === undefined ? undefined
+      : live.get(`${sessionId}:${turn}`)?.progress.tools.find(item => item.id === request.callId)
+    const reason = request.displayReason?.['zh-CN'] ?? request.displayReason?.zh ?? request.displayReason?.en ?? request.reason
+    return approvals.request(request, next, {
+      client: conn.client,
+      openId: owner.openId,
+      eligible: () => turns.get(sessionId) === turn && isEligible(),
+      title: safeSummary(replySessionTitle(session) || sessionSnapshot.find(item => item.sessionId === sessionId)?.title || sessionId, 120),
+      workspace: safeSummary(metadata.workspace, 100),
+      reason: safeSummary(reason, 480),
+      operation: tool?.input,
+      directory: tool?.cwd,
+      // The audit event was appended before the live request. Leave unrelated notices alone.
+      onActive: () => {
+        const notice = [...(approvalNotices.get(sessionId)?.values() ?? [])].find(row =>
+          !row.controller.signal.aborted && row.callId === request.callId && row.toolName === request.toolName)
+        notice?.controller.abort()
+      },
+    })
+  }
+
   function cancelApprovalNotices(sessionId: string) {
-    for (const controller of approvalNotices.get(sessionId)?.values() ?? []) controller.abort()
+    for (const { controller } of approvalNotices.get(sessionId)?.values() ?? []) controller.abort()
     approvalNotices.delete(sessionId)
   }
 
@@ -1072,17 +1167,17 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (!id) return
     const existing = approvalNotices.get(sessionId)
     if (type === 'approval/decided') {
-      existing?.get(id)?.abort()
+      existing?.get(id)?.controller.abort()
       return
     }
     const conn = connection
     const owner = approvalOwner(sessionId)
     const sessionState = hostService(host, 'sessionController', 'state')
     if (!conn || !owner || !sessionState || existing?.has(id)) return
-    const notices = existing ?? new Map<string, AbortController>()
+    const notices = existing ?? new Map()
     const controller = new AbortController()
     const { signal } = controller
-    notices.set(id, controller)
+    notices.set(id, { controller, callId: stringValue(data?.callId), toolName: stringValue(data?.toolName) })
     if (!existing) approvalNotices.set(sessionId, notices)
     const turn = turns.get(sessionId)
     const isEligible = () => !stopped && connection === conn && turns.get(sessionId) === turn &&
@@ -1949,7 +2044,15 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function handleAction(event: FeishuAction) {
     const action = event.value?.action
-    if (action === 'question-answer' || action === 'question-switch') {
+    if (action === 'approval-decide') {
+      const { token, decision } = event.value
+      const result = typeof token === 'string' && (decision === 'allow' || decision === 'reject')
+        ? approvals.action({ ...event, token, decision }) : 'forbidden'
+      if (result === 'accepted') return { toast: { type: 'success', content: '决定已提交。' } }
+      return { toast: { type: 'error', content: '这条审批已处理、失效或无权操作。' } }
+    }
+    if (action === 'question-answer' || action === 'question-switch' || action === 'question-plan-approve' ||
+      action === 'question-plan-continue' || action === 'question-plan-close') {
       const work = questions.action(event).catch(() => {
         log.warn('QUESTION_ACTION_FAILED')
         return { toast: { type: 'error', content: '待答操作失败，请重试。' } }

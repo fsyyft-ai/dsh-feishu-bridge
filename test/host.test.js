@@ -37,7 +37,8 @@ function harness({ resolve = async () => undefined, projections, ...bridgeOverri
     },
     effect(setup, label) { effects.push([label, setup()]); },
     on(event, handler, options) {
-      assert.deepEqual(options, event === 'user-questions/request' ? { global: true, prepend: true } : { global: true });
+      assert.deepEqual(options, event === 'user-questions/request' || event === 'approval/request'
+        ? { global: true, prepend: true } : { global: true });
       events.set(event, handler);
       return () => calls.push(['dispose', event]);
     },
@@ -51,6 +52,7 @@ function harness({ resolve = async () => undefined, projections, ...bridgeOverri
     onClaimed(...args) { calls.push(['claimed', ...args]); },
     onStream(payload) { calls.push(['stream', payload]); },
     onEvent(...args) { calls.push(['event', ...args]); },
+    onApproval(request, next) { calls.push(['approval', request]); return next(); },
     onQuestion(request, next) { calls.push(['question', request]); return next(); },
     onQuestionProjection(session) { calls.push(['projection', session]); },
     diagnostics() { return { version: bridgeOptions.version, online: true }; },
@@ -123,6 +125,16 @@ test('host exposes diagnostics, forwards events, reloads changed settings and cl
   assert.deepEqual(runtime.calls.filter(([event]) => event === 'dispose').map(([, event]) => event).sort(), [...runtime.events.keys()].sort());
   assert.ok(runtime.calls.some(([event]) => event === 'stop'));
   for (const [, dispose] of runtime.effects) dispose();
+});
+
+test('host routes live approvals into the bridge ahead of downstream answerers', async () => {
+  const runtime = harness();
+  const stop = activateHost(runtime.context, {}, runtime.makeBridge);
+  const request = { agent: { id: 's' }, toolName: 'edit' };
+  assert.equal(await runtime.events.get('approval/request')(request, async () => 'rejected'), 'rejected');
+  assert.ok(runtime.calls.some(([kind, received]) => kind === 'approval' && received === request));
+  await stop();
+  assert.ok(runtime.calls.some(([kind, event]) => kind === 'dispose' && event === 'approval/request'));
 });
 
 test('host delegates question waterfall and follows question projections until shutdown', async () => {
