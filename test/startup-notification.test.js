@@ -302,6 +302,24 @@ test('an upgrade retains the ambiguous delivery window without sending an old-ve
   assert.equal(rows(calls[0].card)['插件版本'], '0.9.2')
 })
 
+test('reports an invalid send response and preserves a successful receipt when logging fails', async t => {
+  const { statePath, logs, make } = await setup(t)
+  const outcomes = []
+  const notify = make({
+    send: async (_client, recipient) => ({
+      ou_a: undefined, ou_b: receipt, ou_c: { code: 10014 }, ou_d: { code: 1.5 },
+    })[recipient],
+    recordDelivery(result) {
+      outcomes.push(result)
+      if (result.messageId) throw new Error('private logging error')
+    },
+  })
+  await notify.ready({ ...config, allowOpenIds: 'ou_a ou_b ou_c ou_d' }, client)
+  assert.deepEqual(outcomes, [{ errorCode: 'STARTUP_RESPONSE_INVALID' }, { messageId: 'sample-message' }, { errorCode: 10014 }, { errorCode: 'STARTUP_RESPONSE_INVALID' }])
+  assert.deepEqual(logs, ['STARTUP_SEND_FAILED', 'STARTUP_DELIVERY_LOG_FAILED', 'STARTUP_SEND_FAILED', 'STARTUP_SEND_FAILED'])
+  assert.equal(JSON.parse(await readFile(statePath, 'utf8')).recipients.ou_b.sentAt, currentTime)
+})
+
 test('send timeout retries exactly once with the same UUID and leaves a pending record after exhaustion', async t => {
   const { statePath, logs, make } = await setup(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })

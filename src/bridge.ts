@@ -26,6 +26,8 @@ import {
   sendFile,
   sendImage,
   replyResult,
+  MissingCardReceipt,
+  navigationMessageId,
   replyNavigation,
   refreshNavigation,
   replyWorkspaceNavigation,
@@ -50,7 +52,7 @@ import { displayPathText } from './display-path.js'
 import { createNativeSender } from './native-send.js'
 import { senderContext } from './sender-context.js'
 import { createReactionStates } from './reaction-state.js'
-import { progressVisibleLimit } from './transport/cards.js'
+import { commandEnd, progressVisibleLimit, toolKind } from './transport/cards.js'
 import { captureReplyFooter, formatTemplatedReplyFooter, latestReplyUsage } from './reply-footer.js'
 import { DEFAULT_REPLY_FOOTER_TEMPLATE, isReplyFooterTemplate } from './reply-footer-template.js'
 import { createStartupNotification } from './startup-notification.js'
@@ -62,11 +64,11 @@ import type { QuestionAgent, QuestionAnswer, QuestionRequest, QuestionRoute } fr
 
 import type { FeishuAction, FeishuConnection, FeishuEvent } from './feishu.js'
 import type { NavigationItem, NavigationKind, NavigationMenu } from './navigation.js'
-import { arrayValues, errorCode, errorMessage, hostService, numberValue, readValue, record, requiredHostService, serializeModelSelection, stringValue } from './bridge/host.js'
+import { arrayValues, errorCode, errorMessage, hostService, modelCatalogReader, numberValue, readValue, record, requiredHostService, serializeModelSelection, stringValue } from './bridge/host.js'
 import type { Agent, Attachment, BridgeConfig, BridgeContext, PromptPart, SessionListItem } from './bridge/host.js'
 import { attachmentParts, restoreState } from './bridge/state.js'
 import { bridgeStoragePaths, migrateBridgeStorage } from './bridge/storage.js'
-import type { Activity, AttachmentType, BridgeCard, ChatBinding, Diagnostic, Interrupted, LiveConfig, MessageRoute, OwnedItem, PendingItem, Progress, ReactionConfig, RetainedResult, SessionSnapshot, ToolRow, WorkspaceSnapshot } from './bridge/types.js'
+import type { Activity, AttachmentType, BridgeCard, ChatBinding, Diagnostic, Interrupted, LiveConfig, MessageRoute, OwnedItem, PendingItem, Progress, ReactionConfig, RetainedResult, SessionSnapshot, ToolKind, ToolRow, WorkspaceSnapshot } from './bridge/types.js'
 
 export type { BridgeConfig, BridgeContext } from './bridge/host.js'
 
@@ -124,18 +126,40 @@ function toolDetails(value: unknown) {
   return { description: safeSummary(description, 240), input: safeSummary(input, 1200), ...(cwd ? { cwd: safeSummary(cwd, 240) } : {}) }
 }
 
-function rememberTool(item: PendingItem, id: string, details: Partial<ToolRow>) {
-  item.toolIds ??= new Set()
+function toolResultDetails(data: Record<string, unknown> | undefined, message: Record<string, unknown> | undefined, step: number | undefined, kind: ToolKind, follow = false) {
+  const showOutput = !follow || kind === 'command' || kind === 'ordinary'
+  const result = showOutput ? textOf(message?.content) : ''
+  // Older events without a tool name may carry a standalone status marker.
+  const command = kind === 'command' || (kind === 'unknown' && /^\[exit code: *-?\d+\]\s*$/i.test(result))
+  const end = command ? commandEnd(result) : undefined
+  const status = data?.error || message?.isError ? '失败' : end?.status ?? '完成'
+  return {
+    step, status,
+    result: showOutput ? safeSummary(result || (status === '失败' ? '工具报告错误' : '已报告结果')) : '结果未同步',
+    ...(end?.exitCode !== undefined ? { exitCode: end.exitCode } : {}),
+  }
+}
+
+function rememberTool(item: PendingItem, id: string, details: Partial<ToolRow>, kind?: ToolKind) {
+  item.toolKinds ??= new Map()
   let row = item.progress.tools.find(tool => tool.id === id)
-  if (!row && !item.toolIds.has(id)) {
-    item.toolIds.add(id)
+  if (!row && !item.toolKinds.has(id)) {
+    item.toolKinds.set(id, 'unknown')
     item.progress.totals ??= {}
     item.progress.totals.tools = (item.progress.totals.tools ?? 0) + 1
     row = { id, name: '工具', status: '运行中' }
     item.progress.tools.push(row)
     if (item.progress.tools.length > HISTORY_LIMIT) item.progress.tools.shift()
   }
+  if (kind) item.toolKinds.set(id, kind)
   if (row) Object.assign(row, details)
+}
+
+function rememberCall(item: PendingItem, id: string, rawName: unknown, details: Partial<ToolRow>) {
+  const name = stringValue(rawName)?.trim() ?? ''
+  const kind = toolKind(name)
+  rememberTool(item, id, { ...details, name: safeSummary(name || '工具', 100) }, kind)
+  return kind
 }
 
 function rememberSummary(item: PendingItem, text: string, step: number | undefined) {
@@ -169,6 +193,8 @@ type TurnSupplements = { turn: number; inbox: NonNullable<Agent['inbox']>; ids: 
 type TurnFollow = {
   target: StopTarget
   item: OwnedItem
+  pendingApprovals: Set<string>
+  pendingAnswers: Set<string>
   binding: ChatBinding
   bindingRevision: symbol | undefined
   connection: FeishuConnection
@@ -251,6 +277,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   let loaded = false
   const diagnostic: Diagnostic = { version, lastInboundAt: null, lastOutboundAt: null, deliveryFailures: 0, progressFailures: 0, lastProgressErrorCode: null, lastProgressErrorAt: null }
   let logWriting = Promise.resolve()
+  const failedLogWrites = new Set<string>()
   const pending = new Map<string, PendingItem>()
   const live = new Map<string, OwnedItem>()
   const activeOrigins = new Map<string, PendingItem>()
@@ -294,11 +321,19 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     },
     client: () => connection?.client,
     persist: saveState,
+    report: ({ deliveryId, action, status, errorCode, sentParts, totalParts }) => {
+      const kind = errorCode === 'NATIVE_PERSIST_FAILED' ? 'native-persist-failed' : 'native-send-failed'
+      void appendActivity({ kind, deliveryId, type: action, stage: status, error: true, errorCode, sentParts, totalParts })
+    },
   })
 
   const startupNotice = createStartupNotification({
     statePath: join(dirname(statePath), 'startup-notifications.json'), version, send: sendStartupPrivate,
     report: code => log.warn(code),
+    recordDelivery: ({ messageId, errorCode }) => appendActivity({
+      kind: errorCode === undefined ? 'startup-sent' : 'startup-failed',
+      messageId, type: 'interactive', stage: 'startup-send', error: errorCode !== undefined, errorCode,
+    }),
   })
   const scheduleStartupNotice = () => startupNotice.schedule(liveConfig, () => connection?.client)
   const approvals = createApprovalInteraction<ApprovalRoute>({
@@ -393,7 +428,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function start() {
     if (!loaded) {
-      if (extras.statePath === undefined) await migrateBridgeStorage(statePath, storage.legacyDirectory)
+      if (extras.statePath === undefined) await migrateBridgeStorage(statePath, storage.legacyDirectory).catch(error => {
+        log.warn('STATE_MIGRATION_FAILED')
+        throw error
+      })
       await loadState()
       loaded = true
     }
@@ -471,7 +509,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       for (const sessionId of approvalNotices.keys()) cancelApprovalNotices(sessionId)
       stopSending(connection.client)
       for (const item of pending.values()) { if (item.card?.timer) clearTimeout(item.card.timer); item.card = undefined }
-      await connection.stop().catch(() => {})
+      await connection.stop().catch(() => log.warn('CONNECTION_CLOSE_FAILED stage=reconnect'))
     }
     navigation.clear()
     connection = undefined
@@ -516,7 +554,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     for (const item of pending.values()) if (item.card?.timer) clearTimeout(item.card.timer)
     navigation.clear()
     reactionStates.stop()
-    if (connection) await connection.stop().catch(() => {})
+    if (connection) await connection.stop().catch(() => log.warn('CONNECTION_CLOSE_FAILED stage=stop'))
     await Promise.allSettled([configuring, ...receiving, ...tasks, nativeSender.idle(), approvals.idle(), questions.idle(), startupNotice.idle()])
     await writing.catch(() => {})
     await logWriting
@@ -549,7 +587,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   function handleMessage(incoming: FeishuEvent) {
     const { messageId, chatId, openId = '' } = incoming
-    if (!messageId || !chatId) return Promise.resolve()
+    if (!messageId || !chatId) return appendActivity({ kind: 'inbound-rejected', stage: 'receive', error: true, errorCode: 'MESSAGE_ROUTE_MISSING' })
     const event = { ...incoming, messageId, chatId, openId }
     const text = messageText(event)
     const command = /^\/(stop|ps|follow)(?=\s|$)/i.exec(text)?.[1]?.toLowerCase()
@@ -644,7 +682,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       await deliver(event, text)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      await recordActivity({ kind: 'error', openId: event.openId, chatId: event.chatId, text: messageText(event).slice(0, 500), error: message })
+      await recordActivity({ kind: 'error', messageId: event.messageId, stage: 'receive', error: true, errorCode: errorCode(error, 'MESSAGE_PROCESSING_FAILED') })
       await safeReply(event, `处理失败：${message}`)
       await clearReaction(event.messageId)
     }
@@ -777,7 +815,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (chats.get(event.chatId)?.sessionId !== sessionId) return safeReply(event, '当前绑定会话已变化，请重新发送 /stop。')
     if (!target) return safeReply(event, '当前会话没有正在运行的轮次。')
     const controller = hostService(host, 'sessionController', 'cancel')
-    if (!controller) return safeReply(event, '当前 DSH 不支持停止会话。')
+    if (!controller) {
+      await appendActivity({ kind: 'command-failed', messageId: event.messageId, sessionId, stage: 'stop', error: true, errorCode: 'SESSION_CANCEL_UNAVAILABLE' })
+      return safeReply(event, '当前 DSH 不支持停止会话。')
+    }
 
     // rc.5 cancellation and projection lookup are synchronous. Recheck the
     // exact live Agent and open turn immediately before aborting its signal.
@@ -794,7 +835,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     let accepted = false
     try {
       accepted = controller.cancel({ sessionId })?.accepted === true
-      if (!accepted) return await safeReply(event, 'DSH 未确认接收停止请求。')
+      if (!accepted) {
+        await appendActivity({ kind: 'command-failed', messageId: event.messageId, sessionId, stage: 'stop', error: true, errorCode: 'SESSION_CANCEL_NOT_ACCEPTED' })
+        return await safeReply(event, 'DSH 未确认接收停止请求。')
+      }
       const sent = await safeReply(event, '已请求停止当前轮，排队消息保留。')
       acknowledged.resolve(sent)
       return sent
@@ -851,7 +895,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
     const { session, startSeq } = target
     const endSeq = session.seq
-    if (startSeq === undefined || endSeq === undefined || !session.snapshotEvents) return '当前 DSH 不支持读取本轮进展。'
+    if (startSeq === undefined || endSeq === undefined || !session.snapshotEvents) {
+      void appendActivity({ kind: 'command-failed', messageId: event.messageId, sessionId, stage: 'follow-history', error: true, errorCode: 'FOLLOW_HISTORY_UNAVAILABLE' })
+      return '当前 DSH 不支持读取本轮进展。'
+    }
     const requestId = randomUUID()
     const config = liveConfig()
     const item: OwnedItem = {
@@ -859,14 +906,18 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       turn: target.turn, requestId, originRequestId: requestId, generation: generations.get(sessionId) ?? 0,
       text: '', outputs: [], config, progress: { ...targetMetadata(sessionId), status: '跟进中', thinking: [], tools: [], updates: [] },
     }
-    const follow: TurnFollow = { target, item, binding, bindingRevision: bindingRevisions.get(binding), connection: conn, throughSeq: endSeq - 1 }
+    const follow: TurnFollow = {
+      target, item, binding, bindingRevision: bindingRevisions.get(binding), connection: conn, throughSeq: endSeq - 1,
+      pendingApprovals: new Set(), pendingAnswers: new Set(),
+    }
     try {
       // The bounded synchronous read and registration share one host turn of the event loop.
       for (const entry of session.snapshotEvents(Math.max(startSeq, endSeq - HISTORY_LIMIT), endSeq)) {
         const history = record(entry)
-        if (history) foldFollowProgress(item, history)
+        if (history) foldFollowProgress(follow, history)
       }
-    } catch {
+    } catch (error) {
+      void appendActivity({ kind: 'command-failed', ...item, stage: 'follow-history', error: true, errorCode: errorCode(error, 'FOLLOW_HISTORY_FAILED') })
       return '无法读取当前轮的近期进展，请稍后重试。'
     }
     // Register before awaiting storage or transport, including for a turn about to end.
@@ -899,29 +950,44 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
   }
 
-  function foldFollowProgress(item: OwnedItem, event: Record<string, unknown>) {
+  function updateFollowStatus({ item, pendingApprovals, pendingAnswers }: TurnFollow) {
+    item.progress.status = pendingApprovals.size ? '等待权限审批' : pendingAnswers.size ? '等待回答' : '跟进中'
+  }
+
+  function foldFollowProgress(follow: TurnFollow, event: Record<string, unknown>) {
+    const { item, pendingApprovals, pendingAnswers } = follow
     const data = record(event.data)
     if (!data) return false
     const turn = numberValue(data.turn)
     if (turn !== undefined && turn !== item.turn) return false
     const step = numberValue(data.step)
     if (event.type === 'approval/asked' || event.type === 'approval/decided') {
-      item.progress.status = event.type === 'approval/asked' ? '等待权限审批' : '跟进中'
+      const id = stringValue(data.id)
+      if (!id) return false
+      if (event.type === 'approval/asked') pendingApprovals.add(id)
+      else pendingApprovals.delete(id)
+      updateFollowStatus(follow)
       return true
     }
     if (event.type === 'tool/call') {
       item.text = ''
       const id = stringValue(data.callId)
-      const name = safeSummary(data.name || '工具', 100)
-      if (id) rememberTool(item, id, { name, step, status: '运行中' })
-      if (name === 'ask_user_question' || name === 'exit_plan_mode') item.progress.status = '等待回答'
+      if (id && rememberCall(item, id, data.name, { step, status: '运行中' }) === 'interaction') {
+        pendingAnswers.add(id)
+        updateFollowStatus(follow)
+      }
       return true
     }
     if (event.type === 'tool/result') {
       const message = record(data.message)
       const id = stringValue(message?.toolCallId)
-      if (id) rememberTool(item, id, { step, status: data.error || message?.isError ? '失败' : '完成' })
-      if (item.progress.status === '等待回答') item.progress.status = '跟进中'
+      if (id) {
+        // The bounded history may contain a result without its call. Only show
+        // results from known tools, keeping question and plan answers in DSH.
+        const kind = item.toolKinds?.get(id) ?? 'unknown'
+        rememberTool(item, id, toolResultDetails(data, message, step, kind, true))
+        if (pendingAnswers.delete(id)) updateFollowStatus(follow)
+      }
       return true
     }
     if (event.type !== 'assistant/message') return false
@@ -956,7 +1022,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
             if (follows.get(binding) === follow) follows.delete(binding)
           }
         })())
-      } else if (foldFollowProgress(item, event)) background(pushCard(item.card, item.progress))
+      } else if (foldFollowProgress(follow, event)) background(pushCard(item.card, item.progress))
     }
   }
 
@@ -1019,11 +1085,14 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       executed = await executeWithCommandTimeout(commands, agent, text, options.compactTimeoutSeconds, footerLifecycle.signal)
     } catch (error) {
       if (stopped) return undefined
-      if (error instanceof CompactWaitTimeout) return error.message
+      if (error instanceof CompactWaitTimeout) {
+        await appendActivity({ kind: 'command-failed', messageId: event.messageId, sessionId: binding.sessionId, stage: 'command-execute', error: true, errorCode: 'COMPACT_TIMEOUT' })
+        return error.message
+      }
       throw error
     }
     if (executed === undefined) return `${text.split(/\s+/)[0]} 在这个会话里不可用。`
-    await hostService(host, 'sessions', 'flush')?.flush(agent.session).catch(() => {})
+    await flushSession(agent, binding.sessionId, 'command-flush')
     const result = executed.result ?? {}
     if (result.kind !== 'success') throw new Error(result.text || '命令执行失败')
     return { succeeded: true, text: result.text || '已执行。' }
@@ -1042,10 +1111,23 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     logWriting = logWriting.then(async () => {
       const file = join(dirname(statePath), name)
       await mkdir(dirname(file), { recursive: true })
-      if ((await stat(file).catch(() => ({ size: 0 }))).size > maxBytes) await rename(file, file + '.1').catch(() => {})
+      const existing = await stat(file).catch(error => {
+        if (record(error)?.code !== 'ENOENT') throw error
+      })
+      if (existing && existing.size > maxBytes) {
+        await rename(file, file + '.1').then(() => failedLogWrites.delete(`${name}:rotate`), () => reportLogWriteFailure(name, 'rotate'))
+      }
       await appendFile(file, JSON.stringify({ at, ...entry }) + '\n', { mode: 0o600 })
-    }).catch(() => {})
+      failedLogWrites.delete(`${name}:write`)
+    }).catch(() => reportLogWriteFailure(name, 'write'))
     return logWriting
+  }
+
+  function reportLogWriteFailure(name: string, stage: 'rotate' | 'write') {
+    const key = `${name}:${stage}`
+    if (failedLogWrites.has(key)) return
+    failedLogWrites.add(key)
+    log.warn(`LOG_FILE_WRITE_FAILED file=${name} stage=${stage}`)
   }
 
   function messageTrace() {
@@ -1073,6 +1155,20 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
   }
 
+  function appendActivity(entry: Activity) {
+    const failed = Boolean(entry.error)
+    if (failed || liveConfig().logLevel !== 'WARN') {
+      return appendRotated('activity.log', {
+        level: failed ? 'WARN' : 'INFO', kind: entry.kind, type: entry.type, failed,
+        requestId: safeLogId(entry.requestId), deliveryId: safeLogId(entry.deliveryId),
+        cardId: safeLogId(entry.cardId), toolCallId: safeLogId(entry.toolCallId),
+        messageId: safeLogId(entry.messageId), sessionId: safeLogId(entry.sessionId), stage: safeLogId(entry.stage),
+        errorCode: typeof entry.errorCode === 'number' ? entry.errorCode : safeLogId(entry.errorCode),
+        sentParts: entry.sentParts, totalParts: entry.totalParts,
+      })
+    }
+  }
+
   async function recordActivity(entry: Activity) {
     if (entry.kind === 'inbound') diagnostic.lastInboundAt = new Date().toISOString()
     if (entry.kind === 'delivered') diagnostic.lastOutboundAt = new Date().toISOString()
@@ -1082,12 +1178,18 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       diagnostic.lastProgressErrorAt = new Date().toISOString()
       diagnostic.lastProgressErrorCode = typeof entry.errorCode === 'number' ? entry.errorCode : 'TRANSPORT_ERROR'
     }
-    const failed = Boolean(entry.error)
-    if (failed || liveConfig().logLevel !== 'WARN') {
-      await appendRotated('activity.log', { level: failed ? 'WARN' : 'INFO', kind: entry.kind, type: entry.type, failed, requestId: safeLogId(entry.requestId), cardId: safeLogId(entry.cardId), toolCallId: safeLogId(entry.toolCallId), messageId: safeLogId(entry.messageId), sessionId: safeLogId(entry.sessionId), stage: safeLogId(entry.stage), errorCode: typeof entry.errorCode === 'number' ? entry.errorCode : safeLogId(entry.errorCode) })
+    const writingActivity = appendActivity(entry)
+    if (writingActivity) await writingActivity
+    try {
+      await mkdir(dirname(statePath), { recursive: true })
+      await writeFile(join(dirname(statePath), 'diagnostics.json'), JSON.stringify({ ...diagnostic, credentialsVerified: false, at: new Date().toISOString(), configured: Boolean(liveConfig().appId && liveConfig().appSecret), connected: getConnectionStatus(connection).online === true, pending: pending.size, retainedResults: outbox.size, lastEvent: entry.kind, failed: Boolean(entry.error) }))
+      failedLogWrites.delete('diagnostics.json:write')
+    } catch (error) {
+      reportLogWriteFailure('diagnostics.json', 'write')
+      // A diagnostic write cannot change an already observed delivery outcome.
+      if (entry.kind === 'delivered' || entry.kind === 'delivery-failed') return
+      throw error
     }
-    await mkdir(dirname(statePath), { recursive: true })
-    await writeFile(join(dirname(statePath), 'diagnostics.json'), JSON.stringify({ ...diagnostic, credentialsVerified: false, at: new Date().toISOString(), configured: Boolean(liveConfig().appId && liveConfig().appSecret), connected: getConnectionStatus(connection).online === true, pending: pending.size, retainedResults: outbox.size, lastEvent: entry.kind, failed: Boolean(entry.error) }))
   }
 
   async function recordUnauthorized(event: RoutedFeishuEvent) {
@@ -1125,12 +1227,14 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const requestId = randomUUID()
     const options = liveConfig()
     const item: PendingItem = { generation: generations.get(sessionId) ?? 0, requestId, sessionId, workspaceId: binding.workspaceId, chatId: event.chatId, messageId: event.messageId, openId: event.openId, config: options, text: '', outputs: [], progress: { ...targetMetadata(sessionId), status: '已排队', thinking: [], tools: [], updates: [] } }
+    let stage = 'prompt-prepare'
     try {
       const content = await promptContent(event, sessionId, text, options)
       if (stopped) return
       item.content = content
       pending.set(requestId, item)
       knownRequests.set(requestId, sessionId)
+      stage = 'prompt-enqueue'
       await saveState()
       const earlier = [...pending.values()].find(other => other !== item && other.sessionId === sessionId && other.dispatched)
       if (!earlier) await submitOwned(item)
@@ -1164,6 +1268,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     } catch (error) {
       pending.delete(requestId)
       item.finished = true
+      if (!stopped) await appendActivity({ kind: 'prompt-failed', ...item, stage, error: true, errorCode: errorCode(error, 'PROMPT_PREPARATION_FAILED') })
       await clearReaction(item.messageId)
       await safeReply(event, '没有进入会话：' + errorMessage(error))
     }
@@ -1272,7 +1377,12 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
     await requiredHostService(host, 'sessionController', 'prompt').prompt(request, AbortSignal.timeout(120000))
     const agent = hostService(host, 'agents', 'get')?.get(sessionId)
-    if (agent) await hostService(host, 'sessions', 'flush')?.flush(agent.session).catch(() => {})
+    if (agent) await flushSession(agent, sessionId, 'prompt-flush')
+  }
+
+  async function flushSession(agent: Agent, sessionId: string, stage: string) {
+    await hostService(host, 'sessions', 'flush')?.flush(agent.session).catch(error =>
+      appendActivity({ kind: 'session-flush-failed', sessionId, stage, error: true, errorCode: errorCode(error, 'SESSION_FLUSH_FAILED') }))
   }
 
   function background(work: Promise<unknown>) {
@@ -1522,13 +1632,14 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         if (!id) continue
         const step = numberValue(data?.step)
         if (isCall) {
-          rememberTool(item, id, { name: safeSummary(data?.name || '工具', 100), step, ...toolDetails(data?.arguments), status: '运行中' })
+          rememberCall(item, id, data?.name, { step, ...toolDetails(data?.arguments), status: '运行中' })
         } else {
-          const result = textOf(message?.content)
-          const exit = result.match(/\[exit code:\s*(-?\d+)\]/i)
-          const failed = Boolean(data?.error || message?.isError || (exit && Number(exit[1]) !== 0))
-          rememberTool(item, id, { step, status: failed ? '失败' : '完成', result: safeSummary(result || (failed ? '工具报告错误' : '已报告结果')), ...(exit ? { exitCode: Number(exit[1]) } : {}) })
-          if (failed) background(recordActivity({ kind: 'tool-failed', ...item, toolCallId: id, stage: 'tool-result', error: true, errorCode: 'TOOL_ERROR' }))
+          const details = toolResultDetails(data, message, step, item.toolKinds?.get(id) ?? 'unknown')
+          rememberTool(item, id, details)
+          if (details.status !== '完成' && details.status !== '已停止') {
+            const code = details.status === '超时' ? 'TOOL_TIMEOUT' : details.status === '已终止' ? 'TOOL_TERMINATED' : 'TOOL_ERROR'
+            background(recordActivity({ kind: 'tool-failed', ...item, toolCallId: id, stage: 'tool-result', error: true, errorCode: code }))
+          }
         }
         background(pushCard(item.card, item.progress))
       }
@@ -1551,7 +1662,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         if (publicChannel && text && channel !== 'final' && (channel === 'commentary' || tools.length)) rememberSummary(item, text, step)
         for (const tool of tools) {
           const id = stringValue(tool.id || tool.toolCallId || tool.callId)
-          if (id) rememberTool(item, id, { name: safeSummary(tool.name || '工具', 100), ...toolDetails(tool.arguments), step })
+          if (id) rememberCall(item, id, tool.name, { ...toolDetails(tool.arguments), step })
         }
         // Unchannelled text is a final candidate until a later tool or message;
         // explicit commentary is public progress and never replaces the answer.
@@ -1607,9 +1718,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   async function finishOwned(owned: OwnedItem, reason: unknown, session: unknown, completedAt: number, startedAt?: number, follow?: TurnFollow) {
     const kind = record(reason)?.kind
     const failed = kind !== 'completed'
-    const failureText = isUserAbort(reason) ? '当前轮已停止。' : '处理未完成：' + safeSummary(kind || 'unknown', 80)
+    const userStopped = isUserAbort(reason)
+    if (failed && !userStopped) void appendActivity({ kind: 'turn-failed', ...owned, stage: 'turn-end', error: true, errorCode: 'TURN_FAILED' })
+    const failureText = userStopped ? '当前轮已停止。' : '处理未完成：' + safeSummary(kind || 'unknown', 80)
     if (failed && !follow && activeOrigins.get(owned.sessionId)?.latestTurn === owned.turn) clearReaction(owned.messageId)
-    owned.progress.status = follow && isUserAbort(reason) ? '已停止' : failed ? '处理未完成' : '结果待送达'
+    owned.progress.status = follow && userStopped ? '已停止' : failed ? '处理未完成' : '结果待送达'
     for (const tool of owned.progress.tools) if (tool.status === '运行中') tool.status = failed ? '取消 / 未报告结果' : '未报告结果'
     // Result delivery must not wait for an in-flight progress card creation.
     if (owned.card?.timer) { clearTimeout(owned.card.timer); owned.card.timer = undefined }
@@ -1649,7 +1762,18 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (isCurrentTurn()) owned.progress.status = summary.status
   }
 
-  async function sendResult(record: RetainedResult) {
+  // After an acknowledgement, keep the receipt in memory even if the disk is
+  // unavailable. Retry the current snapshot, never the Feishu request.
+  async function saveResultProgress(record: RetainedResult, stage: string) {
+    try { await saveState() } catch {
+      await appendActivity({ kind: 'result-persist-failed', requestId: record.requestId, messageId: record.messageId,
+        sessionId: record.sessionId, stage, error: true, errorCode: 'RESULT_PERSIST_FAILED' })
+      // saveState already reports ongoing write failures to the host.
+      await saveState().catch(() => {})
+    }
+  }
+
+  async function deliverResult(record: RetainedResult) {
     try {
       if (stopped || !connection || record.isMuted?.()) return
       if (!record.resultSent) {
@@ -1658,15 +1782,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
           footerData: record.footerData, footerText: record.footerText, displayPathVersion: record.displayPathVersion,
         })
         record.resultSent = true
-        await saveState()
+        await saveResultProgress(record, 'result')
       }
       for (const output of record.outputs) { if (record.isMuted?.()) return; await sendGeneratedFiles(record, output) }
       if (stopped || record.isMuted?.()) return
-      record.delivered = true
-      await saveState()
-      // Only an explicit goal completion verifies task completion; a turn alone does not.
-      if (!record.isMuted?.() && (!record.isCurrentTurn || record.isCurrentTurn()) && !record.failed && record.taskCompleted) markDone(record.messageId, record.config)
-      await recordActivity({ kind: 'delivered', ...record, stage: 'result-and-attachments' })
     } catch (error) {
       if (record.isMuted?.()) return
       const failure = `结果发送未完成。发送 /resend ${record.requestId} 重发未送达内容，不重跑任务。`
@@ -1675,22 +1794,37 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         menu.requestId = record.requestId
         try {
           const response = await replyNavigation(connection.client, record.messageId, { config: { wide_screen_mode: true }, elements: [{ tag: 'div', text: { tag: 'plain_text', content: failure } }, { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '重发结果' }, value: { token: menu.token, action: 'replay', id: record.requestId } }] }] })
-          navigation.bind(menu, response.data?.message_id)
-        } catch { await safeReply(record, failure) }
+          navigation.bind(menu, navigationMessageId(response.data?.message_id))
+        } catch (error) {
+          await appendActivity({ kind: 'reply-failed', ...record, stage: 'replay-card', error: true, errorCode: error instanceof MissingCardReceipt ? 'CARD_RECEIPT_MISSING' : errorCode(error, 'REPLAY_CARD_FAILED') })
+          await safeReply(record, failure)
+        }
       } else await safeReply(record, failure)
       await recordActivity({ kind: 'delivery-failed', ...record, stage: record.resultSent ? 'attachments' : 'result', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') })
+      return
+    }
+    record.delivered = true
+    await saveResultProgress(record, 'delivered')
+    // Only an explicit goal completion verifies task completion; a turn alone does not.
+    if (!record.isMuted?.() && (!record.isCurrentTurn || record.isCurrentTurn()) && !record.failed && record.taskCompleted) markDone(record.messageId, record.config)
+    await recordActivity({ kind: 'delivered', ...record, stage: 'result-and-attachments' })
+  }
+
+  async function sendResult(record: RetainedResult) {
+    try {
+      await deliverResult(record)
     } finally {
       if (record.summary && !record.isMuted?.()) {
         await record.cardTask
         if (!record.delivered) record.summary.status = '结果待重发'
         else if (record.singleTurn && !record.failed) record.summary.status = '本轮跟进结束'
         else if (record.summary.status !== '已停止') record.summary.status = record.failed ? '处理未完成' : record.taskCompleted ? '已完成' : '本轮已回复'
-        if (record.isCurrentTurn && !record.isCurrentTurn()) { await saveState(); return }
+        if (record.isCurrentTurn && !record.isCurrentTurn()) { await saveResultProgress(record, 'summary'); return }
         if (record.delivered && !record.failed && !record.taskCompleted && !record.singleTurn) {
           if (record.card) record.card.finalizing = false
           await pushCard(record.card, record.summary)
         } else await finishCard(record.card, record.summary, record.summary.status)
-        await saveState()
+        await saveResultProgress(record, 'summary')
       }
       if ((record.failed || !record.delivered) && (!record.isCurrentTurn || record.isCurrentTurn())) clearReaction(record.messageId)
     }
@@ -1781,7 +1915,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         if (stopped || !connection || owned.isMuted?.()) return
         await (type === 'image' ? sendImage : sendFile)(connection.client, owned.messageId, bytes, attachment.name, { deliveryKey: `${owned.requestId}:${key}`, isActive: () => !stopped && !owned.isMuted?.() })
         owned.sentAttachments.push(key)
-        await saveState()
+        await saveResultProgress(owned, 'attachment')
       }
     }
   }
@@ -2028,7 +2162,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       } else if (menu.cardId) await refreshNavigation(connection.client, menu.cardId, card)
       else {
         const response = await replyNavigation(connection.client, event.messageId, card)
-        navigation.bind(menu, response.data?.message_id)
+        navigation.bind(menu, navigationMessageId(response.data?.message_id))
       }
       trace?.('card-send-result', { operation, cardId: safeLogId(menu.cardId), businessCode: 0, durationMs: Math.round(performance.now() - started) })
       return true
@@ -2044,7 +2178,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         })
         if (fallback !== undefined) trace('card-send-fallback', { operation })
       }
-      await recordActivity({ kind: 'navigation-failed', messageId: event.messageId, stage: 'navigation-send', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') })
+      const missing = error instanceof MissingCardReceipt
+      await recordActivity({ kind: 'navigation-failed', messageId: event.messageId, stage: missing ? 'navigation-receipt' : 'navigation-send', error: true, errorCode: missing ? 'CARD_RECEIPT_MISSING' : errorCode(error, 'TRANSPORT_ERROR') })
       if (fallback !== undefined) await safeReply(event, fallback)
       return false
     }
@@ -2091,19 +2226,24 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     await renderHelp(event, menu, 'sessions', await readHelpContext(event, 'sessions'), trace)
   }
 
+  async function modelCatalogUnavailable(event: MenuTrigger, sessionId: string) {
+    await appendActivity({ kind: 'command-failed', messageId: event.messageId, sessionId, stage: 'model-catalog', error: true, errorCode: 'MODEL_CATALOG_UNAVAILABLE' })
+    return '当前 DSH 不支持读取可用模型。'
+  }
+
   async function showModels(event: MenuTrigger, trace?: NavigationTrace) {
     const binding = ensureChat(event.chatId)
     const sessionId = binding.sessionId
     if (!sessionId) return '当前聊天未绑定会话，请先选择会话。'
     if (!liveConfig().enableFeishuCard) return '请启用飞书卡片后，再发送 /models。'
     const generation = navigation.generation
-    const catalog = hostService(host, 'sessionController', 'modelCatalog')
-    if (!catalog) return '当前 DSH 不支持读取可用模型。'
+    const catalog = modelCatalogReader(host)
+    if (!catalog) return modelCatalogUnavailable(event, sessionId)
     try {
       const agent = await agentFor(sessionId)
       if (agent.status === 'running') return '会话正在运行，请等本轮结束后再切换模型。'
       if (!agent.model || agent.session?.header?.origin === 'subagent') return '当前会话不支持切换模型。'
-      const items = modelItems(await catalog.modelCatalog())
+      const items = modelItems(await catalog())
       if (generation !== navigation.generation) return
       if (!items.length) return '暂无可用模型。'
       const sessionTitle = binding.sessionTitle || sessionSnapshot.find(item => item.sessionId === sessionId)?.title || sessionId
@@ -2112,7 +2252,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       })
       if (!await sendMenu(event, menu, modelCard(menu), undefined, trace)) return '模型选择卡发送失败，请重试。'
       recentModelLists.set(binding, { items, generation, bindingRevision: menu.model.bindingRevision })
-    } catch {
+    } catch (error) {
+      await appendActivity({ kind: 'command-failed', messageId: event.messageId, sessionId, stage: 'model-menu', error: true, errorCode: errorCode(error, 'MODEL_MENU_FAILED') })
       return '无法打开模型选择卡，请重试。'
     }
   }
@@ -2132,10 +2273,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       target = recent.items[Number(arg) - 1]
       if (!target) return '没有这个模型序号。发送 /models 查看可用模型。'
     } else {
-      const catalog = hostService(host, 'sessionController', 'modelCatalog')
-      if (!catalog) return '当前 DSH 不支持读取可用模型。'
+      const catalog = modelCatalogReader(host)
+      if (!catalog) return modelCatalogUnavailable(event, sessionId)
       try {
-        const items = modelItems(await catalog.modelCatalog())
+        const items = modelItems(await catalog())
         const normalized = (name: string) => name.trim().replace(/\s+/g, ' ').toLowerCase()
         const route = ({ selection }: ModelItem) => `${selection.provider}/${selection.model}`
         const query = normalized(arg)
@@ -2144,7 +2285,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         if (matches.length > 1) return ['匹配到多个模型，请使用以下命令之一：', ...matches.map(item => `/model ${route(item)}`)].join('\n')
         target = matches[0]
         if (!target) return '没有找到这个模型。发送 /models 查看可用模型。'
-      } catch {
+      } catch (error) {
+        await appendActivity({ kind: 'command-failed', messageId: event.messageId, sessionId, stage: 'model-catalog', error: true, errorCode: errorCode(error, 'MODEL_CATALOG_FAILED') })
         return '无法读取可用模型，请重试。'
       }
     }
@@ -2177,7 +2319,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         if (!alreadyCurrent) model.select(target.selection)
         return { alreadyCurrent }
       })
-    } catch {
+    } catch (error) {
+      await appendActivity({ kind: 'command-failed', sessionId, stage: 'model-select', error: true, errorCode: errorCode(error, 'MODEL_SELECT_FAILED') })
       return '模型切换失败，请重试。'
     }
   }
@@ -2277,7 +2420,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       if (reply !== undefined) await recordActivity({ kind: 'reply', openId: menu.owner, chatId: menu.chatId, text: reply.slice(0, 500) })
     } catch (error) {
       const message = errorMessage(error)
-      await recordActivity({ kind: 'error', openId: menu.owner, chatId: menu.chatId, text: `/${action}`, error: message })
+      await recordActivity({ kind: 'error', messageId: menu.cardId, stage: 'help-command', error: true, errorCode: errorCode(error, 'HELP_COMMAND_FAILED') })
       reply = `处理失败：${message}`
     }
     if (reply === undefined || !navigation.isCurrent(menu)) return
@@ -2507,7 +2650,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       while (interrupted.size > 100) deleteOldest(interrupted)
       diagnostic.interruptedRequests = interrupted.size
     } catch (error) {
-      if (record(error)?.code !== 'ENOENT') throw new Error('桥接状态文件损坏或无法读取；已停止启动以保护现有数据。', { cause: error })
+      if (record(error)?.code !== 'ENOENT') {
+        log.warn('STATE_READ_FAILED')
+        throw new Error('桥接状态文件损坏或无法读取；已停止启动以保护现有数据。', { cause: error })
+      }
     }
   }
 
@@ -2533,6 +2679,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       await mkdir(dirname(statePath), { recursive: true })
       await writeFile(statePath + '.tmp', serialized, { mode: 0o600 })
       await rename(statePath + '.tmp', statePath)
+      failedLogWrites.delete('state.json:write')
+    }).catch(error => {
+      reportLogWriteFailure('state.json', 'write')
+      throw error
     })
     return writing
   }
@@ -2544,6 +2694,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       return true
     } catch (error) {
       log.error(`飞书回复失败: ${error instanceof Error ? error.message : String(error)}`)
+      await appendActivity({ kind: 'reply-failed', messageId: event.messageId, stage: 'reply', error: true, errorCode: errorCode(error, 'REPLY_FAILED') })
       return false
     }
   }

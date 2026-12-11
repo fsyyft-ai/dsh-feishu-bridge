@@ -5,7 +5,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -99,6 +99,7 @@ async function setup(t, { cards = false, bound = true, secondChat = false, cardC
   return {
     get bridge() { return bridge; },
     session, agent, calls, prompts, cancellations, hooks, emit,
+    readState: () => readFile(statePath, 'utf8'),
     restart: async (connected = online) => {
       await bridge.stop();
       await bridge.idle();
@@ -452,18 +453,18 @@ test('/follow filters already seen sequence numbers and events from another turn
   assert.doesNotMatch(JSON.stringify(f.calls), /重复序号覆盖标记|其他轮次覆盖标记/);
 });
 
-test('/follow shows tool and approval states while keeping tool arguments and output private', async t => {
+test('/follow shows approval and question states while keeping their arguments and results private', async t => {
   const f = await setup(t, { cards: true });
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
   f.start(1);
-  f.emit('tool/call', { turn: 1, step: 1, callId: 'tool', name: 'inspect', arguments: '{"text":"内部工具参数标记"}' });
+  f.emit('tool/call', { turn: 1, step: 1, callId: 'tool', name: 'exit_plan_mode', arguments: '{"text":"内部工具参数标记"}' });
   f.emit('approval/asked', { id: 'approval', turn: 1 });
   await f.receive('wait-follow', '/follow');
   await f.bridge.idle();
   const cardId = progressCardId(f, 'wait-follow');
   const opened = f.calls.find(({ kind }) => kind === 'card');
   assert.match(opened.request.data.data, /等待权限审批/);
-  assert.match(opened.request.data.data, /inspect/);
+  assert.match(opened.request.data.data, /工具：exitplanmode/);
   assert.match(opened.request.data.data, /运行中/);
 
   f.emit('approval/decided', { id: 'approval', turn: 1, outcome: 'allowed-once' });
@@ -490,6 +491,209 @@ test('/follow shows tool and approval states while keeping tool arguments and ou
   await f.bridge.idle();
   assert.equal(f.replies('wait-follow', '公开最终结果标记').length, 1);
   assert.doesNotMatch(JSON.stringify(f.calls), /内部工具参数标记|内部工具输出标记|内部提问参数标记|内部用户回答标记/);
+});
+
+async function followWaitFixture(t) {
+  const f = await setup(t, { cards: true });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  f.start(1);
+  let cardId;
+  return {
+    ask: callId => f.emit('tool/call', { turn: 1, step: 1, callId, name: 'ask_user_question', arguments: '{"questions":[{"id":"choice","question":"private-question"}]}' }),
+    answer: toolCallId => f.emit('tool/result', { turn: 1, step: 1, message: {
+      role: 'tool', toolCallId, content: [{ type: 'text', text: `private-answer-${toolCallId}` }],
+    } }),
+    // DSH approval events are keyed by request id and carry no turn number.
+    request: id => f.emit('approval/asked', { id, toolName: 'bash', reason: 'private-reason' }),
+    decide: id => f.emit('approval/decided', { id, outcome: 'allowed-once' }),
+    async expectStatus(expected) {
+      if (!cardId) {
+        await f.receive('waits', '/follow');
+        await f.bridge.idle();
+        cardId = progressCardId(f, 'waits');
+      } else {
+        t.mock.timers.tick(1500);
+        await f.bridge.idle();
+      }
+      // Element-only patches leave the previous header intact.
+      const update = progressUpdates(f, cardId).findLast(({ kind }) => kind === 'cardUpdate');
+      const card = update ?? f.calls.find(({ kind }) => kind === 'card');
+      assert.equal(JSON.stringify(card).match(/DSH · ([^·]+) ·/)?.[1], expected);
+    },
+    async finish() {
+      f.say(1, 'final', '公开结论');
+      f.end(1);
+      await f.bridge.idle();
+      assert.equal(f.replies('waits', '公开结论').length, 1);
+      assert.doesNotMatch(JSON.stringify(f.calls) + await f.readState(), /private-(question|answer|reason)/);
+    },
+  };
+}
+
+test('/follow keeps waiting for the remaining question across history and live answers', async t => {
+  const f = await followWaitFixture(t);
+  f.ask('q1');
+  f.ask('q2');
+  f.answer('q1');
+  await f.expectStatus('等待回答');
+  f.ask('q3');
+  f.answer('q2');
+  await f.expectStatus('等待回答');
+  f.answer('q3');
+  await f.expectStatus('跟进中');
+  await f.finish();
+});
+
+test('/follow prioritizes overlapping approvals then restores the outstanding question', async t => {
+  const f = await followWaitFixture(t);
+  f.ask('q1');
+  f.request('a1');
+  await f.expectStatus('等待权限审批');
+  f.request('a2');
+  f.decide('a1');
+  await f.expectStatus('等待权限审批');
+  f.ask('q2');
+  f.answer('q1');
+  await f.expectStatus('等待权限审批');
+  f.decide('a2');
+  await f.expectStatus('等待回答');
+  f.answer('q2');
+  await f.expectStatus('跟进中');
+  await f.finish();
+});
+
+test('/follow restores a pending question after a live approval and ignores unrelated decisions', async t => {
+  const f = await followWaitFixture(t);
+  f.ask('q1');
+  await f.expectStatus('等待回答');
+  f.request(undefined);
+  await f.expectStatus('等待回答');
+  f.request('a1');
+  await f.expectStatus('等待权限审批');
+  f.decide('a1');
+  await f.expectStatus('等待回答');
+  f.decide('before-history-window');
+  await f.expectStatus('等待回答');
+  f.answer('q1');
+  await f.expectStatus('跟进中');
+  await f.finish();
+});
+
+test('/follow shows explicit inspect failures without sharing arguments or concurrent question answers', async t => {
+  const f = await setup(t, { cards: true });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  f.start(1);
+  f.emit('tool/call', { turn: 1, callId: 'inspect', name: 'inspect', arguments: '{"text":"内部工具参数标记"}' });
+  f.emit('approval/asked', { id: 'approval', turn: 1 });
+  await f.receive('inspect-follow', '/follow');
+  await f.bridge.idle();
+  const id = progressCardId(f, 'inspect-follow');
+  const initial = f.calls.find(({ kind }) => kind === 'card').request.data.data;
+  assert.match(initial, /inspect/);
+  assert.match(initial, /运行中/);
+  assert.match(initial, /等待权限审批/);
+  f.emit('approval/decided', { id: 'approval', turn: 1, outcome: 'allowed-once' });
+  f.emit('tool/call', { turn: 1, callId: 'q', name: 'functions.ask_user_question' });
+  f.emit('tool/result', { turn: 1, message: { toolCallId: 'inspect', isError: true, content: '检查失败详情' } });
+  t.mock.timers.tick(1500);
+  await f.bridge.idle();
+  const failed = JSON.stringify(progressUpdates(f, id).at(-1));
+  assert.match(failed, /工具失败/);
+  assert.match(failed, /检查失败详情/);
+  assert.match(failed, /等待回答/);
+  f.emit('tool/result', { turn: 1, message: { toolCallId: 'q', content: '内部用户回答标记' } });
+  f.emit('tool/call', { turn: 1, callId: 'unknown', name: '  ' });
+  f.emit('tool/result', { turn: 1, message: { toolCallId: 'unknown', content: '匿名输出标记' } });
+  t.mock.timers.tick(1500);
+  await f.bridge.idle();
+  assert.match(JSON.stringify(progressUpdates(f, id).at(-1)), /跟进中/);
+  f.say(1, 'final', '公开最终结果标记');
+  f.end(1);
+  await f.bridge.idle();
+  assert.equal(f.replies('inspect-follow', '公开最终结果标记').length, 1);
+  assert.doesNotMatch(JSON.stringify(f.calls) + await f.readState(), /内部工具参数标记|内部用户回答标记|匿名输出标记/);
+});
+
+test('/follow shows bounded historical file reads and live command results while keeping call arguments private', async t => {
+  const f = await setup(t, { cards: true });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  const result = (toolCallId, text) => ({ turn: 1, step: 1, message: { toolCallId, content: [{ type: 'text', text }] } });
+  f.start(1);
+  f.emit('tool/call', { turn: 1, step: 1, callId: 'read', name: 'read', arguments: { file_path: 'private-read-argument' } });
+  f.emit('tool/result', result('read', `文件内容标记\ntoken=private-output-token\n${'字'.repeat(1400)}末尾裁剪标记`));
+  f.emit('tool/result', result('orphan', 'private-unattributed-output'));
+  await f.receive('output-follow', '/follow');
+  await f.bridge.idle();
+  const cardId = progressCardId(f, 'output-follow');
+  const opened = f.calls.find(({ kind }) => kind === 'card').request.data.data;
+  assert.match(opened, /读取文件/);
+  assert.match(opened, /文件内容标记/);
+  assert.match(opened, /\[REDACTED\]/);
+  assert.doesNotMatch(opened, /末尾裁剪标记|无输出/);
+
+  f.emit('tool/call', { turn: 1, step: 2, callId: 'command', name: 'bash', arguments: { command: 'private-command-argument' } });
+  f.emit('tool/result', result('command', '命令输出标记\n[exit code: 7]'));
+  t.mock.timers.tick(1500);
+  await f.bridge.idle();
+  const updated = JSON.stringify(progressUpdates(f, cardId).at(-1));
+  assert.match(updated, /命令输出标记/);
+  assert.match(updated, /工具失败/);
+  assert.match(updated, /exit code: 7/);
+
+  f.say(1, 'final', '正常最终答复');
+  f.end(1);
+  await f.bridge.idle();
+  assert.equal(f.replies('output-follow', '正常最终答复').length, 1);
+  const state = await f.readState();
+  assert.match(state, /文件内容标记/);
+  assert.match(state, /命令输出标记/);
+  assert.doesNotMatch(JSON.stringify(f.calls) + state, /private-(read-argument|output-token|unattributed-output|command-argument)/);
+});
+
+test('/follow separates file contents and command stdout from the final shell exit marker', async t => {
+  const f = await setup(t, { cards: true });
+  f.start(1);
+  function tool(name, text) {
+    f.emit('tool/call', { turn: 1, name, callId: name });
+    f.emit('tool/result', { turn: 1, message: { toolCallId: name, content: text } });
+  }
+  tool('read', '文档示例\n[exit code: 7]');
+  await f.receive('exit-follow', '/follow');
+  await f.bridge.idle();
+  tool('functions.bash', 'old [exit code: 0]\n[exit code: 7]');
+  tool('pwsh', '正文\n[exit code: 9]\n末行');
+  f.say(1, 'final', '结束');
+  f.end(1);
+  await f.bridge.idle();
+  const { summary } = JSON.parse(await f.readState()).outbox[0];
+  assert.deepEqual(summary.tools.map(row => [row.name, row.status, row.exitCode]), [
+    ['read', '完成', undefined], ['functions.bash', '失败', 7], ['pwsh', '完成', undefined],
+  ]);
+});
+
+test('/follow preserves command interruptions across replay, live updates and stored summaries', async t => {
+  const f = await setup(t, { cards: true });
+  f.start(1);
+  function tool(name, text) {
+    f.emit('tool/call', { turn: 1, name, callId: name });
+    f.emit('tool/result', { turn: 1, message: { toolCallId: name, content: text } });
+  }
+  tool('ns:bash', 'body\n[killed by signal: SIGTERM]');
+  await f.receive('interrupted', '/follow');
+  await f.bridge.idle();
+  const opened = f.calls.find(({ kind }) => kind === 'card').request.data.data;
+  assert.match(opened, /执行命令/);
+  assert.match(opened, /已终止/);
+  tool('ns/pwsh', 'body\n[timed out after 100ms]\n[exit code: 1]');
+  tool('bash', '[stopped: user]\n[killed by signal: SIGTERM]');
+  tool('read', 'example\n[killed by signal: SIGTERM]');
+  f.say(1, 'final', '完成');
+  f.end(1);
+  await f.bridge.idle();
+  const { summary } = JSON.parse(await f.readState()).outbox[0];
+  assert.deepEqual(summary.tools.map(row => [row.name, row.status, row.exitCode]), [
+    ['ns:bash', '已终止', undefined], ['ns/pwsh', '超时', 1], ['bash', '已停止', undefined], ['read', '完成', undefined],
+  ]);
 });
 
 test('/unbind closes the visible follow card without sending a later result', async t => {

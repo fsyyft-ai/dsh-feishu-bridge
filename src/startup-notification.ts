@@ -121,6 +121,8 @@ interface State {
   recipients: Record<string, Attempt>
 }
 
+type DeliveryResult = { messageId: string; errorCode?: never } | { messageId?: never; errorCode: number | string }
+
 /** 启动通知的构造参数和可注入的时间及 IO 边界。 */
 interface NotificationOptions<Client> {
   /** 持久化冷却记录。 */
@@ -131,6 +133,8 @@ interface NotificationOptions<Client> {
   send(client: Client, openId: string, card: StartupCard, uuid: string): Promise<{ code?: number; data?: { message_id?: string } } | null | undefined>
   /** 接收固定诊断信息。 */
   report?(message: string): void
+  /** 记录发送回执或已归类的失败，供桥接写入活动日志。 */
+  recordDelivery?(result: DeliveryResult): void | Promise<void>
   /** 当前毫秒时间。 */
   now?(): number
   /** 获取主机和进程信息。 */
@@ -426,7 +430,7 @@ function recipientsFor(config: StartupNotificationConfig): Set<string> {
 
 /** 创建可调度、可停用的单次启动通知实例。 */
 export function createStartupNotification<Client>({
-  statePath, version, send, report = () => {}, now = Date.now, facts = startupFacts, timeoutMs = TIMEOUT_MS,
+  statePath, version, send, report = () => {}, recordDelivery, now = Date.now, facts = startupFacts, timeoutMs = TIMEOUT_MS,
 }: NotificationOptions<Client>) {
   const stateKey = resolve(statePath)
   const pluginStartedAt = now()
@@ -438,20 +442,36 @@ export function createStartupNotification<Client>({
   let timer: NodeJS.Timeout | undefined
   let scheduledWork = Promise.resolve()
 
+  async function logDelivery(result: DeliveryResult) {
+    try { await recordDelivery?.(result) } catch { log('STARTUP_DELIVERY_LOG_FAILED') }
+  }
+
   /** 使用同一 UUID 重试发送超时，并仅将确认收据视为成功。 */
   async function sendAttempt(client: Client, openId: string, attempt: Attempt, allowed: () => boolean): Promise<boolean> {
     for (let retry = 0; retry < 2 && allowed(); retry++) {
+      let code: number | string = 'STARTUP_SEND_FAILED'
       try {
         const response = await withDeadline(() => send(client, openId, attempt.card, attempt.uuid), signal, timeoutMs)
-        if (response?.code === 0 && response.data?.message_id) return true
+        const messageId = response?.data?.message_id
+        if (response?.code === 0 && typeof messageId === 'string' && messageId.trim()) {
+          await logDelivery({ messageId })
+          return true
+        }
+        const responseCode = response?.code
+        code = responseCode === 0 ? 'STARTUP_RECEIPT_MISSING'
+          : typeof responseCode === 'number' && Number.isSafeInteger(responseCode) ? responseCode : 'STARTUP_RESPONSE_INVALID'
       } catch (error) {
         if (signal.aborted) return false
         if (error instanceof Error && error.message === 'TIMEOUT') {
           log('STARTUP_SEND_TIMEOUT')
+          await logDelivery({ errorCode: 'STARTUP_SEND_TIMEOUT' })
           continue
         }
+        const sdkCode = errorCode(error)
+        if (typeof sdkCode === 'number' && Number.isSafeInteger(sdkCode)) code = sdkCode
       }
       log('STARTUP_SEND_FAILED')
+      await logDelivery({ errorCode: code })
       break
     }
     return false

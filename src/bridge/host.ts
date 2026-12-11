@@ -93,6 +93,7 @@ interface HostServiceMethods {
     listModels(provider: string): Promise<readonly { id: string }[]>
     resolveCallConfig(selection: ModelSelection): Promise<unknown>
   }
+  modelController: { catalog(): Promise<ModelCatalog> }
   sessionController: {
     create(request: { workspaceId?: string; cwd?: string }): Promise<{ sessionId?: string; agent?: Agent }>
     rename(request: { sessionId: string; title: string }): Promise<{ title: string; seq: number }>
@@ -149,6 +150,14 @@ export function hostService<S extends keyof HostServiceMethods, M extends keyof 
     default: value = ctx.get(service)
   }
   return supports<S, M>(value, method) ? value : undefined
+}
+
+/** Prefer the dedicated model controller and retain support for the older session controller. */
+export function modelCatalogReader(ctx: BridgeContext): (() => Promise<ModelCatalog>) | undefined {
+  const models = hostService(ctx, 'modelController', 'catalog')
+  if (models) return models.catalog.bind(models)
+  const sessions = hostService(ctx, 'sessionController', 'modelCatalog')
+  return sessions?.modelCatalog.bind(sessions)
 }
 
 export function requiredHostService<S extends keyof HostServiceMethods, M extends keyof HostServiceMethods[S]>(

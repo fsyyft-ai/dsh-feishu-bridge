@@ -311,10 +311,14 @@ export function createQuestionHub<Agent extends QuestionAgent>(dependencies: Que
       persist()
       return toast('success', '答案已进入提交队列，请等待会话确认。')
     } catch (error) {
-      if (questionErrorCode(error) === 'REPLY_QUEUED') {
+      const code = questionErrorCode(error)
+      if (code === 'REPLY_QUEUED') {
         update(record)
         persist()
         return toast('error', '已有答案正在提交，请等待会话确认。')
+      }
+      if (!(error instanceof Error && ['QUESTION_EXPIRED', 'QUESTION_ALREADY_SETTLED'].includes(error.message))) {
+        dependencies.report?.('QUESTION_ANSWER_FAILED')
       }
       store.release(record)
       return toast('error', '未提交，请刷新待办或到原会话确认。')

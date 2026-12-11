@@ -29,7 +29,7 @@
   ],
   "engines": {
     "node": ">=24",
-    "dsh": ">=0.2.2-rc.5 <0.3.0-0"
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0 || 0.3.0-rc.1"
   },
   "scripts": {
     "build": "tsc --project tsconfig.json && tsc --project tsconfig.client.json --noEmit && esbuild src/client.ts --bundle --format=iife --target=es2024 --outfile=dist/client.js",
