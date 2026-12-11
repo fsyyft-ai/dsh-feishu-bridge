@@ -41,7 +41,7 @@ SPDX-License-Identifier: MIT
 
 ## 事件依据
 
-<逐项引用事件标识、验收文件名和 evidence.id，说明其支持的事实。重大事件说明实际后果，核实后加入 majorEventIds。>
+<逐项引用事件标识、记录文件名和 evidence.id，说明其支持的事实。按[历史追溯核验](../retrospectives/progress.md#历史追溯核验)新增时，每项 eventEvidence 从本次 R 复制 file、id、proofDigest，补入对应 finding.eventId 作为 eventId。说明可还原的事件、工程缺口和可验证的预防动作。同一事件沿用原标识。重大事件说明实际后果，核实后加入 majorEventIds。>
 
 ## 处理记录
 

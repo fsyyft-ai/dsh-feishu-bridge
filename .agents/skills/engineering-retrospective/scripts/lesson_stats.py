@@ -14,6 +14,7 @@ from datetime import date
 from pathlib import Path
 
 from lesson_upgrade import next_action, recommend, validate_upgrade
+import historical_evidence as historical
 
 
 def _unique(pairs):
@@ -205,13 +206,19 @@ def _verified(row):
     return row.get("result") in ("通过", "失败") and _string(row.get("reference"))
 
 
-def check_source(acceptance: Path, file: str, id: str) -> dict:
+def checked_document(root, directory, name):
+    """一次解析核验文件，返回原文对象、唯一证据索引及追溯专用摘要。"""
+    _, rows, data = _acceptance(directory, name, include_checks=True)
+    return data, rows, historical.validate(data, root, directory)
+
+
+def check_source(acceptance: Path, file: str, id: str, *, document=None) -> dict:
     """按验收目录 acceptance、直属文件名 file 和证据编号 id 返回实际执行的原始行。
 
     文件不可用、证据缺失、结果未确定或缺少出处时抛出 ValueError。旧记录
     不要求有工作单标识或 lessonIds，仍可支持事件判断，但不能据此增加核查次数。
     """
-    _, rows = _acceptance(acceptance, file)
+    _, rows, _ = document or checked_document(Path.cwd(), acceptance, file)
     if not _string(id) or id not in rows or not _verified(rows[id]):
         raise ValueError(f"{file} evidence.id={id} 缺失、未实际执行或缺少出处")
     return rows[id]
@@ -261,11 +268,15 @@ def statistics(docs: Path, acceptance: Path) -> dict:
     for path in sorted(acceptance.glob("*.json")):
         try:
             order, rows, data = _acceptance(acceptance, path.name, include_checks=True)
-        except ValueError as exc:
+            proof = historical.validate(data, docs.parent.parent, acceptance)
+        except (OSError, ValueError) as exc:
             warnings.append(str(exc))
             continue
         for key, row in rows.items():
             source = dict(file=path.name, id=key, result=row.get("result"), reference=row.get("reference"))
+            if proof:
+                # 核验本身不算开发工作单。只能按独立复核过的事件标识确认发生次数。
+                source.update(proofDigest=proof, finding=row.get('finding', {}).get('eventId'))
             if _verified(row):
                 # 事件依据按文件和证据编号定位，旧记录不必具备核查扩展字段。
                 sources[path.name, key] = source
@@ -294,6 +305,11 @@ def statistics(docs: Path, acceptance: Path) -> dict:
         # 同一证据被标为多个独立事件时无法自动拆分，等待人工核定。
         claims = defaultdict(set)
         for link in links:
+            original = sources.get((link['file'], link['id']), {})
+            if (original.get('proofDigest') != link.get('proofDigest') or
+                    ('finding' in original and original['finding'] != link['eventId'])):
+                warnings.append(f"{lesson} {link['file']}/{link['id']} 追溯摘要或事件归属不符")
+                continue
             claims[link["file"], link["id"]].add(link["eventId"])
         events = []
         for key, ids in claims.items():

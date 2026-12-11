@@ -19,7 +19,9 @@ import tempfile
 from git_range import _git, history, mechanical
 import lesson_index
 from lesson_selection import selection
-from lesson_stats import check_source, statistics, validate_record
+from lesson_stats import check_source, checked_document, statistics, validate_record, _object
+from historical_range import snapshots
+from historical_evidence import fingerprint
 
 FOLDERS = {'R': 'retrospectives', 'L': 'lessons'}
 WIDTH = {'R': 5, 'L': 6}
@@ -167,13 +169,14 @@ def plan(root, docs, state, request):
                 commits=commits, ids=ids, status='skip' if skip else old['status'] if old else 'preview')
 
 
-def validate_sources(meta, acceptance, info):
+def validate_sources(meta, acceptance, info, root):
     """核对复盘元数据所列的每条验收来源及其版本归属。
 
     Args:
         meta: 复盘草稿的 JSON 元数据。
         acceptance: 公共验收记录目录。
         info: 已解析的复盘计划，包含实际可达提交。
+        root: 当前仓库，供追溯路径重算清单并读取 Git 对象。
 
     Raises:
         ValueError: 证据缺失、版本或构建不匹配，或验收提交不属于本次范围。
@@ -181,15 +184,29 @@ def validate_sources(meta, acceptance, info):
     """
     evidence = meta.get('evidence')
     require(isinstance(evidence, list) and evidence, 'R 缺少验收来源')
+    documents = {}
+    remaining = {}
     for ref in evidence:
         name = ref['file']
-        row = check_source(acceptance, name, ref['id'])
-        source = load(acceptance / name)
+        if name not in documents:
+            documents[name] = checked_document(root, acceptance, name)
+        source, rows, proof = documents[name]
+        row = check_source(acceptance, name, ref['id'], document=documents[name])
+        require(ref.get('proofDigest') == proof, 'R 的追溯摘要与复核内容不符')
+        if proof:
+            if name not in remaining:
+                require(source['snapshots'] == snapshots(root, info), '核验清单与 Git 快照或父链不符')
+                remaining[name] = set(rows)
+            require(ref['id'] in remaining[name], '重复引用追溯证据')
+            remaining[name].remove(ref['id'])
+            continue
         review = source['review']
         require(all(review[k] and row[k] == review[k] for k in ('T','H','build')), '证据版本或构建不一致')
         original = source['workOrder']['original']
         require(isinstance(original, str) and original.strip() and review['H'] in (info['commits'] or [info['end']]),
                 '验收工作单或版本与复盘范围不符')
+    require(not any(remaining.values()), '未完整引用核验单证据')
+    return documents
 
 
 def prepare(request, info, docs, acceptance):
@@ -228,7 +245,9 @@ def prepare(request, info, docs, acceptance):
     require(record['type'] == MODES[info['mode']], '复盘类型不符')
     for field in ('run', 'branch', 'start', 'end'):
         require(record.get(field) == info[field], f'R 的 {field} 与预览不符')
-    validate_sources(record, acceptance, info)
+    root = docs.parent.parent
+    documents = validate_sources(record, acceptance, info, root)
+    reviewed = set(documents)
     require(set(ids[1:]) <= set(record['lessonIds']), '有新教训未被本次复盘引用')
     for key in record['lessonIds']:
         if key not in meta:
@@ -241,7 +260,16 @@ def prepare(request, info, docs, acceptance):
         for source in sources:
             event = claims.setdefault((source['file'],source['id']),source['eventId'])
             require(event == source['eventId'], f'{key} 事件归属待确认')
-            check_source(acceptance, source['file'], source['id'])
+            name = source['file']
+            if name not in documents:
+                documents[name] = checked_document(root, acceptance, name)
+            row = check_source(acceptance, name, source['id'], document=documents[name])
+            proof = documents[name][2]
+            require(source.get('proofDigest') == proof, 'L 的证据摘要不符')
+            if proof:
+                require(row.get('finding', {}).get('eventId') == event, '追溯事件缺少对应发现或标识不一致')
+            if key in ids[1:] and (proof or any(documents[n][2] for n in reviewed)):
+                require(name in reviewed and proof, '新教训必须引用本轮已核验的追溯事件')
     return data
 
 
@@ -353,8 +381,8 @@ def main():
     统计遇到未完成登记时停止，避免将已发布的部分记录作为完整结果。
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('request', help='请求 JSON 路径，或 stats、query、select、check、rebuild')
-    parser.add_argument('--plan', help='select 的本地核查输入 JSON')
+    parser.add_argument('request', help='请求 JSON 路径，或 stats、query、select、check、rebuild、snapshots、fingerprint')
+    parser.add_argument('--plan', help='核查计划、范围预览或追溯核验单 JSON')
     filters = ('subsystem', 'keyword', 'stage', 'category', 'path', 'symbol')
     for name in filters:
         parser.add_argument('--' + name, action='append', default=[])
@@ -364,11 +392,15 @@ def main():
     require(Path(git('rev-parse', '--show-toplevel')).resolve() == root, '请从工作树根目录运行')
     common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
     terms = [term for name in filters for term in getattr(args, name)]
-    require((args.request == 'select') == bool(args.plan), '仅 select 需要 --plan')
+    require((args.request in ('select', 'snapshots', 'fingerprint')) == bool(args.plan), 'select、snapshots、fingerprint 需要 --plan')
     require(not terms or (args.request == 'query' and all(t.strip() for t in terms)), '查询参数仅用于 query 且不能为空')
     docs = root / 'docs/development'
     ledger = common / 'engineering-retrospective.json'
-    if args.request in ('stats', 'query', 'check', 'select'):
+    if args.request in ('snapshots', 'fingerprint'):
+        require(not args.write, '追溯清单和摘要仅支持只读')
+        payload = _object(Path(args.plan).read_text(encoding='utf-8'))
+        result = snapshots(root, payload) if args.request == 'snapshots' else {'digest': fingerprint(payload)}
+    elif args.request in ('stats', 'query', 'check', 'select'):
         require(not args.write, '统计、查询与校验仅支持只读')
         if ledger.exists():
             require(not any(r['status'] == 'pending' for r in load(ledger)['runs'].values()), '存在中断的运行，请先续跑')

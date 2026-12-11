@@ -295,6 +295,49 @@ async function runValidationCases() {
 
 await runValidationCases()
 
+test('merge record purpose is checked in both modes', async t => {
+  const fixture = createFixture()
+  const { T, H } = fixture
+  const history = 'historical-verification'
+  const acceptance = 'merge-acceptance'
+  const blocked = /阻塞：.*追溯.*不能用于申请合并/
+  const unknown = /阻塞：.*未知.*类型/
+  // 从可放行的同一版本出发，每个反例只改变一处，避免被无关的缺证校验挡住。
+  const cases = [
+    ['explicit acceptance', { purpose: acceptance }, { lessonIds: ['L000001'] }, 0, /可以申请合并/],
+    ['historical record with valid review and evidence', { purpose: history }, {}, 1, blocked],
+    ['historical required row', { purpose: acceptance }, { purpose: history }, 1, blocked],
+    ['nested historical record', {}, { attachments: [{ recordType: history }] }, 1, blocked],
+    ['historical metadata in review', { review: { type: history } }, {}, 1, blocked],
+    ['unknown purpose', { purpose: null }, {}, 1, unknown],
+    ['unknown type with valid purpose', { purpose: acceptance, type: 'future' }, {}, 1, unknown],
+    ['unknown row recordType', {}, { recordType: 'future' }, 1, unknown],
+    ['missing required row', { purpose: acceptance }, null, 1, /缺少必需证据：STOP-02\/真实联调/],
+  ]
+  for (const key of ['verification', 'snapshots', 'recheck']) {
+    cases.push([`unmarked record with ${key}`, { [key]: {} }, {}, 1, blocked])
+  }
+  for (const key of ['snapshot', 'method', 'source', 'observation', 'finding', 'proofDigest']) {
+    cases.push([`unmarked required row with ${key}`, {}, { details: [{ [key]: null }] }, 1, blocked])
+  }
+  const before = fixture.git(['show-ref'])
+  for (const [name, fields, row, expected, reason] of cases) {
+    await t.test(name, () => {
+      for (const [mode, refs] of [['--local', localRefs], ['--pr', prRefs]]) {
+        const record = makeRecord(T, H, refs)
+        Object.assign(record, fields, { review: { ...record.review, ...fields.review } })
+        if (row) Object.assign(record.evidence[1], row)
+        else record.evidence.pop()
+        const run = checkRecord(fixture, record, refs, mode)
+        assert.equal(run.status, expected, `${mode} ${run.stdout} ${run.stderr}`)
+        assert.match(expected ? run.stderr : run.stdout, reason)
+        assert.equal(expected ? run.stdout : run.stderr, '')
+      }
+    })
+  }
+  assert.equal(fixture.git(['show-ref']), before)
+})
+
 test('local merge drill uses only Git references and a local record', () => {
   const fixture = createFixture({ bare: false })
   const { T, H } = fixture
