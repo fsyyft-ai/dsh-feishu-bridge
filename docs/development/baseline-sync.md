@@ -194,7 +194,6 @@ npm run merge:check -- --pr /path/to/pr-acceptance.json refs/remotes/origin/feat
   check_status=0
   npm run merge:check -- --local "$record" "$target_ref" "$task_ref" || check_status=$?
   if [ "$check_status" -eq 2 ]; then
-    printf '已包含，无需重复合并：%s\n' "$H"
     exit 0
   fi
   [ "$check_status" -eq 0 ] || exit "$check_status"
