@@ -53,4 +53,20 @@ SPDX-License-Identifier: MIT
 | [a session becoming busy before selection keeps the running model](../../../test/bridge/model-command.test.js#L750) 与 [model selection shares the host image admission lock and rechecks card settings](../../../test/bridge/model-command.test.js#L507) | 打开后切换会话为运行中，或让模拟宿主锁阻塞选择，关卡后再释放。 | 返回对应错误，不写入模型。 |
 | [a repeated model click retries a failed card PATCH without selecting again](../../../test/bridge/model-command.test.js#L697) 与 [a stale PATCH retry is rejected after the current model changes through another entry](../../../test/bridge/model-command.test.js#L715) | 先令 PATCH 失败，再直接重选，或从其他入口换模型后重选。 | 原模型仍生效时只补发卡更新。当前模型变化时拒绝重试。 |
 
-**真实 DSH／飞书联调（未验证）**。在目标 DSH 版本将测试私聊绑定到空闲会话，经 `/models` 和帮助卡「模型」各打开一次，确认下拉框在飞书客户端可选，选择后同一条卡显示结果。观察 DSH 当前会话、另一会话和用户配置中的默认模型，确认只改变目标会话。再验证运行中的提示、两个同名模型用完整 ID 区分，以及关闭卡片后按名称切换。宿主模型状态和飞书客户端显示仍需在该环境实测。
+**完整联调范围。** 在目标 DSH 版本将测试私聊绑定到空闲会话，经 `/models` 和帮助卡「模型」各打开一次，确认下拉框在飞书客户端可选，选择后同一条卡显示结果。观察 DSH 当前会话、另一会话和用户配置中的默认模型，确认只改变目标会话。再验证运行中的提示、两个同名模型用完整 ID 区分，以及关闭卡片后按名称切换。
+
+### 场景 ⑫：查看、切换与恢复会话模型
+
+按[真实飞书联调共用指南](../feishu-integration-testing.md)使用获授权的测试私聊及空闲的 `开发自动测试-` 会话。使用现有卡片设置。先从授权的 DSH 只读视图或会话事件确认当前模型，记为 A。只在 A 可通过完整 `provider/model` 恢复、另有获准使用的可调用模型 B 时执行切换。共享记录用 A、B 等别名。若能读另一测试会话和用户默认模型，先取各自的基线供结尾比对。
+
+1. 发送 `/model` 核对用法。发送 `/models`，再从 `/help` 点击「模型」。有卡片时，两入口应各显示一个下拉框，目录中可匹配的 A 应标记当前并预选。帮助入口的选择卡应单独回复原 `/help`，原帮助卡仍可切换分栏。在当前设置本就关卡时，核对 `/models` 提示启用卡片，然后直接做文字切换。
+2. 从最新选择卡选择 B。预期原卡显示「已切换模型」且移除下拉框，DSH 目标会话的模型变为 B。再发 `/model <B 的完整 ID>`，应提示当前已使用，DSH 模型仍为 B。若只具备文字入口，先用 `/model <B 的无歧义名称或完整 ID>` 切换，核对同一宿主状态。
+3. 有卡片时，重开 `/models`，使用这张卡的 A 序号恢复，核对飞书回执和 DSH 显示。若要验证编号失效，保留一张尚未选过的模型卡，解绑再绑定同一会话。先用旧序号，再在旧卡选择 B，预期均提示重开 `/models`，DSH 仍为 A。解绑及恢复按[导航步骤](session-navigation.md#场景-②切换改名解绑与恢复)执行。
+4. 可复用[飞书发起有限时等待轮](session-follow.md#场景-⑨飞书发起轮次的跟进提示和原回复路径)。在 DSH 确认轮次运行时发送 `/model <B 的完整 ID>`，预期飞书提示等本轮结束、DSH 无模型切换。只有目录确有同名模型时才验证歧义回复及完整 ID 区分，使用已获准的候选，不新增供应商配置。
+5. 等待会话空闲，再用 `/model <A 的完整 ID>` 确认或恢复原模型。用 DSH 状态复核 A。能读取其他会话和默认模型时，与基线对照。无法取得这些状态时，记录对应断言缺少宿主证据。以首次 `/model` 请求为 `00:00`，仅记录相对时间。
+
+### 真实联调记录
+
+DSH `0.3.0-rc.1` 与飞书桥 `0.1.8-pre.r002` 的飞书 Web 测试私聊。`/model` 显示用法，`/models` 打开带预选当前项的下拉卡片。从列表选择同供应商另一项后，原卡显示「已切换模型」并移除选择框。用现有列表的原序号恢复，随后通过帮助卡「模型」打开的独立选择卡引用原 `/help`，并再次预选初始项。目标 DSH 会话记录了切换与恢复两次 `model/selection`，分别为 `00:00` 和 `00:04.621`。其他会话、全局默认、同名目录和关闭卡片的分支待验证。
+
+与[忙碌压缩场景](session-compaction.md#真实联调记录)共用一个隔离等待轮，再发候选模型的序号命令。飞书提示会话正在运行、结束后再切换，DSH 未写入新的 `model/selection`，原轮正常结束。
