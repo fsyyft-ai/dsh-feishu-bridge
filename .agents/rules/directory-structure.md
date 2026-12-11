@@ -77,6 +77,7 @@ dsh-feishu-bridge/
 ├── cordis.patch.yml                          # DSH bundle 的插件注册配置
 ├── package.json                              # npm 清单、DSH bundle 和资源导出
 ├── package-lock.json                         # npm 依赖锁文件
+├── requirements.txt                          # Python 复盘工具测试依赖的固定版本
 ├── tsconfig.json                             # TypeScript 编译配置
 ├── tsconfig.client.json                      # Web TypeScript 类型检查配置
 ├── CHANGELOG.md                              # 版本变更记录

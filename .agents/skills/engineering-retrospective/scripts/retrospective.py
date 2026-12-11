@@ -19,6 +19,7 @@ import tempfile
 from git_range import _git, history, mechanical
 import lesson_index
 from lesson_selection import selection
+from lesson_upgrade import LEGACY
 from lesson_stats import check_source, checked_document, statistics, validate_record, _object
 from historical_range import snapshots
 from historical_evidence import fingerprint
@@ -236,6 +237,10 @@ def prepare(request, info, docs, acceptance):
     for key, value in data.items():
         text = value.decode().replace('\r\n', '\n')
         meta[key] = validate_record(text, key[0])
+        # 只约束本轮分配的新编号。引用历史 L 时仍可读取旧状态，避免反向改写历史。
+        if key.startswith('L') and meta[key]['level'] in LEGACY:
+            require((meta[key]['decision'], meta[key]['implementation']) == ('待决', '未开始'),
+                    '旧版新教训仅允许待决且未开始，请按当前格式补齐决策与实施依据')
         headings = ('实际范围与工作单','已核证据','发现与关联教训','未决项') if key[0] == 'R' else (
             '适用条件','问题与原因','流程为何漏掉','预防动作','事件依据','处理记录','正式规范')
         for heading in headings:

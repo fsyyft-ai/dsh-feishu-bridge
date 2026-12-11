@@ -253,11 +253,22 @@ class LessonStatistics(unittest.TestCase):
         self.evidence(result="失败")
         self.assertEqual(check_source(self.acceptance, "dev.json", "A")["result"], "失败")
         (self.acceptance / "alias.json").symlink_to("dev.json")
-        (self.acceptance / "bad.json").write_text('{"evidence":[{"id":"X"},{"id":"X"}]}', encoding="utf-8")
-        for name in ("alias.json", "bad.json", "../acceptance/dev.json", "absent.json"):
-            with self.subTest(name=name), self.assertRaises(ValueError):
+        # 始终取同一条有效证据 A，只复制该行，避免查无此项掩盖重复校验失效。
+        duplicate = self.acceptance / "bad.json"
+        self.evidence(name=duplicate.name, result="失败")
+        data = json.loads(duplicate.read_text(encoding="utf-8"))
+        self.assertEqual(check_source(self.acceptance, duplicate.name, "A"), data["evidence"][0])
+        data["evidence"].append(data["evidence"][0].copy())
+        duplicate.write_text(json.dumps(data), encoding="utf-8")
+        for name, reason in (("alias.json", "缺失或不是普通文件"),
+                             ("bad.json", "evidence[.]id 缺失或重复"),
+                             ("../acceptance/dev.json", "验收目录直属 JSON 文件名"),
+                             ("absent.json", "缺失或不是普通文件")):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, reason):
                 check_source(self.acceptance, name, "A")
-        self.assertEqual(len(statistics(self.docs, self.acceptance)["warnings"]), 2)
+        warnings = statistics(self.docs, self.acceptance)["warnings"]
+        self.assertEqual(len(warnings), 2)
+        self.assertCountEqual(warnings, ["alias.json 缺失或不是普通文件", "bad.json evidence.id 缺失或重复"])
 
     def test_record_validation(self):
         """验证扩展字段保留，拒绝无效状态、重复键、错误编号和悬空引用。"""

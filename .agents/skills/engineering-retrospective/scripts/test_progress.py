@@ -93,6 +93,24 @@ class Progress(unittest.TestCase):
             Path(files[key]).write_text(record(lesson) + ''.join('\n## '+h+'\n模拟\n' for h in ('适用条件','问题与原因','流程为何漏掉','预防动作','事件依据','处理记录','正式规范')))
         return dict(req, ids=ids, files=files, complete=True, commits=info['commits'])
 
+    def test_new_legacy_lesson_cannot_claim_approval(self):
+        """旧草稿只能以待决、未开始登记，两个状态分别改变都应在写入前被拒。"""
+        req = self.draft(count=1)
+        path = Path(req['files'][req['ids'][1]])
+        original = path.read_text()
+        info = self.call(req)
+        args = (req, info, Path('docs/development'), self.common / 'acceptance')
+        self.assertIn(req['ids'][1], app.prepare(*args))
+        for before, after in [('待决', '采纳'), ('未开始', '已实施')]:
+            with self.subTest(state=after):
+                self.assertIn(json.dumps(before), original)
+                path.write_text(original.replace(json.dumps(before), json.dumps(after)))
+                with self.assertRaisesRegex(ValueError, '旧版新教训仅允许待决且未开始'):
+                    app.prepare(*args)
+                self.assertFalse(self.ledger.exists())
+        path.write_text(original)
+        self.assertEqual(self.call(req, True)['status'], 'done')
+
     def test_index_commands_and_recovery(self):
         """重建失败保留待续状态，恢复后可只读查询、校验和幂等重建。"""
         req = self.draft(count=1)
