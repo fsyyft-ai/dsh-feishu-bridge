@@ -42,7 +42,8 @@ dsh-feishu-bridge/
 │   └── icon.svg                              # DSH 插件图标，由 Git LFS 管理
 ├── docs/
 │   ├── development/
-│   │   └── README.md                        # 人和 Agent 共用的开发与验收规范
+│   │   ├── README.md                        # 人和 Agent 共用的开发与验收规范
+│   │   └── subsystems/                      # 子系统说明规则、索引与模板
 │   ├── feishu-bot-setup.md                   # 面向用户的机器人创建与权限说明
 │   └── feishu-send.md                        # 发送消息和附件的使用指南
 ├── locale/
