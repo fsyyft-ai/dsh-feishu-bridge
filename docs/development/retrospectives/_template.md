@@ -9,6 +9,11 @@ SPDX-License-Identifier: MIT
 ```json
 {
   "type": "<复盘类型>",
+  "run": "<运行标识>",
+  "branch": "<完整跟踪引用>",
+  "start": "<起点完整 SHA>",
+  "end": "<截止完整 SHA>",
+  "evidence": [{"file": "<验收文件名>.json", "id": "<证据编号>"}],
   "lessonIds": []
 }
 ```

@@ -9,6 +9,7 @@ SPDX-License-Identifier: MIT
 ```json
 {
   "eventIds": ["<稳定事件标识>"],
+  "eventEvidence": [{"eventId": "<稳定事件标识>", "file": "<验收文件名>.json", "id": "<证据编号>"}],
   "subsystems": ["<子系统>"],
   "tags": ["<检索词>"],
   "stages": ["<适用阶段>"],

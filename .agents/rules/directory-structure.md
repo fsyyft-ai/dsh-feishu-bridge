@@ -30,6 +30,7 @@ dsh-feishu-bridge/
 │   │   ├── python-environment.md             # Python 脚本与依赖管理
 │   │   ├── user-preferences.md               # 用户沟通偏好
 │   │   └── worktree-workflow.md              # Git worktree 工作流的兼容入口
+│   ├── skills/engineering-retrospective/scripts/  # 复盘范围、登记、统计与隔离测试
 │   └── scripts/
 │       ├── check-merge.mjs                   # 本地与 PR 共用的只读合并预检
 │       └── init-project/
