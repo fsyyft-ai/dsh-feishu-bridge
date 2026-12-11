@@ -49,7 +49,8 @@ import { createNativeSender } from './native-send.js'
 import { senderContext } from './sender-context.js'
 import { createReactionStates } from './reaction-state.js'
 import { progressVisibleLimit } from './transport/cards.js'
-import { captureReplyFooter, latestReplyUsage } from './reply-footer.js'
+import { captureReplyFooter, formatTemplatedReplyFooter, latestReplyUsage } from './reply-footer.js'
+import { DEFAULT_REPLY_FOOTER_TEMPLATE, isReplyFooterTemplate } from './reply-footer-template.js'
 import { createStartupNotification } from './startup-notification.js'
 import { runApprovalNotification, waitForApprovalPending } from './approval-notification.js'
 import { createQuestionHub } from './questions/question-hub.js'
@@ -206,6 +207,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   const knownRequests = new Map<string, string>()
   const endedTurns = new Set<string>()
   const turns = new Map<string, number>()
+  const turnStarts = new Map<string, { turn: number; time: number }>()
   const stopRequests = new Map<string, StopRequest>()
   const stoppedQueueEntries = new WeakSet<PendingItem>()
   const approvalNotices = new Map<string, Map<string, AbortController>>()
@@ -398,6 +400,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   function liveConfig(): LiveConfig {
     const raw = extras.readConfig ? extras.readConfig() : config
     const value = (key: keyof BridgeConfig) => readValue(raw[key])
+    const replyFooterTemplate = value('replyFooterTemplate')
     return {
       appId: String(value('appId') ?? ''), appSecret: String(value('appSecret') ?? ''),
       allowOpenIds: String(value('allowOpenIds') ?? ''), domain: value('domain') === 'lark' ? 'lark' : 'feishu',
@@ -407,6 +410,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       injectSender: value('injectSender') === true,
       startupNotification: value('startupNotification') !== false,
       startupFooterMarkdown: stringValue(value('startupFooterMarkdown')),
+      replyFooterTemplate: isReplyFooterTemplate(replyFooterTemplate) ? replyFooterTemplate : DEFAULT_REPLY_FOOTER_TEMPLATE,
       groupQuestionNotifications: value('groupQuestionNotifications') === true,
       progressStyle: value('progressStyle') === 'none' ? 'none' : 'card',
       progressVisibleLimit: progressVisibleLimit(value('progressVisibleLimit')),
@@ -1121,7 +1125,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const stopRequest = stopRequests.get(sessionId)
     if (event.type === 'turn/start') {
       if (stopRequest && (stopRequest.target.session !== session || stopRequest.target.turn !== turn)) stopRequests.delete(sessionId)
-      if (turn !== undefined) turns.set(sessionId, turn)
+      if (turn !== undefined) {
+        turns.set(sessionId, turn)
+        turnStarts.set(sessionId, { turn, time: turnEventTime(event.time) })
+      }
       return
     }
     if (event.type === 'goal/change') {
@@ -1211,15 +1218,19 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const held = live.get(key)
     if (held && !owners.includes(held)) owners.push(held)
     live.delete(key)
+    const completedAt = turnEventTime(event.time)
+    const start = turnStarts.get(sessionId)
+    const startedAt = start && start.turn === turn ? start.time : undefined
     if (turns.get(sessionId) === turn) {
       cancelApprovalNotices(sessionId)
       turns.delete(sessionId)
+      turnStarts.delete(sessionId)
     }
     for (const item of owners) {
       pending.delete(item.originRequestId)
       item.finished = true
       if (mixed || item.muted) { if (item.card?.timer) clearTimeout(item.card.timer); continue }
-      background(finishOwned(item, data?.reason))
+      background(finishOwned(item, data?.reason, session, completedAt, startedAt))
       const origin = activeOrigins.get(sessionId)
       if (origin) origin.taskCompleted = false
     }
@@ -1230,7 +1241,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     reactionStates.clear(messageId)
   }
 
-  async function finishOwned(owned: OwnedItem, reason: unknown) {
+  async function finishOwned(owned: OwnedItem, reason: unknown, session: unknown, completedAt: number, startedAt?: number) {
     const kind = record(reason)?.kind
     const failed = kind !== 'completed'
     const failureText = isUserAbort(reason) ? '当前轮已停止。' : '处理未完成：' + safeSummary(kind || 'unknown', 80)
@@ -1242,8 +1253,21 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const summary = structuredClone(owned.progress)
     const result: RetainedResult = { taskCompleted: owned.taskCompleted === true, originRequestId: owned.originRequestId, turn: owned.turn, requestId: owned.requestId, messageId: owned.messageId, chatId: owned.chatId, openId: owned.openId, sessionId: owned.sessionId, text: failed ? [owned.text, failureText].filter(Boolean).join('\n\n') : owned.text || '本轮结束，等待后续进展。', outputs: owned.outputs, sentAttachments: [], resultSent: false, config: owned.config, failed, summary, card: cardReference(owned.card) }
     result.displayPathVersion = 1
-    // Freeze the turn's answer/status before asynchronous metadata permits another turn.
-    result.footerData = await captureReplyFooter(host, { sessionId: owned.sessionId, latest: owned.latestReplyUsage, signal: footerLifecycle.signal })
+    const { replyFooterTemplate } = liveConfig()
+    result.footerText = ''
+    if (replyFooterTemplate.trim()) {
+      // Freeze the template and synchronous metadata before lookups can overlap the next turn.
+      const sessionTitle = replySessionTitle(session)
+      try { refreshWorkspaces() } catch { /* Use the last known registry snapshot. */ }
+      const workspaces = workspaceSnapshot
+      const data = await captureReplyFooter(host, { session, latest: owned.latestReplyUsage, signal: footerLifecycle.signal })
+      const workspace = workspaces.find(item => item.sessionIds.includes(owned.sessionId))
+        ?? workspaces.find(item => samePath(data.cwd, item.path))
+      result.footerText = formatTemplatedReplyFooter(replyFooterTemplate, data, {
+        sessionId: owned.sessionId, sessionTitle, workspaceName: workspace?.displayName, completedAt,
+        durationMs: startedAt === undefined ? undefined : completedAt - startedAt,
+      })
+    }
     if (stopped || !connection || owned.muted || owned.generation !== (generations.get(owned.sessionId) ?? 0)) return
     // Keep the runtime card object for serialization with outstanding transport work.
     if (owned.card) result.card = owned.card
@@ -1266,7 +1290,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       if (!record.resultSent) {
         await (record.config.enableFeishuCard ? replyResult : replyText)(connection.client, record.messageId, record.text, {
           deliveryKey: record.requestId, isActive: () => !stopped && !record.isMuted?.(),
-          footerData: record.footerData, displayPathVersion: record.displayPathVersion,
+          footerData: record.footerData, footerText: record.footerText, displayPathVersion: record.displayPathVersion,
         })
         record.resultSent = true
         await saveState()
@@ -1306,7 +1330,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   async function replay(event: MessageRoute, id: string | undefined) {
-    const record = id ? (outbox.get(id) ?? [...outbox.values()].reverse().find(row => row.messageId === id)) : [...outbox.values()].reverse().find(row => row.chatId === event.chatId && row.openId === event.openId)
+    const record = id ? (outbox.get(id) ?? [...outbox.values()].reverse().find(row => row.requestId === id || row.messageId === id)) : [...outbox.values()].reverse().find(row => row.chatId === event.chatId && row.openId === event.openId)
     if (!record || record.chatId !== event.chatId || record.openId !== event.openId) { await safeReply(event, '没有可重发的结果。'); return }
     if (record.delivered) {
       // Explicit replay may repeat the result, but keeps attachment delivery receipts.
@@ -1331,6 +1355,14 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const workspace = workspaceSnapshot.find(item => item.sessionIds.includes(sessionId))
       ?? workspaceSnapshot.find(item => samePath(cwd, item.path))
     return { hostname: hostName(), workspace: workspaceBasename(workspace?.path) || workspaceBasename(cwd) || workspace?.title || 'X' }
+  }
+
+  function replySessionTitle(session: unknown) {
+    try {
+      const title = hostService(host, 'sessionProjections', 'snapshot')?.snapshot(session, ['title'])?.values?.title
+      if (typeof title === 'string' && title.trim()) return title
+    } catch { /* The host may not expose the title projection. */ }
+    return stringValue(record(record(session)?.header)?.title)
   }
 
   function progressPayload(progress: Progress) {
@@ -1413,6 +1445,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     workspaceSnapshot = [...registry.list()].map((item) => ({
       id: String(item.id),
       title: item.title || item.path || String(item.id),
+      displayName: item.title,
       path: item.path || '',
       sessionIds: [...(item.sessionIds ?? [])].map(String),
     }))
@@ -2169,6 +2202,11 @@ function titleOf(item: SessionListItem) {
   return String(item.sessionId).slice(0, 8)
 }
 
+function turnEventTime(value: unknown): number {
+  const time = numberValue(value)
+  return time !== undefined && Number.isSafeInteger(time) && time >= 0 && time <= 8.64e15 ? time : Date.now()
+}
+
 function hostName() {
   try { return hostname() || 'X' } catch { return 'X' }
 }
@@ -2178,7 +2216,7 @@ function workspaceBasename(path: string | undefined) {
   return path.trim().split(/[\\/]/).filter(Boolean).at(-1) || ''
 }
 
-function samePath(left: string | undefined, right: string | undefined) {
+function samePath(left: string | null | undefined, right: string | undefined) {
   if (!left || !right) return false
   return left.replace(/[\\/]+$/, '').toLowerCase() === right.replace(/[\\/]+$/, '').toLowerCase()
 }

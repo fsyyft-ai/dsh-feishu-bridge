@@ -149,7 +149,7 @@ function node(root, predicate) {
   return matches[0];
 }
 
-function field(root, name) { return node(root, el => ['input', 'select'].includes(el.type) && el.props.name === name); }
+function field(root, name) { return node(root, el => ['input', 'select', 'textarea'].includes(el.type) && el.props.name === name); }
 function text(root) {
   if (!root || typeof root !== 'object') return root ?? '';
   return root.children.map(text).join('');
@@ -266,6 +266,75 @@ test('Web settings hide the startup footer and only save the edited setting', as
   update(ui, 'ackEmoji', { value: 'OK' });
   await submit(ui);
   assert.deepEqual(form.calls, [{ ops: [{ op: 'set', path: ['ackEmoji'], value: 'OK' }], revision: 7 }]);
+  ui.dispose();
+});
+
+test('reply footer shows the default template and available variables in both languages', () => {
+  const ui = setup();
+  const template = '{MODEL} · {USAGE}  · {CONTEXTWINDOW} · 《{SESSION}》  · {SESSIONID} · {WORKSPACE} · {TIME} · {DURATION}  · {HOSTNAME}';
+  for (const locale of ['en', 'zh']) {
+    ui.locale(locale);
+    const root = ui.render();
+    const control = field(root, 'replyFooterTemplate');
+    assert.equal(control.props.value, template);
+    const label = node(root, el => el.type === 'label' && el.children.includes(control));
+    assert.equal(label.children[0], ui.translate('replyFooterTemplate'));
+    const hint = text(label.children[2]);
+    assert.match(hint, locale === 'en' ? /Leave blank to disable/ : /留空关闭/);
+    assert.deepEqual(hint.match(/\{[A-Z]+\}/g), [...template.match(/\{[A-Z]+\}/g), '{WORKSPACENAME}', '{INPUTTOKENS}']);
+  }
+  ui.form.publish({ status: 'ready', writable: false, revision: 2, value: { replyFooterTemplate: '' } });
+  const disabled = field(ui.render(), 'replyFooterTemplate');
+  assert.equal(disabled.props.value, '');
+  assert.equal(disabled.props.disabled, true);
+  ui.dispose();
+});
+
+test('reply footer saves a custom template verbatim and persists an empty string to disable', async () => {
+  const ui = setup();
+  ui.form.mutator = async ([op], revision) => {
+    ui.form.publish({ status: 'ready', writable: true, revision: revision + 1, value: { replyFooterTemplate: op.value } });
+    return true;
+  };
+  const custom = '  《{SESSION}》 · {MODEL}  ';
+  for (const value of [custom, '', '   ']) {
+    update(ui, 'replyFooterTemplate', { value });
+    await submit(ui);
+    assert.equal(field(assertFeedback(ui, 'saved'), 'replyFooterTemplate').props.value, value);
+  }
+  assert.deepEqual(ui.form.calls, [custom, '', '   '].map((value, index) => ({
+    revision: index + 1, ops: [{ op: 'set', path: ['replyFooterTemplate'], value }],
+  })));
+  ui.dispose();
+});
+
+test('invalid reply footer drafts block both configuration and credential writes', async () => {
+  const form = createForm({ status: 'ready', writable: true, revision: 1, value: {} });
+  const ui = setup({ form, credentials: { set: () => assert.fail('invalid templates must block credential writes') } });
+  update(ui, 'appSecret', { value: 'pending secret' });
+  update(ui, 'appId', { value: 'pending app id' });
+  for (const value of [1, '{UNKNOWN}', '{MODEL', '{MODEL}}', '\t', '{MODEL}\n{USAGE}', 'x'.repeat(513), '${MODEL}']) {
+    update(ui, 'replyFooterTemplate', { value });
+    await submit(ui);
+    const root = assertFeedback(ui, 'invalidReplyFooterTemplate');
+    const control = field(root, 'replyFooterTemplate');
+    assert.equal(control.props.value, value);
+    assert.equal(control.props['aria-invalid'], true);
+    assert.equal(field(root, 'appId').props.value, 'pending app id');
+  }
+  assert.deepEqual(ui.form.calls, []);
+  update(ui, 'replyFooterTemplate', { value: '{MODEL}' });
+  assert.equal(field(ui.render(), 'replyFooterTemplate').props['aria-invalid'], false);
+  ui.dispose();
+});
+
+test('an invalid manual reply footer configuration does not block unrelated edits', async () => {
+  const form = createForm({ status: 'ready', writable: true, revision: 1, value: { replyFooterTemplate: '${MODEL}' } });
+  const ui = setup({ form });
+  update(ui, 'appId', { value: 'cli_other' });
+  await submit(ui);
+  assertFeedback(ui, 'saved');
+  assert.deepEqual(ui.form.calls, [{ revision: 1, ops: [{ op: 'set', path: ['appId'], value: 'cli_other' }] }]);
   ui.dispose();
 });
 

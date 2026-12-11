@@ -1,8 +1,16 @@
 /*
+ * @license
  * Copyright (c) 2027 fsyyft-ai
  * Licensed under the MIT License. See the LICENSE file in the project root.
  * SPDX-License-Identifier: MIT
  */
+
+import {
+  DEFAULT_REPLY_FOOTER_TEMPLATE,
+  REPLY_FOOTER_TEMPLATE_MAX_LENGTH,
+  REPLY_FOOTER_VARIABLES,
+  isReplyFooterTemplate,
+} from './reply-footer-template.js'
 
 // DSH loads this entry as a classic script and owns the React singleton.
 (() => {
@@ -33,6 +41,7 @@
     reactionEmoji: string
     doneEmoji: string
     enableFeishuCard: boolean
+    replyFooterTemplate: string
     groupReplyAll: boolean
     injectSender: boolean
     startupNotification: boolean
@@ -102,16 +111,18 @@
   type CheckEvent = { target: { checked: boolean } }
   type SubmitEvent = { preventDefault(): void }
   type Feedback = '' | 'saving' | 'loading' | 'unavailable' | 'readOnly' | 'conflict' | 'invalidProgressLimit'
-    | 'invalidCompactTimeout' | 'noChanges' | 'credentialsUnavailable' | 'secretSaveFailed' | 'saveFailed'
-    | 'saved' | 'reloaded'
+    | 'invalidCompactTimeout' | 'invalidReplyFooterTemplate' | 'noChanges' | 'credentialsUnavailable'
+    | 'secretSaveFailed' | 'saveFailed' | 'saved' | 'reloaded'
   type DiagnosticFeedback = '' | 'diagnosticLoading' | 'diagnosticUpdated' | 'diagnosticFailed'
 
   const defaults: Settings = {
     appId: '', allowOpenIds: '', domain: 'feishu', ackEmoji: 'Get', reactionEmoji: 'OnIt', doneEmoji: 'Done',
-    enableFeishuCard: true, groupReplyAll: true, injectSender: false, progressStyle: 'card',
+    enableFeishuCard: true, replyFooterTemplate: DEFAULT_REPLY_FOOTER_TEMPLATE,
+    groupReplyAll: true, injectSender: false, progressStyle: 'card',
     startupNotification: true, groupQuestionNotifications: false, progressVisibleLimit: 10, compactTimeoutSeconds: 300,
     logLevel: 'INFO',
   }
+  const replyFooterVariables = REPLY_FOOTER_VARIABLES.map(name => `{${name}}`).join(' · ')
 
   const formStyle = { display: 'grid', gap: '16px', width: '100%', maxWidth: '48rem', minWidth: 0, overflowWrap: 'anywhere' }
   const sectionStyle = { display: 'grid', gap: '12px', minWidth: 0, margin: 0, padding: '12px', border: '1px solid currentColor', borderRadius: '8px' }
@@ -161,6 +172,8 @@
     "doneHint": "Default: Done. Added after the final reply and required attachments arrive. Leave blank to disable.",
     "enableFeishuCard": "Enable Feishu cards",
     "cardHint": "Use cards for menus and messages. Final replies are sent separately from progress.",
+    "replyFooterTemplate": "Final reply footer template",
+    "replyFooterTemplateHint": "Leave blank to disable the footer. You can use these variables.",
     "progressVisibleLimit": "Entries per progress section",
     "progressLimitHint": "Show the latest 1–64 entries (default 10). Actual totals remain unchanged.",
     "compactTimeoutSeconds": "Maximum compact wait (seconds)",
@@ -185,6 +198,7 @@
     "noChanges": "No changes to save. Edit the configuration before saving.",
     "invalidProgressLimit": "Not saved: progress entries must be an integer from 1 to 64 and cannot be empty. Correct the value and retry.",
     "invalidCompactTimeout": "Not saved: maximum compact wait must be an integer from 0 to 2147483 and cannot be empty. Correct the value and retry.",
+    "invalidReplyFooterTemplate": `Enter up to ${REPLY_FOOTER_TEMPLATE_MAX_LENGTH} characters on one line. Use plain text with ordinary spaces, supported separators such as ·, and the listed variables in braces. Clear the field to disable the footer.`,
     "saveFailed": "Save failed. Your draft is preserved. Retry, or reload the latest configuration before editing if it changed elsewhere.",
     "conflict": "Configuration changed elsewhere. Your draft is preserved. Reload the latest configuration before editing and saving again.",
     "reloadHint": "Reloading discards all unsaved edits and clears the secret entered here. Saved credentials will not be deleted.",
@@ -244,6 +258,8 @@
     "doneHint": "默认 Done，正式结果与必要附件送达后显示；留空关闭。",
     "enableFeishuCard": "启用飞书卡片",
     "cardHint": "用于菜单与消息卡片。正式答复与进度分开发送。",
+    "replyFooterTemplate": "正式答复页脚模板",
+    "replyFooterTemplateHint": "留空关闭页脚。可使用下列变量。",
     "progressVisibleLimit": "每个进度区展示条数",
     "progressLimitHint": "显示最近 1–64 条，默认 10 条；真实总次数不变。",
     "compactTimeoutSeconds": "压缩最大时长（秒）",
@@ -268,6 +284,7 @@
     "noChanges": "没有需要保存的修改。请先修改配置后再保存。",
     "invalidProgressLimit": "未保存：进度展示条数必须为 1–64 的整数，不能为空。请修改后重试。",
     "invalidCompactTimeout": "未保存：压缩最大时长必须为 0–2147483 的整数，不能为空。请修改后重试。",
+    "invalidReplyFooterTemplate": `请输入最多 ${REPLY_FOOTER_TEMPLATE_MAX_LENGTH} 个字符的单行模板。请使用纯文本、普通空格、· 等支持的分隔符和下列带大括号的变量。清空输入框可关闭页脚。`,
     "saveFailed": "保存失败，草稿已保留。请重试；如配置已变更，请重新加载最新配置后编辑。",
     "conflict": "配置已在其他位置更新。草稿仍保留，请重新加载最新配置后再编辑保存。",
     "reloadHint": "重新加载会丢弃所有未保存修改，并清空本次输入的密钥；不会删除已保存的凭据。",
@@ -387,10 +404,12 @@
           if (!inRange(current('progressVisibleLimit'), 1, 64)) { setStatus('invalidProgressLimit'); return }
           if (!inRange(current('compactTimeoutSeconds'), 0, 2147483)) { setStatus('invalidCompactTimeout'); return }
           if (draft === null) { setStatus('noChanges'); return }
+          const template = draft.changes.replyFooterTemplate
+          if (template !== undefined && !isReplyFooterTemplate(template)) { setStatus('invalidReplyFooterTemplate'); return }
 
           const { appSecret = '', ...changes } = draft.changes
           const ops = Object.entries(changes).map(([key, value]): SetOperation => ({
-            op: 'set', path: [key], value: typeof value === 'string' ? value.trim() : value,
+            op: 'set', path: [key], value: typeof value === 'string' && key !== 'replyFooterTemplate' ? value.trim() : value,
           }))
           const hasSecret = appSecret.trim().length > 0
           if (ops.length === 0 && !hasSecret) { setStatus('noChanges'); return }
@@ -473,7 +492,14 @@
             select('domain', ['feishu', 'lark'])),
           section('experience',
             h('div', { style: gridStyle }, text('ackEmoji', 'ackHint'), text('reactionEmoji', 'reactionHint'), text('doneEmoji', 'doneHint')),
-            toggle('enableFeishuCard', 'cardHint'), select('progressStyle', ['card', 'none']),
+            toggle('enableFeishuCard', 'cardHint'),
+            h('label', { style: labelStyle }, t('replyFooterTemplate'), h('textarea', {
+              name: 'replyFooterTemplate', rows: 3, disabled, style: inputStyle,
+              value: current('replyFooterTemplate'),
+              'aria-invalid': status === 'invalidReplyFooterTemplate',
+              onChange: (event: ValueEvent) => change('replyFooterTemplate', event.target.value),
+            }), h('small', null, t('replyFooterTemplateHint'), ' ', replyFooterVariables)),
+            select('progressStyle', ['card', 'none']),
             number('progressVisibleLimit', 1, 64, 'progressLimitHint'),
             number('compactTimeoutSeconds', 0, 2147483, 'compactTimeoutHint'),
             toggle('groupReplyAll', 'groupHint'), toggle('injectSender', 'injectSenderHint'),

@@ -443,6 +443,7 @@ type DeliveryKey = string | number | boolean | bigint | symbol
 export interface DeliveryOptions {
   deliveryKey?: DeliveryKey
   footerData?: unknown
+  footerText?: string
   displayPathVersion?: 1
   isActive?: () => boolean
 }
@@ -518,13 +519,19 @@ export async function replyText(client: FeishuClient, messageId: string, text: u
   const responses = []
   const options = deliveryOptions(deliveryKey)
   const legacy = needsLegacyChunks(options)
-  const footer = options.footerData ? formatReplyFooter(options.footerData, 'legacy') : ''
-  const content = footer ? String(text) + '\n\n────────\n' + footer : String(text)
+  const answer = String(text)
+  // Text messages interpret Feishu mention tags even though the signature is plain text.
+  const footer = options.footerText === undefined ? resultFooter(options)
+    : options.footerText.replace(/<(?=\/?at(?:\s|>))/gi, '＜')
+  const signature = footer ? '\n\n────────\n' + footer : ''
+  const content = answer + signature
   const display = legacy ? content : displayPathText(content)
   const project = legacy ? displayPathProjection(content) : undefined
   const sourceFingerprint = content === display ? undefined : sha256(content)
+  const chunks = !legacy && options.footerText
+    ? textChunksWithSignature(displayPathText(answer), displayPathText(signature)) : textChunks(display)
   let start = 0
-  for (const [index, chunk] of textChunks(display).entries()) {
+  for (const [index, chunk] of chunks.entries()) {
     const end = start + chunk.length
     const visible = project ? project(start, end) : chunk
     start = end
@@ -533,6 +540,19 @@ export async function replyText(client: FeishuClient, messageId: string, text: u
     responses.push(await sendTextReply(client, messageId, visible, uuid, options))
   }
   return responses
+}
+
+/** 新签名整体留在末段，必要时单独占用一个文本消息。 */
+function textChunksWithSignature(answer: string, signature: string) {
+  const chunks = textChunks(answer)
+  const tail = textChunks((chunks.at(-1) ?? '') + signature)
+  if (tail.length === 1 && chunks.length) chunks[chunks.length - 1] = tail[0]
+  else chunks.push(...textChunks(signature))
+  return chunks
+}
+
+function resultFooter(options: DeliveryOptions) {
+  return options.footerText ?? (options.footerData ? formatReplyFooter(options.footerData, 'legacy') : '')
 }
 
 function needsLegacyChunks(options: DeliveryOptions) {
@@ -820,7 +840,7 @@ export async function replyResult(client: FeishuClient, messageId: string, text:
   const legacy = needsLegacyChunks(options)
   const source = String(text)
   const { chunks, changed } = resultDeliveryChunks(source, legacy)
-  const footer = options.footerData ? formatReplyFooter(options.footerData, 'legacy') : ''
+  const footer = resultFooter(options)
   const displayedFooter = displayPathText(footer)
   const sourceFingerprint = changed ? sha256(source) : undefined
   const footerFingerprint = !legacy && footer !== displayedFooter ? sha256(footer) : undefined

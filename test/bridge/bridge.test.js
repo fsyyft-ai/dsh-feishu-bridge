@@ -151,6 +151,91 @@ function manualGate() {
   };
 }
 
+test('freezes a reply signature at turn completion and uses it after reload and template edits', async t => {
+  const projection = { title: '原会话《{MODEL}》' };
+  const f = await setup(t, {
+    config: { replyFooterTemplate: '{SESSION} · {SESSIONID} · {WORKSPACENAME} · {TIME} · {DURATION} · {INPUTTOKENS}' },
+    services: {
+      sessionProjections: { snapshot(session, keys) {
+        assert.equal(session.id, 's');
+        assert.deepEqual(keys, ['title']);
+        return { values: projection };
+      } },
+    },
+  });
+  await f.bridge.receive(message('signature-origin'));
+  const { requestId } = f.prompts[0];
+  const session = { id: 's' };
+  const at = new Date(2026, 11, 12, 18, 7).getTime();
+  f.bridge.onEvent(session, { type: 'turn/start', time: at - 83000, data: { turn: 1 } });
+  f.bridge.onClaimed({ session }, { source: { rpcId: requestId } }, 1);
+  f.emit('assistant/message', {
+    turn: 1, usage: { inputTokens: 1000, cacheReadTokens: 20 },
+    message: { channel: 'final', source: { model: 'used-model', provider: 'used-provider' }, content: [{ type: 'text', text: 'answer' }] },
+  });
+  f.bridge.onEvent(session, { type: 'turn/end', time: at, data: { turn: 1, reason: { kind: 'completed' } } });
+  await f.bridge.idle();
+  const frozen = '原会话《{MODEL}》 · s · Workspace · 12121807 · 1分23秒 · 1,020';
+  assert.equal((await f.readState()).outbox[0].footerText, frozen);
+  assert.deepEqual(f.texts('signature-origin'), [`answer\n\n────────\n${frozen}`]);
+
+  await f.bridge.stop();
+  f.config.replyFooterTemplate = '';
+  projection.title = '改名后';
+  await f.startBridge().start();
+  await f.bridge.receive(message('replay-signature', '/resend'));
+  await f.bridge.idle();
+  assert.equal(f.texts('signature-origin').at(-1), `answer\n\n────────\n${frozen}`);
+
+  f.hooks.reply = request => request.path.message_id === 'signature-origin' ? { code: 42 } : ok();
+  await f.bridge.receive(message('replay-fails', '/resend'));
+  await f.bridge.idle();
+  const failedReplay = (await f.readState()).outbox[0];
+  assert.equal(failedReplay.resultSent, false);
+  delete f.hooks.reply;
+  await f.bridge.receive(message('retry-signature', `/resend ${failedReplay.requestId}`));
+  await f.bridge.idle();
+  assert.equal((await f.readState()).outbox[0].delivered, true);
+  assert.equal(f.texts('signature-origin').at(-1), `answer\n\n────────\n${frozen}`);
+
+  await f.bridge.receive(message('signature-disabled'));
+  f.claim(1, 2);
+  f.answer(2, 'without signature');
+  await f.end(2);
+  assert.deepEqual(f.texts('signature-disabled'), ['without signature']);
+  assert.equal((await f.readState()).outbox.at(-1).footerText, '');
+});
+
+test('falls back from invalid profile templates and missing live title projections', async t => {
+  const f = await setup(t, {
+    config: { replyFooterTemplate: '${MODEL}' },
+    services: { sessionProjections: { snapshot() { throw Error('Projection unavailable'); } } },
+  });
+  await f.bridge.receive(message('invalid-signature'));
+  f.claim(0, 1);
+  f.answer(1, 'answer');
+  f.bridge.onEvent({ id: 's', header: { title: '会话备选标题' } }, {
+    type: 'turn/end', time: new Date(2026, 11, 12, 18, 7).getTime(), data: { turn: 1, reason: { kind: 'completed' } },
+  });
+  await f.bridge.idle();
+  assert.match((await f.readState()).outbox[0].footerText, /^X · X  · X · 《会话备选标题》  · s · X · 12121807 · X  · /);
+});
+
+test('uses the observed working directory and last registry snapshot for a workspace name', async t => {
+  const f = await setup(t, {
+    config: { replyFooterTemplate: '{WORKSPACENAME} · {WORKSPACE}' },
+    services: { workingDirectory: { get: () => 'c:/repo/Project' } },
+  });
+  f.workspaces[0].sessionIds = [];
+  f.workspaces[0].path = 'C:/Repo/Project/';
+  await f.bridge.receive(message('signature-workspace'));
+  f.claim(0, 1);
+  f.answer(1, 'answer');
+  f.services.workspaceRegistry.list = () => { throw Error('Registry temporarily unavailable'); };
+  await f.end(1);
+  assert.deepEqual(f.texts('signature-workspace'), ['answer\n\n────────\nWorkspace · c:/repo/Project']);
+});
+
 function questionAction(record, action = 'question-answer', value = {}) {
   return {
     chatId: record.chatId, openId: record.openId, messageId: record.messageId,
@@ -2165,13 +2250,16 @@ test('background delivery persistence failure leaves earlier state intact and pe
 test('revokes an owned request while reply metadata is outstanding', async t => {
   const f = await setup(t);
   const metadata = f.gate();
-  f.services.workingDirectory = { ensure: async () => {
+  f.services.llm = { resolveModelInfo: async () => {
     await metadata.wait();
-    return '/late';
+    return { context: { contextWindow: 100 } };
   } };
   await f.bridge.receive(message('owned'));
   f.claim(0, 1);
-  f.answer(1, 'visible only while owned');
+  f.emit('assistant/message', { turn: 1, message: {
+    channel: 'final', source: { provider: 'example', model: 'model' },
+    content: [{ type: 'text', text: 'visible only while owned' }],
+  } });
   f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
   await metadata.entered;
   f.emit('user/message', { source: { kind: 'user', rpcId: 'desktop' } });

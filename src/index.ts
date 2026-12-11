@@ -15,6 +15,7 @@ import { hostService, record } from './bridge/host.js'
 import type { QuestionAnswer, QuestionRequest } from './questions/types.js'
 import { registerSendTool } from './send-tool.js'
 import type { SendToolContext } from './send-tool.js'
+import { DEFAULT_REPLY_FOOTER_TEMPLATE } from './reply-footer-template.js'
 import { welcomeMarkdown } from './welcome-message.js'
 
 /** Cordis 插件 ID，和 bundle patch 的注册项一致。 */
@@ -48,6 +49,7 @@ export const Config = Schema.object({
   injectSender: Schema.boolean().default(false).volatile(),
   startupNotification: Schema.boolean().default(true).volatile(),
   startupFooterMarkdown: Schema.string().default(welcomeMarkdown).volatile(),
+  replyFooterTemplate: Schema.string().default(DEFAULT_REPLY_FOOTER_TEMPLATE).volatile(),
   groupQuestionNotifications: Schema.boolean().default(false).volatile(),
   progressStyle: Schema.union([Schema.const('card'), Schema.const('none')]).default('card').volatile(),
   progressVisibleLimit: Schema.number().step(1).min(1).max(64).default(10).volatile(),

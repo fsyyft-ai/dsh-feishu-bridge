@@ -499,6 +499,35 @@ test('navigation and rich results retain target, footer placement and retry UUID
   await assert.rejects(replyResult(client, 'origin', 'body'), /42 rejected/)
 })
 
+test('frozen signatures keep the card style and stay together on the last text chunk', async () => {
+  const { client, calls } = fakeClient()
+  const signature = '204,800 · 《<at user_id="all">全员</at>》 · {MODEL}'
+  const options = { deliveryKey: 'frozen', displayPathVersion: 1, footerText: signature }
+  await replyResult(client, 'origin', '正文'.repeat(4000), options)
+  const cards = calls.splice(0)
+  assert.ok(cards.length > 1)
+  const elements = cards.map(({ request }) => JSON.parse(request.data.content).body.elements)
+  assert.ok(elements.slice(0, -1).every(card => card.length === 1))
+  assert.deepEqual(elements.at(-1).slice(-2), [
+    { tag: 'hr' },
+    { tag: 'div', text: { tag: 'plain_text', content: signature, text_size: 'notation', text_color: 'grey' } },
+  ])
+  await replyResult(client, 'origin', '正文'.repeat(4000), options)
+  assert.deepEqual(calls.splice(0), cards)
+  await replyResult(client, 'origin', 'answer', { ...options, footerText: '', footerData })
+  assert.equal(JSON.parse(calls.pop().request.data.content).body.elements.length, 1)
+
+  for (const answer of ['', 'short', 'a'.repeat(8000)]) {
+    await replyText(client, 'origin', answer, options)
+    const bodies = calls.splice(0).map(({ request }) => JSON.parse(request.data.content).text)
+    const displayed = '204,800 · 《＜at user_id="all">全员＜/at>》 · {MODEL}'
+    assert.equal(bodies.join(''), `${answer}\n\n────────\n${displayed}`)
+    assert.ok(bodies.at(-1).endsWith(`────────\n${displayed}`))
+  }
+  await replyText(client, 'origin', 'answer', { ...options, footerText: '', footerData })
+  assert.equal(JSON.parse(calls.pop().request.data.content).text, 'answer')
+})
+
 test('workspace navigation sends a CardKit reference and uses caller sequences for full updates', async () => {
   const { client, card: api, calls } = fakeClient({ flat: true })
   const card = { schema: '2.0', body: { elements: [{ tag: 'markdown', content: '工作区', element_id: 'workspaces' }] } }

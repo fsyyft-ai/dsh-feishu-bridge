@@ -30,6 +30,7 @@ export interface ChatBinding extends ChatTarget {
 export interface WorkspaceSnapshot {
   id: string
   title: string
+  displayName?: string
   path: string
   sessionIds: string[]
 }
@@ -62,6 +63,7 @@ export interface LiveConfig extends PendingConfig {
   injectSender: boolean
   startupNotification: boolean
   startupFooterMarkdown?: string
+  replyFooterTemplate: string
   groupQuestionNotifications: boolean
   progressVisibleLimit: number
   compactTimeoutSeconds: number
@@ -150,6 +152,8 @@ export interface RetainedResult extends MessageRoute {
   summary?: Progress
   card?: BridgeCard
   footerData?: ReplyFooterData
+  /** 本轮结束时渲染的签名。空字符串表示显式关闭。 */
+  footerText?: string
   isCurrentTurn?: () => boolean
   isMuted?: () => boolean
   cardTask?: Promise<void>
