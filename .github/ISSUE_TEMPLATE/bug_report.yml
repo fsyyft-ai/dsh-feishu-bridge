@@ -1,0 +1,69 @@
+name: 提交 Bug
+description: 报告飞书会话桥的异常，帮助维护者复现或定位缺失的线索。
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: DSH 与插件版本
+      description: 请分别填写 DSH 和飞书会话桥的版本。若看得到机器人启动卡，可参考卡片上的版本；任一版本查不到可填「不知道」。
+      placeholder: DSH …，飞书会话桥 …
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境
+      description: >-
+        请写明 DSH 运行在哪个系统（如 macOS、Windows 或 Linux），聊天用的是飞书还是 Lark，以及聊天客户端是桌面端、网页端还是手机端。
+        若和问题有关，请注明「刷新诊断」看到的连接状态、飞书卡片或「群聊待答通知」是否开启。不清楚的项目可写「不知道」。
+    validations:
+      required: true
+  - type: dropdown
+    id: scenario
+    attributes:
+      label: 在哪个场景遇到问题？
+      options:
+        - 配置机器人或检查连接
+        - 在私聊发消息或命令
+        - 在群聊发消息或命令
+        - 点击工作区、会话或模型卡片
+        - 收到或处理待答、计划评审或权限审批
+        - 查看进度、最终答复或附件
+        - 其他 / 不确定
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤或已知触发条件
+      description: >-
+        请按实际顺序写明任务从私聊、群聊还是 DSH 发起，当前聊天是否已绑定会话，以及你发了哪条命令或点了哪个按钮。
+        若在群里发消息，请注明是否 @ 机器人。若无法稳定复现，写下已知触发条件和大致频率。
+      placeholder: 例如，开启卡片后，在机器人私聊发送 /workspaces，再在返回的卡片上点「进入」。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+      description: 请写明你预期在哪个聊天、哪张卡片或哪个 DSH 会话看到什么。
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: >-
+        请区分操作后完全没有回应、出现提示但原卡片没有更新、以及进度或最终结果没有回到预期聊天。
+        如果结果出现在别处，请写明实际位置。如果只缺最终答复，请说说之前是否见到进度，DSH 会话是否已结束。
+      placeholder: 例如，点「进入」后出现「正在处理，请稍候。」，但原卡片仍是工作区列表。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 脱敏日志片段和截图（选填）
+      description: >-
+        可粘贴相关时段的少量脱敏日志，或拖入裁剪、打码后的截图。请勿公开 App Secret、令牌、真实 `open_id`、聊天原文或未经脱敏的完整日志。
+    validations:
+      required: false
