@@ -43,7 +43,8 @@ dsh-feishu-bridge/
 ├── docs/
 │   ├── development/
 │   │   ├── README.md                        # 人和 Agent 共用的开发与验收规范
-│   │   └── subsystems/                      # 子系统说明规则、索引与模板
+│   │   └── subsystems/                      # 子系统说明与编写模板
+│   │       └── README.md                    # 编写规则与业务流程索引
 │   ├── feishu-bot-setup.md                   # 面向用户的机器人创建与权限说明
 │   └── feishu-send.md                        # 发送消息和附件的使用指南
 ├── locale/

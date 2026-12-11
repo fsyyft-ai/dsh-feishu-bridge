@@ -24,6 +24,14 @@ SPDX-License-Identifier: MIT
 
 **两个相邻场景。** 当前绑定 A 空闲，即使另一个会话在运行，`/stop` 也只提示「当前会话没有正在运行的轮次。」收到其他会话或其他轮次的结束事件时，不会据此确认 A 的目标轮已停止。这些事件仍按各自会话和轮次的结束逻辑处理。
 
+### 查看当前绑定与排队状态
+
+可以发送 `/status`，也可以点击帮助卡「维护与恢复」页 `/status` 一行的「查看」。两者都在查询执行时读取当前聊天的绑定。未绑定时提示「当前聊天还没有绑定会话。」已绑定时显示工作区、会话和 DSH Agent 的运行状态，并给出桥接队列计数。文字回复在命令消息下，按钮回复在帮助卡消息下。查询不启动或取消轮次，文字入口仍经过普通命令的自动关注处理。
+
+仍有效的旧帮助卡可以直接查看切换后的绑定，无需先刷新。查询按钮经过菜单身份与时效校验，读取当下的聊天状态。「排队」只计当前聊天中桥接仍记录、且尚未标记开始的请求。切绑后，旧会话中符合条件的同聊请求仍计入。计数也可能包括已派发给宿主但尚未认领的请求。已有中断记录按聊天显示，输出会提示先检查原会话，再决定是否发送新消息。
+
+重启时，桥接从状态文件恢复待派发请求和原有去重记录。提交前已记录派发、但尚留在待处理记录中的请求会标为「提交状态不明确，未自动重跑」。依赖已失效的宿主附件暂存凭据时，提示重新上传。保留下来的待派发请求仍按原会话处理，发送前复核发送者授权。
+
 ### 停止与续跑时序
 
 下图采用主测试的事件顺序，在请求回执之后注入结束事件。实际结束事件可能赶在首条回执发送完成之前到达，停止确认会等待首条回执发送成功。确认回复与队列推进各自发起，图中的并行分支不规定两者的送达顺序。
@@ -59,6 +67,8 @@ sequenceDiagram
 | [`currentStopTarget()`](../../../src/bridge.ts#L799)、[`stopSession()`](../../../src/bridge.ts#L812)和[`sameStopTarget()`](../../../src/bridge.ts#L851) | 宿主的轮次边界优先，取消前比较 Agent、会话对象、轮次和可用的开始序号。这里的判等条件用于发出取消。 |
 | [`session/event` 注册入口](../../../src/index.ts#L166)、[`onEvent()` 的结束分支](../../../src/bridge.ts#L1676)、[`isUserAbort()`](../../../src/bridge.ts#L2703)和[`finishOwned()`](../../../src/bridge.ts#L1718) | 结束确认按会话对象和轮次匹配，区分用户中止与自然结束，同时处理原任务反馈。 |
 | [`deliver()`](../../../src/bridge.ts#L1218)、[`submitOwned()`](../../../src/bridge.ts#L1277)和[`submitNext()`](../../../src/bridge.ts#L1310) | 入队、占位、同一会话的出队选择，以及新消息唤醒宿主待认领项的条件。 |
+| [`command()` 的状态入口](../../../src/bridge.ts#L743)、[`receiveAction()` 的帮助卡分支](../../../src/bridge.ts#L2536)和[`statusText()`](../../../src/bridge.ts#L2045) | 两种状态入口共用文本逻辑。状态来自当前绑定的 Agent，排队计数按聊天和未开始标记过滤。 |
+| [派发标记与权限检查](../../../src/bridge.ts#L1277)、[重启恢复分支](../../../src/bridge.ts#L2636) | 派发前持久化标记，重启时区分可继续处理的请求和需人工确认的中断请求。 |
 
 ## 如何验证
 
@@ -72,5 +82,10 @@ sequenceDiagram
 | [`Help stop bypasses a blocked prompt and reports confirmation on the card`](../../../test/bridge/stop-command.test.js#L405) | 普通 `prompt` 被阻塞，点帮助卡「停止」，再注入匹配的用户中止事件。 | 卡片先应答回调，随后才取消 A。帮助卡消息收到请求回执及停止确认。 |
 | [`a new Feishu message wakes an unclaimed inbox after /stop cancels a desktop turn`](../../../test/bridge/stop-command.test.js#L165) | 桌面轮次运行，宿主有一条未认领消息，桥接另排一条。先停止桌面轮并注入结束事件，再发送新消息。 | 桌面轮结束时仍只有原先一次 `prompt` 调用。新消息唤醒后，先提交桥接队首，再在相关轮次结束后提交新消息。 |
 | [`/stop does not report a naturally completed turn as stopped`](../../../test/bridge/stop-command.test.js#L340) | 发出停止请求，匹配轮次的结束原因为 `completed`。 | 宿主收到取消请求，停止入口未收到「已停止」或「停止成功」。 |
+| [`handles plain commands, filters internal sessions, and creates a session from the current cwd`](../../../test/bridge/bridge.test.js#L2137) | 无绑定时发送 `/status`，之后绑定会话，将模拟 Agent 设为运行中，再发送 `/status`。 | 分别回复「还没有绑定」和「正在回复」。该用例没有断言排队数或卡片状态入口。 |
+| [`watches private chats on interaction, isolates card actions and persists manual opt-out`](../../../test/bridge/bridge.test.js#L693) | 在已绑定私聊发送 `/status`，手动取关后重启，再发 `/status`。 | 第一次交互建立关注，取关后再次查看不会恢复关注。 |
+| [`recovers only undispatched requests and deduplicates a restarted inbound message`](../../../test/bridge/bridge.test.js#L1147) | 提交第一条请求，再排一条后重启桥接。重新投递第一条入站消息并查询 `/status`。 | 仅待派发项以原请求 ID 和内容提交，重复入站没有触发额外提交，状态提示首项提交状态不明确。 |
 
 **真实 DSH／飞书联调（未验证）**。在隔离测试聊天准备一个正在运行的飞书轮次和两条可区分的排队消息，分别用命令和帮助卡试验。记录 DSH 版本、入口和卡片设置，观察飞书实际显示的两阶段反馈，再到 DSH 核对目标轮结束以及 B、C 的实际认领与执行顺序。模拟测试的提交次数不能证明真实环境下的执行或送达次数。
+
+观察队列时，分别通过 `/status` 和帮助卡查询，核对两处文字回复的位置及认领前后的未开始项计数。切换绑定并保留旧会话的一条同聊待处理请求，用仍有效的旧卡「查看」，预期显示新绑定且仍计入该项，过期菜单应提示重新发送命令。卡片入口和排队计数在上列测试中没有直接断言。

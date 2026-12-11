@@ -10,8 +10,27 @@ SPDX-License-Identifier: MIT
 
 ## 业务流程索引
 
-- [会话停止与消息队列](session-stop-and-queue.md) — 修改或排查 `/stop`、帮助卡「停止」、停止回执或轮次结束后的队列推进时阅读。
+### 接入与消息
+
+- [配置与诊断](bridge-configuration.md) — 安装、连接飞书或 Lark、保存设置、诊断、日志和状态目录。
+- [启动通知](startup-notification.md) — 启动私聊卡、通知对象、版本信息、页脚与跨重启去重。
+- [聊天消息与结果回传](chat-message-delivery.md) — 普通消息和附件的接收、授权、进度与正式答复。
+- [Agent 主动发送](feishu-send-tool.md) — `feishu_send` 的来源限制、附件、回执、查询与重试。
+
+### 导航与交互
+
+- [工作区与会话导航](session-navigation.md) — `/help`、工作区与会话选择、新建、改名、解绑及卡片回退。
+- [会话模型切换](session-models.md) — `/models`、`/model` 和帮助卡「模型」。
+- [会话关注与待答](session-questions.md) — 关注、取关、待答、题卡切换与返回、作答和计划评审。
+- [工具权限审批](session-approvals.md) — 原发起人私聊审批，以及与 DSH 原会话的结算规则。
+
+### 维护与恢复
+
+- [会话停止与消息队列](session-stop-and-queue.md) — 修改或排查 `/status` 的状态与队列计数、`/stop` 的停止回执或轮次结束后的队列推进时阅读。
 - [会话跟进](session-follow.md) — 修改或排查 `/follow` 跟进的轮次、私聊投递或结束条件时阅读。
+- [当前轮补充指令](session-supplement.md) — 修改或排查 `/ps` 如何把补充文字交给当前轮，以及原回复路径是否仍保留时阅读。
+- [会话历史压缩](session-compaction.md) — 修改或排查 `/compact`、帮助卡「压缩」、忙碌判断或宿主命令结果时阅读。
+- [结果重发](session-result-replay.md) — 修改或排查 `/resend`、重发按钮、原回复位置或部分投递恢复时阅读。
 
 ## 判断文档影响
 
