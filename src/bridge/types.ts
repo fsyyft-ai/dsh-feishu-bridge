@@ -149,6 +149,7 @@ export interface RetainedResult extends MessageRoute {
   delivered?: boolean
   config: ReactionConfig
   failed: boolean
+  singleTurn?: true
   summary?: Progress
   card?: BridgeCard
   footerData?: ReplyFooterData

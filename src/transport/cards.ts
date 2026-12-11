@@ -208,6 +208,9 @@ function rowElement(key: Lane, row: SavedRow, id: string): Markdown {
 }
 
 function stateMeta(state: string) {
+  if (state === '本轮跟进结束') return { label: state, color: 'green', footer: '本轮结果已送达。发送 /follow 可跟进新的运行轮次。' }
+  if (state === '已结束跟进' || state === '已停止') return { label: state, color: 'grey', footer: '' }
+  if (state === '跟进中' || state === '等待回答' || state === '等待权限审批') return { label: state, color: 'blue', footer: '' }
   if (['已完成', '处理完成', 'completed'].includes(state)) return { label: '处理完成', color: 'green', footer: '本过程卡片已停止更新，完整答复见正式回复消息。' }
   if (['失败', '处理失败', '处理未完成', '结果待重发', '未回传', 'failed'].includes(state)) return {
     label: state === '结果待重发' ? '结果待重发' : state === '未回传' ? '未回传' : '处理失败',

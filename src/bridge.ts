@@ -166,6 +166,14 @@ type StopTarget = {
 
 type StopRequest = { target: StopTarget; confirm: () => void }
 type TurnSupplements = { turn: number; inbox: NonNullable<Agent['inbox']>; ids: Set<string> }
+type TurnFollow = {
+  target: StopTarget
+  item: OwnedItem
+  binding: ChatBinding
+  bindingRevision: symbol | undefined
+  connection: FeishuConnection
+  throughSeq: number
+}
 
 interface ApprovalRoute {
   openId: string
@@ -249,9 +257,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   const generations = new Map<string, number>()
   const knownRequests = new Map<string, string>()
   const supplements = new Map<StopTarget['session'], TurnSupplements>()
+  const follows = new Map<ChatBinding, TurnFollow>()
   const endedTurns = new Set<string>()
   const turns = new Map<string, number>()
   const turnStarts = new Map<string, { turn: number; time: number }>()
+  const desktopClaims = new Map<string, number>()
   const stopRequests = new Map<string, StopRequest>()
   const stoppedQueueEntries = new WeakSet<PendingItem>()
   const approvalNotices = new Map<string, Map<string, { controller: AbortController; callId?: string; toolName?: string }>>()
@@ -360,6 +370,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       const requestId = stringValue(source?.rpcId)
       const item = requestId === undefined ? undefined : pending.get(requestId)
       if (item?.sessionId === sessionId) claimOrigin(item, turn)
+      if ((source?.kind === 'user' || source?.kind === 'retry') &&
+        !(requestId && knownRequests.get(requestId) === sessionId)) desktopClaims.set(sessionId, turn)
       const origin = activeOrigins.get(sessionId)
       const goal = origin && approvalGoals.get(origin)
       if (goal && source?.kind === 'goal' && source.goalId === goal.goalId) goal.claimedTurn = turn
@@ -451,6 +463,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
     if (connection) {
       approvals.invalidate()
+      for (const { item } of follows.values()) {
+        item.muted = true
+        if (item.card?.timer) clearTimeout(item.card.timer)
+      }
+      follows.clear()
       for (const sessionId of approvalNotices.keys()) cancelApprovalNotices(sessionId)
       stopSending(connection.client)
       for (const item of pending.values()) { if (item.card?.timer) clearTimeout(item.card.timer); item.card = undefined }
@@ -484,6 +501,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function stop() {
     stopped = true
+    for (const { item } of follows.values()) {
+      if (item.card?.timer) clearTimeout(item.card.timer)
+    }
+    follows.clear()
     for (const entry of supplements.values()) discardSupplements(entry)
     supplements.clear()
     approvals.invalidate()
@@ -503,6 +524,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     live.clear()
     activeOrigins.clear()
     turns.clear()
+    desktopClaims.clear()
     stopRequests.clear()
     connection = undefined
   }
@@ -530,7 +552,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (!messageId || !chatId) return Promise.resolve()
     const event = { ...incoming, messageId, chatId, openId }
     const text = messageText(event)
-    const command = /^\/(stop|ps)(?=\s|$)/i.exec(text)?.[1]?.toLowerCase()
+    const command = /^\/(stop|ps|follow)(?=\s|$)/i.exec(text)?.[1]?.toLowerCase()
     if (command) return trackReceive(receiveMessage(event, { name: command, text }))
     return queueChat(chatId, () => receiveMessage(event))
   }
@@ -569,15 +591,17 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     let sessionId: string | undefined
     let target: StopTarget | undefined
     let bindingRevision: symbol | undefined
+    let followReply: string | undefined
     try {
       // Pin the turn before the dedupe write yields to the running Agent.
-      if (control && (control.name === 'ps' || control.text.toLowerCase() === '/stop') && splitIds(liveConfig().allowOpenIds).includes(event.openId)) {
+      if (control && splitIds(liveConfig().allowOpenIds).includes(event.openId)) {
         const binding = chats.get(event.chatId)
         if (binding?.sessionId) {
           sessionId = binding.sessionId
           bindingRevision = bindingRevisions.get(binding)
           target = currentStopTarget(sessionId)
         }
+        if (control.name === 'follow') followReply = followTurn(event, control.text, binding, target, saved)
       }
     } finally {
       await Promise.all([inbound, saved])
@@ -593,7 +617,9 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     try {
       if (control) {
         if (connection !== receivedConnection) return
-        if (control.name === 'ps') await safeReply(event, supplementTurn(event, text.slice(3).trim(), sessionId, target, bindingRevision))
+        if (control.name === 'follow') {
+          if (followReply) await safeReply(event, followReply)
+        } else if (control.name === 'ps') await safeReply(event, supplementTurn(event, text.slice(3).trim(), sessionId, target, bindingRevision))
         else await stopSession(event, text, sessionId, target)
         return
       }
@@ -756,6 +782,158 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   function sameStopTarget(left: StopTarget | undefined, right: StopTarget) {
     return left?.agent === right.agent && left.session === right.session && left.turn === right.turn && left.startSeq === right.startSeq
+  }
+
+  function canDeliverFollow(follow: TurnFollow) {
+    const { item, binding, bindingRevision } = follow
+    return !stopped && connection === follow.connection && !item.muted
+      && chats.get(item.chatId) === binding && binding.sessionId === item.sessionId
+      && bindingRevisions.get(binding) === bindingRevision && splitIds(liveConfig().allowOpenIds).includes(item.openId)
+  }
+
+  function closeFollow(follow: TurnFollow) {
+    const { binding, item } = follow
+    follows.delete(binding)
+    item.muted = true
+    if (item.card?.timer) clearTimeout(item.card.timer)
+    background((async () => {
+      await item.cardTask
+      const card = item.card
+      if (!card) return
+      await card.pending
+      if (card.closed || stopped || connection !== follow.connection) return
+      // Close the visible card without replaying a revoked progress update.
+      const closing = { ...card, unsent: undefined, isMuted: undefined, isActive: undefined }
+      await closeCard(follow.connection.client, closing, undefined, '已结束跟进')
+    })())
+  }
+
+  function followTurn(event: RoutedFeishuEvent, text: string, binding: ChatBinding | undefined, target: StopTarget | undefined, saved: Promise<unknown>) {
+    if (text.toLowerCase() !== '/follow') return '用法：/follow'
+    if (event.chatType !== 'p2p') return '请在机器人私聊中使用 /follow。'
+    if (!binding?.sessionId) return '还没有绑定会话。先发送 /workspaces，再用 /use <序号>。'
+    if (!target) return '当前会话没有正在运行的轮次。'
+    const conn = connection
+    if (!conn) return '机器人尚未连接飞书。'
+    const sessionId = binding.sessionId
+    const current = follows.get(binding)
+    if (current && sameStopTarget(current.target, target) && canDeliverFollow(current)) return '当前轮已在飞书同步。'
+    const key = `${sessionId}:${target.turn}`
+    if (contaminated.has(key)) return '当前轮已混入其他入口的指令，请在 DSH 中查看。'
+    const owner = live.get(key) ?? (desktopClaims.get(sessionId) === target.turn ? undefined : activeOrigins.get(sessionId))
+    if (owner && !owner.muted) {
+      return owner.chatId === event.chatId ? '当前轮已在飞书同步。' : '当前轮由另一飞书聊天发起，请在原聊天中查看进度。'
+    }
+
+    const { session, startSeq } = target
+    const endSeq = session.seq
+    if (startSeq === undefined || endSeq === undefined || !session.snapshotEvents) return '当前 DSH 不支持读取本轮进展。'
+    const requestId = randomUUID()
+    const config = liveConfig()
+    const item: OwnedItem = {
+      chatId: event.chatId, messageId: event.messageId, openId: event.openId, sessionId,
+      turn: target.turn, requestId, originRequestId: requestId, generation: generations.get(sessionId) ?? 0,
+      text: '', outputs: [], config, progress: { ...targetMetadata(sessionId), status: '跟进中', thinking: [], tools: [], updates: [] },
+    }
+    const follow: TurnFollow = { target, item, binding, bindingRevision: bindingRevisions.get(binding), connection: conn, throughSeq: endSeq - 1 }
+    try {
+      // The bounded synchronous read and registration share one host turn of the event loop.
+      for (const entry of session.snapshotEvents(Math.max(startSeq, endSeq - HISTORY_LIMIT), endSeq)) {
+        const history = record(entry)
+        if (history) foldFollowProgress(item, history)
+      }
+    } catch {
+      return '无法读取当前轮的近期进展，请稍后重试。'
+    }
+    // Register before awaiting storage or transport, including for a turn about to end.
+    follows.set(binding, follow)
+    item.cardTask = openFollow(follow, saved)
+    background(item.cardTask)
+  }
+
+  async function openFollow(follow: TurnFollow, saved: Promise<unknown>) {
+    const { item } = follow
+    const isActive = () => canDeliverFollow(follow)
+    await saved
+    if (!isActive()) return
+    if (item.config.enableFeishuCard && item.config.progressStyle === 'card') {
+      try {
+        item.card = await openCard(follow.connection.client, item.messageId, progressPayload(item.progress), { isActive })
+        item.card.requestId = item.requestId
+        item.card.isMuted = () => !isActive()
+        if (!item.finished) await pushCard(item.card, item.progress)
+        return
+      } catch {
+        log.warn('跟进进度卡不可用，使用文字回执')
+      }
+    }
+    if (!isActive()) return
+    const recent = [...item.progress.thinking.map(row => row.text), ...item.progress.tools.map(row => `${row.name} · ${row.status}`)]
+    const text = ['正在跟进当前轮，结束后会发送结果。', ...recent.slice(-liveConfig().progressVisibleLimit)].join('\n')
+    try { await replyText(follow.connection.client, item.messageId, text, { isActive }) } catch {
+      if (isActive()) log.warn('跟进文字回执发送失败')
+    }
+  }
+
+  function foldFollowProgress(item: OwnedItem, event: Record<string, unknown>) {
+    const data = record(event.data)
+    if (!data) return false
+    const turn = numberValue(data.turn)
+    if (turn !== undefined && turn !== item.turn) return false
+    const step = numberValue(data.step)
+    if (event.type === 'approval/asked' || event.type === 'approval/decided') {
+      item.progress.status = event.type === 'approval/asked' ? '等待权限审批' : '跟进中'
+      return true
+    }
+    if (event.type === 'tool/call') {
+      item.text = ''
+      const id = stringValue(data.callId)
+      const name = safeSummary(data.name || '工具', 100)
+      if (id) rememberTool(item, id, { name, step, status: '运行中' })
+      if (name === 'ask_user_question' || name === 'exit_plan_mode') item.progress.status = '等待回答'
+      return true
+    }
+    if (event.type === 'tool/result') {
+      const message = record(data.message)
+      const id = stringValue(message?.toolCallId)
+      if (id) rememberTool(item, id, { step, status: data.error || message?.isError ? '失败' : '完成' })
+      if (item.progress.status === '等待回答') item.progress.status = '跟进中'
+      return true
+    }
+    if (event.type !== 'assistant/message') return false
+    const message = record(data.message)
+    const channel = message?.channel ?? data.channel
+    if (!message || (channel != null && channel !== 'commentary' && channel !== 'final')) return false
+    const parts = arrayValues(message.content).map(record)
+    const text = parts.filter(part => part?.type === 'text').map(part => stringValue(part?.text) ?? '').join('')
+    const usesTools = parts.some(part => part?.type === 'tool-call')
+    if (usesTools) item.text = ''
+    if (text && (channel === 'commentary' || (channel == null && usesTools))) rememberSummary(item, text, step)
+    if (text && !usesTools && channel !== 'commentary') item.text = safeSummary(text, Infinity)
+    item.latestReplyUsage = latestReplyUsage(data)
+    return true
+  }
+
+  function observeFollow(session: unknown, event: Record<string, unknown>) {
+    const seq = numberValue(event.seq)
+    if (seq === undefined) return
+    for (const follow of follows.values()) {
+      const { item, binding, target } = follow
+      if (target.session !== session || item.finished || seq <= follow.throughSeq || !canDeliverFollow(follow)) continue
+      follow.throughSeq = seq
+      const data = record(event.data)
+      if (event.type === 'turn/end' && data?.turn === item.turn) {
+        const start = turnStarts.get(item.sessionId)
+        item.finished = true
+        background((async () => {
+          try {
+            await finishOwned(item, data.reason, session, turnEventTime(event.time), start?.turn === item.turn ? start.time : undefined, follow)
+          } finally {
+            if (follows.get(binding) === follow) follows.delete(binding)
+          }
+        })())
+      } else if (foldFollowProgress(item, event)) background(pushCard(item.card, item.progress))
+    }
   }
 
   function supplementTurn(event: RoutedFeishuEvent, text: string, sessionId: string | undefined, target: StopTarget | undefined, bindingRevision: symbol | undefined) {
@@ -1081,12 +1259,12 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   function revokeOrigin(sessionId: string) {
     cancelApprovalNotices(sessionId)
+    const turn = turns.get(sessionId)
     generations.set(sessionId, (generations.get(sessionId) ?? 0) + 1)
     const origin = activeOrigins.get(sessionId)
     if (origin) reactionStates.clear(origin.messageId, true)
     activeOrigins.delete(sessionId)
-    const turn = turns.get(sessionId)
-    if (Number.isInteger(turn)) contaminated.add(`${sessionId}:${turn}`)
+    if (turn !== undefined && live.has(`${sessionId}:${turn}`)) contaminated.add(`${sessionId}:${turn}`)
     for (const item of [...pending.values(), ...live.values()]) if (item.sessionId === sessionId) {
       item.muted = true
       reactionStates.clear(item.messageId, true)
@@ -1105,6 +1283,9 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const key = `${item.sessionId}:${turn}`
     const previous = live.get(key)
     if (previous && previous.originRequestId !== item.requestId) contaminated.add(key)
+    for (const follow of follows.values()) {
+      if (follow.item.sessionId === item.sessionId && follow.item.turn === turn && !follow.item.finished) closeFollow(follow)
+    }
     const owned = Object.assign(item, { originRequestId: item.requestId, turn })
     live.set(key, owned)
     beginOwned(owned)
@@ -1119,7 +1300,16 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (item?.sessionId === sessionId) {
       if (admitted) claimOrigin(item, turns.get(sessionId))
     } else if ((source?.kind === 'user' || source?.kind === 'retry') &&
-      !(requestId && (requestId === origin?.requestId || knownRequests.get(requestId) === sessionId))) revokeOrigin(sessionId)
+      !(requestId && (requestId === origin?.requestId || knownRequests.get(requestId) === sessionId))) {
+      const turn = turns.get(sessionId)
+      const previousTurn = origin?.latestTurn
+      if (admitted && turn !== undefined && !live.has(`${sessionId}:${turn}`)
+        && (previousTurn === undefined || endedTurns.has(`${sessionId}:${previousTurn}`))) {
+        // A new desktop turn releases the previous origin without canceling its
+        // already-settled delivery or the Feishu prompts still in the inbox.
+        activeOrigins.delete(sessionId)
+      } else revokeOrigin(sessionId)
+    }
   }
 
   function ownedFor(sessionId: string, turn: number | undefined): OwnedItem[] {
@@ -1129,6 +1319,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (!origin) return []
     const existing = live.get(key)
     if (existing) return existing.muted ? [] : [existing]
+    if (desktopClaims.get(sessionId) === turn) return []
     const item: OwnedItem = { ...origin, requestId: randomUUID(), originRequestId: origin.requestId, turn, text: '', outputs: [], latestReplyUsage: undefined, started: false, finished: false }
     live.set(key, item)
     origin.latestTurn = turn
@@ -1262,6 +1453,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       }
     }
     if (stopped || !connection) return
+    observeFollow(session, event)
     if (event.type === 'approval/asked' || event.type === 'approval/decided') {
       observeApproval(sessionId, event.type, data)
       return
@@ -1271,6 +1463,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       if (stopRequest && (stopRequest.target.session !== session || stopRequest.target.turn !== turn)) stopRequests.delete(sessionId)
       if (turn !== undefined) {
         turns.set(sessionId, turn)
+        desktopClaims.delete(sessionId)
         turnStarts.set(sessionId, { turn, time: turnEventTime(event.time) })
       }
       return
@@ -1291,6 +1484,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       return
     }
     if (event.type === 'agent/inbox/spliced') {
+      if (data?.target === 'next-turn') return
       for (const message of arrayValues(data?.inserted)) observeInput(sessionId, message)
       return
     }
@@ -1368,6 +1562,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (turns.get(sessionId) === turn) {
       cancelApprovalNotices(sessionId)
       turns.delete(sessionId)
+      desktopClaims.delete(sessionId)
       turnStarts.delete(sessionId)
     }
     for (const item of owners) {
@@ -1385,17 +1580,18 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     reactionStates.clear(messageId)
   }
 
-  async function finishOwned(owned: OwnedItem, reason: unknown, session: unknown, completedAt: number, startedAt?: number) {
+  async function finishOwned(owned: OwnedItem, reason: unknown, session: unknown, completedAt: number, startedAt?: number, follow?: TurnFollow) {
     const kind = record(reason)?.kind
     const failed = kind !== 'completed'
     const failureText = isUserAbort(reason) ? '当前轮已停止。' : '处理未完成：' + safeSummary(kind || 'unknown', 80)
-    if (failed && activeOrigins.get(owned.sessionId)?.latestTurn === owned.turn) clearReaction(owned.messageId)
-    owned.progress.status = failed ? '处理未完成' : '结果待送达'
+    if (failed && !follow && activeOrigins.get(owned.sessionId)?.latestTurn === owned.turn) clearReaction(owned.messageId)
+    owned.progress.status = follow && isUserAbort(reason) ? '已停止' : failed ? '处理未完成' : '结果待送达'
     for (const tool of owned.progress.tools) if (tool.status === '运行中') tool.status = failed ? '取消 / 未报告结果' : '未报告结果'
     // Result delivery must not wait for an in-flight progress card creation.
     if (owned.card?.timer) { clearTimeout(owned.card.timer); owned.card.timer = undefined }
     const summary = structuredClone(owned.progress)
-    const result: RetainedResult = { taskCompleted: owned.taskCompleted === true, originRequestId: owned.originRequestId, turn: owned.turn, requestId: owned.requestId, messageId: owned.messageId, chatId: owned.chatId, openId: owned.openId, sessionId: owned.sessionId, text: failed ? [owned.text, failureText].filter(Boolean).join('\n\n') : owned.text || '本轮结束，等待后续进展。', outputs: owned.outputs, sentAttachments: [], resultSent: false, config: owned.config, failed, summary, card: cardReference(owned.card) }
+    const emptyResult = follow ? '本轮已结束。' : '本轮结束，等待后续进展。'
+    const result: RetainedResult = { taskCompleted: owned.taskCompleted === true, originRequestId: owned.originRequestId, turn: owned.turn, requestId: owned.requestId, messageId: owned.messageId, chatId: owned.chatId, openId: owned.openId, sessionId: owned.sessionId, text: failed ? [owned.text, failureText].filter(Boolean).join('\n\n') : owned.text || emptyResult, outputs: owned.outputs, sentAttachments: [], resultSent: false, config: owned.config, failed, ...(follow && { singleTurn: true }), summary, card: cardReference(owned.card) }
     result.displayPathVersion = 1
     const { replyFooterTemplate } = liveConfig()
     result.footerText = ''
@@ -1412,12 +1608,13 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         durationMs: startedAt === undefined ? undefined : completedAt - startedAt,
       })
     }
-    if (stopped || !connection || owned.muted || owned.generation !== (generations.get(owned.sessionId) ?? 0)) return
+    const isMuted = () => follow ? !canDeliverFollow(follow) : owned.muted === true || owned.generation !== (generations.get(owned.sessionId) ?? 0)
+    if (stopped || !connection || isMuted()) return
     // Keep the runtime card object for serialization with outstanding transport work.
     if (owned.card) result.card = owned.card
-    const isCurrentTurn = () => activeOrigins.get(owned.sessionId)?.latestTurn === owned.turn
+    const isCurrentTurn = () => follow !== undefined || activeOrigins.get(owned.sessionId)?.latestTurn === owned.turn
     Object.defineProperty(result, 'isCurrentTurn', { value: isCurrentTurn, enumerable: false })
-    Object.defineProperty(result, 'isMuted', { value: () => owned.muted === true || owned.generation !== (generations.get(owned.sessionId) ?? 0), enumerable: false })
+    Object.defineProperty(result, 'isMuted', { value: isMuted, enumerable: false })
     Object.defineProperty(result, 'cardTask', { value: owned.cardTask?.then(() => { if (owned.card) result.card = owned.card }), enumerable: false })
     // Do not persist app credentials with results.
     result.config = { ackEmoji: owned.config.ackEmoji, reactionEmoji: owned.config.reactionEmoji, doneEmoji: owned.config.doneEmoji, enableFeishuCard: owned.config.enableFeishuCard }
@@ -1461,9 +1658,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     } finally {
       if (record.summary && !record.isMuted?.()) {
         await record.cardTask
-        record.summary.status = record.delivered ? (record.failed ? '处理未完成' : record.taskCompleted ? '已完成' : '本轮已回复') : '结果待重发'
+        if (!record.delivered) record.summary.status = '结果待重发'
+        else if (record.singleTurn && !record.failed) record.summary.status = '本轮跟进结束'
+        else if (record.summary.status !== '已停止') record.summary.status = record.failed ? '处理未完成' : record.taskCompleted ? '已完成' : '本轮已回复'
         if (record.isCurrentTurn && !record.isCurrentTurn()) { await saveState(); return }
-        if (record.delivered && !record.failed && !record.taskCompleted) {
+        if (record.delivered && !record.failed && !record.taskCompleted && !record.singleTurn) {
           if (record.card) record.card.finalizing = false
           await pushCard(record.card, record.summary)
         } else await finishCard(record.card, record.summary, record.summary.status)
@@ -1676,7 +1875,11 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   function bindSession(chat: ChatBinding, session?: { id: string; title?: string }) {
-    if (chat.sessionId !== session?.id) bindingRevisions.set(chat, Symbol())
+    if (chat.sessionId !== session?.id) {
+      bindingRevisions.set(chat, Symbol())
+      const follow = follows.get(chat)
+      if (follow) closeFollow(follow)
+    }
     chat.sessionId = session?.id
     chat.sessionTitle = session?.title
   }

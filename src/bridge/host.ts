@@ -46,7 +46,13 @@ interface WorkspaceListItem {
 export interface Agent {
   id?: string
   status?: string
-  session?: { id?: string; cwd?: string; header?: { origin?: string; title?: string } }
+  session?: {
+    id?: string
+    cwd?: string
+    header?: { origin?: string; title?: string }
+    seq?: number
+    snapshotEvents?(fromSeq: number, toSeqExclusive: number): readonly unknown[]
+  }
   model?: { current(): ModelSelection | undefined; select(selection: ModelSelection): void }
   send?(message: SteeringMessage, target: 'next-step', wakeup: false): void
   inbox?: { remove(messageId: string): boolean }

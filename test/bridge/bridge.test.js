@@ -3944,3 +3944,132 @@ test('/ps removes an unclaimed supplement when the live turn is aborted', async 
   assert.equal(pending.size, 0);
   assert.deepEqual(f.prompts, []);
 });
+
+function attachFollowSession(f) {
+  f.agent.status = 'running';
+  f.agent.session.seq = 1;
+  f.agent.session.snapshotEvents = () => [{ type: 'turn/start', seq: 0, data: { turn: 1 } }];
+  f.services.agents.turnBoundaryOf = () => ({ lastTurn: 1, openTurnStartSeq: 0 });
+  f.emit('turn/start', { turn: 1 });
+  return (type, data) => f.bridge.onEvent(f.agent.session, { type, seq: f.agent.session.seq++, data });
+}
+
+for (const action of ['stop', 'reconnect']) {
+  test(`${action} invalidates an active follow and its pending card updates`, async t => {
+    const f = await setup(t, {
+      config: { appId: 'app', appSecret: 'initial', enableFeishuCard: true },
+      makeExtras: ({ connection, ...extras }) => ({ ...extras, connectFeishu: async () => connection }),
+    });
+    const emit = attachFollowSession(f);
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+    await f.bridge.receive(message('active-follow', '/follow', { chatType: 'p2p' }));
+    await f.bridge.idle();
+    assert.equal(f.replies('active-follow', 'interactive').length, 1);
+    emit('assistant/message', { turn: 1, message: { channel: 'commentary', content: [{ type: 'text', text: 'pending update' }] } });
+    if (action === 'stop') await f.bridge.stop();
+    else {
+      f.config.appSecret = 'rotated';
+      await f.bridge.reconfigure();
+    }
+    const count = f.calls.length;
+    t.mock.timers.tick(1500);
+    emit('assistant/message', { turn: 1, message: { channel: 'final', content: [{ type: 'text', text: 'retired follow result' }] } });
+    emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    await f.bridge.idle();
+    assert.equal(f.calls.length, count);
+  });
+}
+
+test('/follow refuses a mixed turn after external steering revokes its Feishu route', async t => {
+  const f = await setup(t);
+  attachFollowSession(f);
+  await f.bridge.receive(message('original'));
+  f.claim(0, 1);
+  f.emit('agent/inbox/spliced', { target: 'next-step', inserted: [{ source: { kind: 'user', rpcId: 'desktop-steering' } }] });
+  await f.bridge.receive(message('mixed-follow', '/follow', { chatType: 'p2p' }));
+  assert.match(f.texts('mixed-follow')[0], /其他入口.*DSH/);
+});
+
+test('a desktop claim blocks progress from inheriting the previous Feishu route before admission', async t => {
+  const f = await setup(t);
+  await f.bridge.receive(message('previous'));
+  f.claim(0, 1);
+  f.answer(1, 'previous result');
+  await f.end(1);
+  f.emit('turn/start', { turn: 2 });
+  const input = { source: { kind: 'user', rpcId: 'desktop-claimed' } };
+  f.bridge.onClaimed(f.agent, input, 2);
+  f.bridge.onStream({ agent: f.agent, frame: { type: 'start', turn: 2 } });
+  f.emit('user/message', input);
+  f.answer(2, 'desktop result');
+  await f.end(2);
+  assert.equal(f.texts('previous').length, 1);
+  assert.doesNotMatch(JSON.stringify(f.calls), /desktop result/);
+});
+
+test('/follow does not create a standing watch for later questions', async t => {
+  const f = await setup(t);
+  const emit = attachFollowSession(f);
+  await f.bridge.receive(message('temporary-follow', '/follow', { chatType: 'p2p' }));
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await f.bridge.idle();
+  assert.match(f.texts('temporary-follow').at(-1), /本轮已结束/);
+  await f.bridge.receive(message('watch-list', '/watching', { chatType: 'p2p' }));
+  assert.deepEqual(f.texts('watch-list'), ['关注的会话：']);
+});
+
+test('stopping the bridge during follow admission suppresses the initial card', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  attachFollowSession(f);
+  const receiving = f.bridge.receive(message('pending-follow', '/follow', { chatType: 'p2p' }));
+  await Promise.all([receiving, f.bridge.stop()]);
+  assert.equal(f.calls.filter(({ kind }) => kind === 'card').length, 0);
+});
+
+test('a failed text follow receipt does not prevent delivery when the turn ends', async t => {
+  const f = await setup(t);
+  const emit = attachFollowSession(f);
+  f.hooks.reply = request => request.data.content.includes('正在跟进') ? { code: 42 } : ok();
+  await f.bridge.receive(message('follow-without-receipt', '/follow', { chatType: 'p2p' }));
+  await f.bridge.idle();
+  emit('step/end', undefined);
+  emit('assistant/message', { turn: 1, message: { content: [
+    { type: 'text', text: '工具调用前的公开进展' },
+    { type: 'text' },
+    { type: 'tool-call', id: 'call' },
+  ] } });
+  emit('assistant/message', { turn: 1, message: { channel: 'final', content: [{ type: 'text', text: '回执失败后的最终结果' }] } });
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await f.bridge.idle();
+  assert.match(f.texts('follow-without-receipt').at(-1), /回执失败后的最终结果/);
+  assert.equal((await f.readState()).outbox[0].delivered, true);
+});
+
+test('a stopped follow closes its progress card with the stop state', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const emit = attachFollowSession(f);
+  await f.bridge.receive(message('stopped-follow', '/follow', { chatType: 'p2p' }));
+  await f.bridge.idle();
+  emit('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } });
+  await f.bridge.idle();
+  const [result] = (await f.readState()).outbox;
+  assert.equal(result.summary.status, '已停止');
+  assert.equal(result.card.closed, true);
+});
+
+test('unbinding a follow drops its throttled progress update before closing the card', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const emit = attachFollowSession(f);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  await f.bridge.receive(message('throttled-follow', '/follow', { chatType: 'p2p' }));
+  await f.bridge.idle();
+  t.mock.timers.tick(0);
+  await f.bridge.idle();
+  emit('assistant/message', { turn: 1, message: { channel: 'commentary', content: [{ type: 'text', text: '等待发送的进展' }] } });
+  await f.bridge.receive(message('unbind-throttled-follow', '/unbind'));
+  await f.bridge.idle();
+  t.mock.timers.tick(1500);
+  await f.bridge.idle();
+  assert.match(JSON.stringify(f.calls), /已结束跟进/);
+  assert.doesNotMatch(JSON.stringify(f.calls), /等待发送的进展/);
+});

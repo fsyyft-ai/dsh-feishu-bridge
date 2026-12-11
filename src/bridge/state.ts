@@ -210,6 +210,7 @@ function retainedResult(value: unknown): RetainedResult {
     sentAttachments: arrayValues(row.sentAttachments).map(requiredString), resultSent: row.resultSent === true,
     displayPathVersion: row.displayPathVersion === 1 ? 1 : undefined,
     delivered: typeof row.delivered === 'boolean' ? row.delivered : undefined, failed: row.failed === true,
+    ...(row.singleTurn === true && { singleTurn: true }),
     config: reactionConfig(record(row.config)), summary: progress(row.summary), card: restoreCard(row.card),
     footerData: footerText === undefined ? normalizeFooterData(row.footerData) : undefined,
     footerText,
