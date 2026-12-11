@@ -11,6 +11,7 @@ import {
   REPLY_FOOTER_VARIABLES,
   isReplyFooterTemplate,
 } from './reply-footer-template.js'
+import { FEISHU_ONLY_REACTION_EMOJI_KEYS, REACTION_EMOJIS } from './reaction-emoji.js'
 
 // DSH loads this entry as a classic script and owns the React singleton.
 (() => {
@@ -22,7 +23,7 @@ import {
   type Disposer = () => void
   type Element = object
   type Child = Element | string | null
-  type Translate = (key: MessageKey) => string
+  type Translate = (key: MessageKey | EmojiMessageKey) => string
 
   interface ReactApi {
     createElement(type: string, props: object | null, ...children: Child[]): Element
@@ -103,10 +104,12 @@ import {
   }
 
   type Draft = { revision?: number; changes: Partial<Settings> & { appSecret?: string } }
-  type StringField = 'appId' | 'allowOpenIds' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji'
+  type StringField = 'appId' | 'allowOpenIds'
+  type EmojiField = 'ackEmoji' | 'reactionEmoji' | 'doneEmoji'
+  type EmojiMessageKey = `emoji_${string}`
   type NumberField = 'progressVisibleLimit' | 'compactTimeoutSeconds'
   type ToggleField = 'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'startupNotification' | 'groupQuestionNotifications'
-  type SelectField = 'domain' | 'progressStyle' | 'logLevel'
+  type SelectField = 'progressStyle' | 'logLevel'
   type ValueEvent = { target: { value: string } }
   type CheckEvent = { target: { checked: boolean } }
   type SubmitEvent = { preventDefault(): void }
@@ -128,6 +131,7 @@ import {
   const sectionStyle = { display: 'grid', gap: '12px', minWidth: 0, margin: 0, padding: '12px', border: '1px solid currentColor', borderRadius: '8px' }
   const gridStyle = { display: 'grid', gap: '12px', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))', margin: 0 }
   const labelStyle = { display: 'grid', gap: '6px', minWidth: 0 }
+  const radioGroupStyle = { display: 'flex', flexWrap: 'wrap', gap: '6px 16px' }
   const inputStyle = { boxSizing: 'border-box', width: '100%', minWidth: 0, font: 'inherit', color: 'inherit', background: 'transparent', border: '1px solid currentColor', borderRadius: '8px', padding: '8px 10px' }
   const buttonStyle = { justifySelf: 'start', font: 'inherit', color: 'inherit', background: 'transparent', border: '1px solid currentColor', borderRadius: '8px', padding: '8px 14px' }
 
@@ -159,17 +163,20 @@ import {
     "appSecret": "App Secret",
     "secretHint": "The secret is never displayed. Leave blank to keep the saved secret.",
     "allowOpenIds": "Allowed open_id values",
-    "allowHint": "Separate values with commas. If empty, the bot replies with your open_id.",
+    "allowHint": "Separate values with spaces, commas, or semicolons. If empty, the bot replies with your open_id when you message it.",
     "domain": "Feishu domain",
     "feishu": "Feishu",
     "lark": "Lark",
     "experience": "Message experience",
     "ackEmoji": "Accepted emoji",
-    "ackHint": "Default: Get. Shown on acceptance and removed when execution starts. Leave blank to disable.",
+    "ackHint": "Default: Get. Shown on acceptance and removed when execution starts.",
     "reactionEmoji": "Processing emoji",
-    "reactionHint": "Default: OnIt. Shown during execution and removed at the end. Leave blank to disable.",
+    "reactionHint": "Default: OnIt. Shown during execution and removed at the end.",
     "doneEmoji": "Delivered emoji",
-    "doneHint": "Default: Done. Added after the final reply and required attachments arrive. Leave blank to disable.",
+    "doneHint": "Default: Done. Added after the final reply and required attachments arrive.",
+    "emojiOff": "Off",
+    "emojiGuide": "View the official emoji list",
+    "emojiOutsideCatalog": "Current or saved key outside this domain's catalog",
     "enableFeishuCard": "Enable Feishu cards",
     "cardHint": "Use cards for menus and messages. Final replies are sent separately from progress.",
     "replyFooterTemplate": "Final reply footer template",
@@ -245,17 +252,20 @@ import {
     "appSecret": "App Secret",
     "secretHint": "密钥不回显；留空保留已保存密钥。",
     "allowOpenIds": "允许发言的 open_id",
-    "allowHint": "多个用逗号分隔。留空时机器人会回复你的 open_id。",
+    "allowHint": "多个 open_id 可用空格、逗号或分号分隔。留空后，给机器人发消息即可收到你的 open_id。",
     "domain": "飞书域名",
     "feishu": "飞书",
     "lark": "Lark",
     "experience": "消息体验",
     "ackEmoji": "已接收表情",
-    "ackHint": "默认 Get，接纳时显示，开始执行后移除；留空关闭。",
+    "ackHint": "默认 Get，接纳时显示，开始执行后移除。",
     "reactionEmoji": "处理中表情",
-    "reactionHint": "默认 OnIt，实际处理时显示，结束时移除；留空关闭。",
+    "reactionHint": "默认 OnIt，实际处理时显示，结束时移除。",
     "doneEmoji": "完成表情",
-    "doneHint": "默认 Done，正式结果与必要附件送达后显示；留空关闭。",
+    "doneHint": "默认 Done，正式结果与必要附件送达后显示。",
+    "emojiOff": "关闭",
+    "emojiGuide": "查看飞书官方表情清单",
+    "emojiOutsideCatalog": "当前或已保存的 Key，此域名的官方清单未收录",
     "enableFeishuCard": "启用飞书卡片",
     "cardHint": "用于菜单与消息卡片。正式答复与进度分开发送。",
     "replyFooterTemplate": "正式答复页脚模板",
@@ -322,7 +332,13 @@ import {
     "verifyOutbound": "确认正式回复及必要附件引用该测试消息并送达；完成表情不能替代收发记录。"
   }
 
-  const messages = { zh, en }
+  const emojiMessage = (key: string): EmojiMessageKey => `emoji_${key}`
+  const emojiKeys: readonly string[] = REACTION_EMOJIS.map(([key]) => key)
+  const larkEmojiKeys = emojiKeys.filter(key => !FEISHU_ONLY_REACTION_EMOJI_KEYS.has(key))
+  const messages = {
+    zh: { ...zh, ...Object.fromEntries(REACTION_EMOJIS.map(([key, description]) => [emojiMessage(key), `${key}（${description}）`])) },
+    en: { ...en, ...Object.fromEntries(REACTION_EMOJIS.map(([key, , description]) => [emojiMessage(key), `${key} (${description})`])) },
+  }
 
   const browser = window as typeof window & { __ModuleLoader__: ModuleLoader }
   browser.__ModuleLoader__.load({
@@ -474,6 +490,29 @@ import {
             onChange: (event: ValueEvent) => change(key, event.target.value),
           }, ...options.map(option => h('option', { key: option, value: option }, t(option)))),
           hint ? h('small', null, t(hint)) : null)
+        const selectedDomain = current('domain')
+        const domain = h('fieldset', { style: { ...labelStyle, border: 0, padding: 0, margin: 0 } },
+          h('legend', null, t('domain')),
+          h('div', { style: radioGroupStyle }, ...(['feishu', 'lark'] as const).map(value =>
+            h('label', { key: value }, h('input', {
+              name: 'domain', type: 'radio', value, checked: selectedDomain === value, disabled,
+              onChange: (event: ValueEvent) => change('domain', event.target.value),
+            }), ' ', t(value)))))
+        const availableEmojiKeys = selectedDomain === 'lark' ? larkEmojiKeys : emojiKeys
+        const emoji = (key: EmojiField, hint: MessageKey) => {
+          const value = current(key)
+          const saved = snapshot.value?.[key] ?? defaults[key]
+          const retainedKeys = [...new Set([value, saved])].filter(key => key && !availableEmojiKeys.includes(key))
+          return h('label', { style: labelStyle }, t(key),
+            h('select', {
+              name: key, value, disabled, style: inputStyle,
+              onChange: (event: ValueEvent) => change(key, event.target.value),
+            },
+            h('option', { value: '' }, t('emojiOff')),
+            ...retainedKeys.map(key => h('option', { key, value: key }, `${key}（${t('emojiOutsideCatalog')}）`)),
+            ...availableEmojiKeys.map(key => h('option', { key, value: key }, t(emojiMessage(key))))),
+            h('small', null, t(hint)))
+        }
         const toggle = (key: ToggleField, hint: MessageKey) => h('label', { style: labelStyle },
           h('span', null, h('input', {
             name: key, type: 'checkbox', checked: current(key), disabled,
@@ -488,10 +527,14 @@ import {
         return h('form', { onSubmit: save, noValidate: true, style: formStyle, 'aria-busy': busy },
           h('p', { style: { margin: 0 } }, t('intro')),
           feedback(),
-          section('account', text('appId'), text('appSecret', 'secretHint'), text('allowOpenIds', 'allowHint'),
-            select('domain', ['feishu', 'lark'])),
+          section('account', text('appId'), text('appSecret', 'secretHint'), text('allowOpenIds', 'allowHint'), domain),
           section('experience',
-            h('div', { style: gridStyle }, text('ackEmoji', 'ackHint'), text('reactionEmoji', 'reactionHint'), text('doneEmoji', 'doneHint')),
+            h('div', { style: gridStyle }, emoji('ackEmoji', 'ackHint'), emoji('reactionEmoji', 'reactionHint'), emoji('doneEmoji', 'doneHint')),
+            h('a', {
+              href: 'https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce',
+              target: '_blank', rel: 'noopener noreferrer',
+              style: { color: 'inherit', textDecoration: 'underline', justifySelf: 'start' },
+            }, t('emojiGuide')),
             toggle('enableFeishuCard', 'cardHint'),
             h('label', { style: labelStyle }, t('replyFooterTemplate'), h('textarea', {
               name: 'replyFooterTemplate', rows: 3, disabled, style: inputStyle,

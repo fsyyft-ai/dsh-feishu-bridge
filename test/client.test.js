@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
 import { Config } from '../dist/index.js';
+import { FEISHU_ONLY_REACTION_EMOJI_KEYS, REACTION_EMOJIS } from '../dist/reaction-emoji.js';
 
 const artifact = fileURLToPath(new URL('../dist/client.js', import.meta.url));
 const script = new Script(readFileSync(artifact, 'utf8'), { filename: artifact });
@@ -150,6 +151,12 @@ function node(root, predicate) {
 }
 
 function field(root, name) { return node(root, el => ['input', 'select', 'textarea'].includes(el.type) && el.props.name === name); }
+function domainRadios(root) { return nodes(root, el => el.type === 'input' && el.props.name === 'domain' && el.props.type === 'radio'); }
+function checkedDomain(root) {
+  const checked = domainRadios(root).filter(el => el.props.checked);
+  assert.equal(checked.length, 1);
+  return checked[0].props.value;
+}
 function text(root) {
   if (!root || typeof root !== 'object') return root ?? '';
   return root.children.map(text).join('');
@@ -157,6 +164,11 @@ function text(root) {
 function diagnostics(root) { return nodes(root, el => el.type === 'dd').map(text); }
 function button(root, label) { return node(root, el => el.type === 'button' && text(el) === label); }
 function update(ui, name, target) { field(ui.render(), name).props.onChange({ target }); }
+function chooseDomain(ui, value) {
+  const option = domainRadios(ui.render()).find(el => el.props.value === value);
+  assert.ok(option);
+  option.props.onChange({ target: { value, checked: true } });
+}
 function submit(ui) {
   let prevented = false;
   const result = ui.render().props.onSubmit({ preventDefault() { prevented = true; } });
@@ -214,24 +226,27 @@ test('form defaults, Host overrides and field options are visible with the secre
   const ui = setup();
   const root = ui.render();
   for (const [name, expected] of Object.entries({
-    appId: '', allowOpenIds: '', domain: 'feishu', ackEmoji: 'Get', reactionEmoji: 'OnIt', doneEmoji: 'Done',
+    appId: '', allowOpenIds: '', ackEmoji: 'Get', reactionEmoji: 'OnIt', doneEmoji: 'Done',
     progressStyle: 'card', progressVisibleLimit: 10, compactTimeoutSeconds: 300,
   })) assert.equal(field(root, name).props.value, expected, name);
   for (const [name, expected] of Object.entries({ enableFeishuCard: true, groupReplyAll: true, injectSender: false })) {
     assert.equal(field(root, name).props.checked, expected, name);
   }
-  assert.deepEqual(field(root, 'domain').children.map(el => el.props.value), ['feishu', 'lark']);
+  assert.deepEqual(domainRadios(root).map(el => el.props.value), ['feishu', 'lark']);
+  assert.deepEqual(nodes(root, el => el.type === 'select' && el.props.name === 'domain'), []);
+  assert.equal(checkedDomain(root), 'feishu');
   assert.deepEqual(field(root, 'progressStyle').children.map(el => el.props.value), ['card', 'none']);
   assert.deepEqual(diagnostics(root), Array(4).fill(ui.translate('unverified')));
   assert.equal(root.props.noValidate, true);
   assert.ok(text(root).includes(ui.translate('replyToTrigger')));
   assert.ok(text(root).includes(ui.translate('outputScope')));
   ui.form.publish({ status: 'ready', writable: true, revision: 2, value: {
-    appId: 'Host app', appSecret: 'never-render-this-secret', injectSender: true, enableFeishuCard: false,
+    appId: 'Host app', appSecret: 'never-render-this-secret', domain: 'lark', injectSender: true, enableFeishuCard: false,
     compactTimeoutSeconds: 0, ackEmoji: '', allowOpenIds: null,
   } });
   const updated = ui.render();
   assert.equal(field(updated, 'appId').props.value, 'Host app');
+  assert.equal(checkedDomain(updated), 'lark');
   assert.equal(field(updated, 'appId').props.autoComplete, 'off');
   assert.equal(field(updated, 'appSecret').props.type, 'password');
   assert.equal(field(updated, 'appSecret').props.autoComplete, 'new-password');
@@ -242,6 +257,71 @@ test('form defaults, Host overrides and field options are visible with the secre
   assert.equal(field(updated, 'ackEmoji').props.value, '');
   assert.equal(field(updated, 'allowOpenIds').props.value, '');
   assert.doesNotMatch(JSON.stringify(updated), /never-render-this-secret/);
+});
+
+test('renders each localized official reaction Key and saves only keys or the empty off value', async () => {
+  const ui = setup({ locale: 'zh' });
+  const fields = ['ackEmoji', 'reactionEmoji', 'doneEmoji'];
+  const root = ui.render();
+  const emojiGuide = node(root, el => el.type === 'a' && text(el) === '查看飞书官方表情清单');
+  assert.equal(emojiGuide.props.href, 'https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce');
+  assert.equal(emojiGuide.props.target, '_blank');
+  const experience = node(root, el => el.type === 'fieldset' && el.children.some(child => child === emojiGuide));
+  assert.ok(fields.every(name => field(experience, name).type === 'select'));
+  const keys = REACTION_EMOJIS.map(([key]) => key);
+  assert.equal(new Set(keys).size, 182);
+  assert.equal(FEISHU_ONLY_REACTION_EMOJI_KEYS.size, 17);
+  for (const name of fields) {
+    const control = field(root, name);
+    assert.equal(control.type, 'select');
+    assert.equal(text(control.children[0]), '关闭');
+    assert.equal(control.children[0].props.value, '');
+    assert.deepEqual(control.children.slice(-keys.length).map(el => el.props.value), keys);
+    for (const [key, chinese] of REACTION_EMOJIS) {
+      const option = control.children.find(el => el.props.value === key);
+      assert.equal(text(option), `${key}（${chinese}）`);
+    }
+  }
+  ui.locale('en');
+  const [key, , english] = REACTION_EMOJIS.find(([value]) => value === 'Get');
+  const options = field(ui.render(), 'ackEmoji').children;
+  assert.equal(text(options.find(el => el.props.value === key)), `${key} (${english})`);
+  assert.ok(options.some(el => el.props.value === 'THUMBSUP'));
+  assert.ok(field(ui.render(), 'doneEmoji').children.some(el => el.props.value === 'DONE'));
+
+  update(ui, 'ackEmoji', { value: 'THUMBSUP' });
+  update(ui, 'reactionEmoji', { value: '' });
+  update(ui, 'doneEmoji', { value: 'DONE' });
+  await submit(ui);
+  assert.deepEqual(ui.form.calls, [{ revision: 1, ops: [
+    { op: 'set', path: ['ackEmoji'], value: 'THUMBSUP' },
+    { op: 'set', path: ['reactionEmoji'], value: '' },
+    { op: 'set', path: ['doneEmoji'], value: 'DONE' },
+  ] }]);
+});
+
+test('filters the Lark emoji catalog and preserves saved or unsaved keys outside it', async () => {
+  const ui = setup({ form: createForm({ status: 'ready', writable: true, revision: 3, value: { ackEmoji: 'LegacyKey' } }) });
+  const [feishuOnly] = FEISHU_ONLY_REACTION_EMOJI_KEYS;
+  const root = ui.render();
+  assert.equal(field(root, 'ackEmoji').props.value, 'LegacyKey');
+  assert.equal(field(root, 'doneEmoji').props.value, 'Done');
+  assert.ok(field(root, 'ackEmoji').children.some(el => el.props.value === feishuOnly));
+  update(ui, 'ackEmoji', { value: feishuOnly });
+  chooseDomain(ui, 'lark');
+  const lark = ui.render();
+  assert.equal(checkedDomain(lark), 'lark');
+  assert.equal(field(lark, 'ackEmoji').props.value, feishuOnly);
+  assert.ok(field(lark, 'ackEmoji').children.some(el => el.props.value === 'LegacyKey'));
+  assert.ok(field(lark, 'ackEmoji').children.some(el => el.props.value === feishuOnly));
+  assert.deepEqual(field(lark, 'reactionEmoji').children.slice(1).map(el => el.props.value),
+    REACTION_EMOJIS.map(([key]) => key).filter(key => !FEISHU_ONLY_REACTION_EMOJI_KEYS.has(key)));
+  update(ui, 'ackEmoji', { value: 'LegacyKey' });
+  await submit(ui);
+  assert.deepEqual(ui.form.calls[0].ops, [
+    { op: 'set', path: ['ackEmoji'], value: 'LegacyKey' },
+    { op: 'set', path: ['domain'], value: 'lark' },
+  ]);
 });
 
 test('Host log level schema defaults legacy configs to INFO and exposes all three levels as volatile values', () => {
@@ -404,16 +484,16 @@ test('a stale draft preserves edits and its revision until reload clears them', 
   let root = assertFeedback(ui, 'conflict');
   assert.equal(field(root, 'appId').props.value, 'my draft');
   assert.equal(field(root, 'appSecret').props.value, 'my stored draft secret');
-  update(ui, 'domain', { value: 'lark' });
+  chooseDomain(ui, 'lark');
   await submit(ui);
   root = assertFeedback(ui, 'conflict');
-  assert.equal(field(root, 'domain').props.value, 'lark');
+  assert.equal(checkedDomain(root), 'lark');
   assert.deepEqual(ui.form.calls, []);
   button(root, ui.translate('reload')).props.onClick();
   root = assertFeedback(ui, 'reloaded');
   assert.equal(field(root, 'appId').props.value, 'other editor');
   assert.equal(field(root, 'appSecret').props.value, '');
-  assert.equal(field(root, 'domain').props.value, 'feishu');
+  assert.equal(checkedDomain(root), 'feishu');
 });
 
 test('validates both inclusive integer ranges and skips empty saves', async () => {
@@ -454,7 +534,7 @@ test('saves raw credentials before trimmed settings with an optimistic revision 
   update(ui, 'appSecret', { value: ' preserve whitespace ' });
   update(ui, 'appId', { value: ' cli_dev ' });
   update(ui, 'enableFeishuCard', { checked: false });
-  update(ui, 'domain', { value: 'lark' });
+  chooseDomain(ui, 'lark');
   update(ui, 'progressStyle', { value: 'none' });
   update(ui, 'progressVisibleLimit', { value: '25' });
   const first = submit(ui);
