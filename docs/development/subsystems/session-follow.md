@@ -32,7 +32,9 @@ SPDX-License-Identifier: MIT
 
 要给运行中的目标轮次补充文字，使用 [`/ps`](session-supplement.md)。进度与结果仍沿用原 `/follow` 消息。若该轮已结束、结果已保留但发送失败，按[结果重发说明](session-result-replay.md)处理。
 
-一个私聊解绑或换绑时，只关闭该聊天的跟进，其他绑定同一会话的私聊可继续跟进桌面轮。若宿主在同一轮认领飞书任务，该会话该轮的所有未结束跟进都会关闭，后续结果回原任务消息。提前关闭时，能够更新的进度卡会标记「已结束跟进」。插件停止或替换飞书连接会清除活动跟进，当前权限失效时也会阻止后续投递。
+一个私聊解绑或换绑时，只关闭该聊天的跟进，其他绑定同一会话的私聊可继续跟进桌面轮。若宿主在同一轮认领飞书任务，该会话该轮的所有未结束跟进都会关闭，后续结果回原任务消息。这两种情况下，能够更新的进度卡会标记「已结束跟进」。插件停止或替换飞书连接会清除活动跟进。
+
+桥接读取到撤权后的配置时，立即作废该操作者的跟进，停止发送旧卡更新，并移除该跟进已经排队但尚未送达的结果。撤权时已交给飞书传输的请求可能随后送达，飞书已收到的内容无法收回。即使同一轮尚未结束，恢复授权后也需要重新发 `/follow` 才能接收进度和最终结果。新命令使用通常的本轮历史回看规则。
 
 ### 桌面轮的跟进时序
 
@@ -62,10 +64,11 @@ sequenceDiagram
 
 | 源码与函数 | 核对内容 |
 | --- | --- |
-| [`receiveMessage()`](../../../src/bridge.ts#L616)、[`currentStopTarget()`](../../../src/bridge.ts#L799)和[`followTurn()`](../../../src/bridge.ts#L879) | 绑定、宿主轮次边界、已有飞书投递路径与同轮去重。历史回看限定在当前轮及最近 200 个事件序号的范围内。 |
-| [`openFollow()`](../../../src/bridge.ts#L929)、[`foldFollowProgress()`](../../../src/bridge.ts#L957)和[`observeFollow()`](../../../src/bridge.ts#L1007) | 卡片或文字回执、公开进度归并、事件序号过滤和目标轮结束。 |
-| [`finishOwned()`](../../../src/bridge.ts#L1718)、[`deliverResult()`](../../../src/bridge.ts#L1776)和[`sendResult()`](../../../src/bridge.ts#L1813) | 按原 `/follow` 消息回复结果，处理卡片收尾和投递失败。 |
-| [`canDeliverFollow()`](../../../src/bridge.ts#L855)、[`closeFollow()`](../../../src/bridge.ts#L862)、[`claimOrigin()`](../../../src/bridge.ts#L1411)和[`bindSession()`](../../../src/bridge.ts#L2035) | 投递前复核连接、绑定和权限；换绑、解绑或原飞书任务接管时退出跟进。 |
+| [`receiveMessage()`](../../../src/bridge.ts#L619)、[`currentStopTarget()`](../../../src/bridge.ts#L802)和[`followTurn()`](../../../src/bridge.ts#L903) | 绑定、宿主轮次边界、已有飞书投递路径与同轮去重。历史回看限定在当前轮及最近 200 个事件序号的范围内。 |
+| [`openFollow()`](../../../src/bridge.ts#L953)、[`foldFollowProgress()`](../../../src/bridge.ts#L981)和[`observeFollow()`](../../../src/bridge.ts#L1031) | 卡片或文字回执、公开进度归并、事件序号过滤和目标轮结束。 |
+| [`finishOwned()`](../../../src/bridge.ts#L1742)、[`deliverResult()`](../../../src/bridge.ts#L1800)和[`sendResult()`](../../../src/bridge.ts#L1837) | 按原 `/follow` 消息回复结果，处理卡片收尾和投递失败。 |
+| [`canDeliverFollow()`](../../../src/bridge.ts#L858)、[`closeFollow()`](../../../src/bridge.ts#L886)、[`claimOrigin()`](../../../src/bridge.ts#L1435)和[`bindSession()`](../../../src/bridge.ts#L2059) | 投递前复核连接、绑定和权限。换绑、解绑或原飞书任务接管时退出跟进。 |
+| [`reconfigure()`](../../../src/bridge.ts#L488)和[`revokeFollow()`](../../../src/bridge.ts#L875) | 配置刷新或投递资格检查发现撤权时作废旧跟进，并取消仍待发的进度和结果。 |
 
 ## 如何验证
 
@@ -87,13 +90,11 @@ sequenceDiagram
 | `FOLLOW-12` | 跟进已建立后，同轮才认领飞书任务。对照上轮飞书结果仍在投递、本轮已认领桌面输入但尚未发布用户消息的情况。 | 同轮飞书任务接管后提前关闭跟进卡，结果只回任务原消息。已认领的桌面新轮可以单独跟进，上一轮飞书结果仍回复上一轮原消息。 | [`a Feishu prompt claimed after another chat started following takes over its own turn`](../../../test/bridge/follow-command.test.js#L817)、[`/follow can attach after the desktop input is claimed but before its user message is published`](../../../test/bridge/follow-command.test.js#L317) | 待补充跨入口认领与用户事件之间的时序控制和取证。 |
 | `FOLLOW-13` | 原飞书轮已混入外部补充输入，再从私聊发送 `/follow`。 | 命令提示到 DSH 查看该轮。此命令不建立跟进，混入后的结果不发到该命令下。 | [`/follow refuses a mixed turn after external steering revokes its Feishu route`](../../../test/bridge/bridge.test.js#L4247)、[`[FOLLOW-13] a mixed turn never delivers to the rejected follow or revoked task`](../../../test/bridge/follow-command.test.js#L1049) | 待补充由人在 DSH 增加外部输入，再从飞书取证的步骤。 |
 | `FOLLOW-14` | 已跟进桌面轮并发送 `/stop`，宿主先接受，随后报告目标轮被用户中止。另测宿主报告其他失败。 | 接受取消时跟进仍等待，目标轮中止后原 `/follow` 收到一次停止结果，已有卡收为「已停止」。其他失败时正文提示「处理未完成」，原卡显示「处理失败」。 | [`/follow delivers the stopped turn outcome after the host confirms the turn ended`](../../../test/bridge/follow-command.test.js#L366)、[`a stopped follow closes its progress card with the stop state`](../../../test/bridge/bridge.test.js#L4312)、[`[FOLLOW-14] a non-user failure delivers once and marks the original follow card incomplete`](../../../test/bridge/follow-command.test.js#L1068) | 待补充桌面跟进的停止与失败结果步骤。停止命令本身见[停止与排队矩阵](session-stop-and-queue.md#业务测试矩阵) `STOP-04`。 |
-| `FOLLOW-15` | 已跟进的轮次仍运行，期间停桥或替换飞书连接，或当前操作者失去授权。 | 作废跟进的待发进度和结果，旧订阅不随新连接恢复。 | [`stop invalidates an active follow and its pending card updates`](../../../test/bridge/bridge.test.js#L4222)、[`reconnect invalidates an active follow and its pending card updates`](../../../test/bridge/bridge.test.js#L4222)、[`stopping the bridge during follow admission suppresses the initial card`](../../../test/bridge/bridge.test.js#L4285)、[`an offline /follow never carries a subscription into a later connection`](../../../test/bridge/follow-command.test.js#L876)、[`[FOLLOW-15] revoking access drops queued progress and prevents settlement delivery`](../../../test/bridge/follow-command.test.js#L1084) | 待补充授权变更、桥接停止及连接替换的隔离步骤。 |
+| `FOLLOW-15` | 已跟进的轮次仍运行，期间停桥或替换飞书连接，或当前操作者失去授权。另测同轮恢复授权，以及结果已排队但尚未发送时撤权。 | 作废旧跟进的待发进度和结果。恢复连接或授权后旧卡保持原样，只有重新发起的 `/follow` 可接收后续进度和结算结果。撤权作废的待发结果无法重发。 | [`stop invalidates an active follow and its pending card updates`](../../../test/bridge/bridge.test.js#L4222)、[`reconnect invalidates an active follow and its pending card updates`](../../../test/bridge/bridge.test.js#L4222)、[`stopping the bridge during follow admission suppresses the initial card`](../../../test/bridge/bridge.test.js#L4285)、[`an offline /follow never carries a subscription into a later connection`](../../../test/bridge/follow-command.test.js#L876)、[`[FOLLOW-15] revoking access drops queued progress and prevents settlement delivery`](../../../test/bridge/follow-command.test.js#L1084)、[`[FOLLOW-15] restoring access during the same turn requires a fresh follow`](../../../test/bridge/follow-command.test.js#L1104)、[`[FOLLOW-15] an event or card timer that observes revocation invalidates the follow`](../../../test/bridge/follow-command.test.js#L1144)、[`[FOLLOW-15] revoking access removes a follow result queued for delivery`](../../../test/bridge/follow-command.test.js#L1169)、[`[FOLLOW-15] the running host observes revocation and restoration as separate settings updates`](../../../test/host.test.js#L130) | [FOLLOW-15 同轮撤权与恢复](#follow-15-同轮撤权与恢复)覆盖授权变更。停桥和更换飞书连接的隔离步骤待补充。 |
 | `FOLLOW-16` | 对尚未关注的会话只用 `/follow`，当前轮结束后查询 `/watching`。 | 本轮结果送达原命令，关注列表仍为空。 | [`/follow does not create a standing watch for later questions`](../../../test/bridge/bridge.test.js#L4274) | 待补充桌面轮结束后对照关注列表的步骤。 |
 | `FOLLOW-17` | 本轮已有暂定结果，随后收到无通道但含工具调用的公开说明，之后无新的最终正文便正常结束。 | 公开说明进入进度，工具调用参数不展示。原命令收到「本轮已结束」，不把工具调用前的暂定结果当作最终正文。 | [`/follow treats an unchannelled assistant tool message as progress and clears a stale answer`](../../../test/bridge/follow-command.test.js#L857) | 待补充稳定形成暂定结果与工具调用顺序、并核对结束正文的宿主场景。 |
 
 补充指令与重发分别见[补充指令矩阵](session-supplement.md#业务测试矩阵) `SUPPLEMENT-03` 和[结果重发矩阵](session-result-replay.md#业务测试矩阵) `REPLAY-11`。
-
-`FOLLOW-15` 的撤权用例保持撤权直至本轮结束。[投递资格](../../../src/bridge.ts#L855)每次读取当时的白名单。同轮恢复授权时，原跟进应继续还是须重新发起 `/follow`，待确认后补断言。
 
 ### 自动化断言
 
@@ -123,6 +124,17 @@ sequenceDiagram
 2. 从私聊发普通消息，请求执行已确认可用、无文件副作用的有限时等待，再回复本轮标记。实际看到 DSH 认领且轮次仍运行时，在同一私聊发 `/follow`。预期该命令收到「当前轮已在飞书同步。」在 DSH 核对原轮继续运行且无来自 `/follow` 的新输入。正常结算后核对结果只引用原任务，`/follow` 下只有命令提示。若发命令前原轮已结束，待会话空闲后换新标记重试。
 3. 若获授权测试群已绑定同一隔离会话，从群里按提及规则发起上述等待轮。确认 DSH 已认领群消息后，从私聊发 `/follow`。预期私聊收到「当前轮由另一飞书聊天发起，请在原聊天中查看进度。」结算时结果只引用群内原消息，DSH 无第二条输入。如群原先绑定别处且可恢复，可参考[导航恢复步骤](session-navigation.md#场景-②切换改名解绑与恢复)临时绑定并在结算后恢复。未具备同一会话的两条授权路径时，单独记录跨聊天步骤缺少的条件。
 4. 以 DSH 认领原任务为 `00:00`，记录 `/follow` 的提示、匹配的 `turn/end` 和最终回复的相对时间。结算后用 `/status` 确认会话空闲、排队为 `0`。
+
+### FOLLOW-15 同轮撤权与恢复
+
+按[真实飞书联调共用指南](../feishu-integration-testing.md)使用隔离 profile、已绑定测试会话的飞书私聊和进度卡模式。由能修改该 profile 的操作者在 DSH 配置页保存授权变更，保留原有白名单以便恢复。准备能持续到恢复授权之后、可在每个阶段产生不同合成标记的桌面轮。
+
+1. 在 DSH 启动桌面轮，在飞书发 `/follow`。确认收到第一张卡并看到一条公开进展，再记录卡片当前内容。
+2. 在 DSH 配置页的「允许发言的 `open_id`」删除该测试操作者并保存。确认桌面轮继续运行，产生一条新公开进展，旧卡保持原样。
+3. 在同一轮内重新加入测试操作者并保存。在发新命令前，从 DSH 核对本轮又产生一条新的公开进展，飞书旧卡仍保持原样。
+4. 在飞书重新发 `/follow`，观察新命令收到独立卡片及随后的公开进展。让 DSH 结束原轮，核对同一轮只向新 `/follow` 回复最终结果一次，旧卡保持原样，两条 `/follow` 均未给 DSH 增加输入。若恢复授权前原轮已结束，用新标记重试。
+
+该授权变更路径尚未在真实 DSH 和飞书中验证。
 
 ### 真实联调记录
 

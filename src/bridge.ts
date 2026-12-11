@@ -486,6 +486,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   function reconfigure() {
+    // Capture revocation before the queued reconnect can observe a later settings update.
+    if (!stopped && follows.size) revokeUnauthorizedFollows(liveConfig().allowOpenIds)
     configuring = configuring.catch(() => {}).then(reconnect)
     return configuring
   }
@@ -493,6 +495,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   async function reconnect() {
     if (stopped) return
     const current = liveConfig()
+    revokeUnauthorizedFollows(current.allowOpenIds)
     const next = credentialKey(current)
     if (extras.connection || (connection && next === connectedKey)) {
       approvals.invalidate(route => !route.eligible())
@@ -854,9 +857,31 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   function canDeliverFollow(follow: TurnFollow) {
     const { item, binding, bindingRevision } = follow
-    return !stopped && connection === follow.connection && !item.muted
-      && chats.get(item.chatId) === binding && binding.sessionId === item.sessionId
-      && bindingRevisions.get(binding) === bindingRevision && splitIds(liveConfig().allowOpenIds).includes(item.openId)
+    if (stopped || connection !== follow.connection || item.muted || chats.get(item.chatId) !== binding
+      || binding.sessionId !== item.sessionId || bindingRevisions.get(binding) !== bindingRevision) return false
+    if (splitIds(liveConfig().allowOpenIds).includes(item.openId)) return true
+    revokeFollow(follow)
+    return false
+  }
+
+  function revokeUnauthorizedFollows(allowOpenIds: string) {
+    if (!follows.size) return
+    const allowed = splitIds(allowOpenIds)
+    for (const follow of follows.values()) {
+      if (!allowed.includes(follow.item.openId)) revokeFollow(follow)
+    }
+  }
+
+  function revokeFollow(follow: TurnFollow) {
+    const { binding, item } = follow
+    if (follows.get(binding) === follow) follows.delete(binding)
+    item.muted = true
+    if (item.card?.timer) { clearTimeout(item.card.timer); item.card.timer = undefined }
+    const result = outbox.get(item.requestId)
+    if (result && !result.delivered) {
+      outbox.delete(item.requestId)
+      background(saveState())
+    }
   }
 
   function closeFollow(follow: TurnFollow) {
@@ -1009,7 +1034,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (seq === undefined) return
     for (const follow of follows.values()) {
       const { item, binding, target } = follow
-      if (target.session !== session || item.finished || seq <= follow.throughSeq || !canDeliverFollow(follow)) continue
+      if (target.session !== session || !canDeliverFollow(follow) || item.finished || seq <= follow.throughSeq) continue
       follow.throughSeq = seq
       const data = record(event.data)
       if (event.type === 'turn/end' && data?.turn === item.turn) {
@@ -2258,16 +2283,21 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
   }
 
+  function isModelBindingCurrent(chatId: string, binding: ChatBinding, sessionId: string, revision: symbol | undefined) {
+    return chats.get(chatId) === binding && binding.sessionId === sessionId && bindingRevisions.get(binding) === revision
+  }
+
   async function switchModelByText(event: MenuTrigger, arg: string) {
     if (!arg) return '用法：/model <模型名称或序号>。发送 /models 查看可用模型。'
     const binding = ensureChat(event.chatId)
     const sessionId = binding.sessionId
     if (!sessionId) return '当前聊天未绑定会话，请先选择会话。'
     const generation = navigation.generation
+    const revision = bindingRevisions.get(binding)
     let target: ModelItem | undefined
     if (/^\d+$/.test(arg)) {
       const recent = recentModelLists.get(binding)
-      if (!recent || recent.generation !== generation || recent.bindingRevision !== bindingRevisions.get(binding)) {
+      if (!recent || recent.generation !== generation || recent.bindingRevision !== revision) {
         return '请先发送 /models 查看当前会话的模型序号。'
       }
       target = recent.items[Number(arg) - 1]
@@ -2292,6 +2322,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
     const result = await selectSessionModel(sessionId, target, config => {
       if (generation !== navigation.generation || !splitIds(config.allowOpenIds).includes(event.openId)) return '当前无权操作，请重试。'
+      if (!isModelBindingCurrent(event.chatId, binding, sessionId, revision)) return '当前绑定的会话已变更，请重新发送 /model。'
     })
     if (typeof result === 'string') return result
     return result.alreadyCurrent ? `当前已使用 ${target.title}。` : `已切换到 ${target.title}。`
@@ -2331,7 +2362,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const { sessionId, bindingRevision } = menu.model
     if (!liveConfig().enableFeishuCard) return modelError('请启用飞书卡片后，再发送 /models。')
     const binding = ensureChat(menu.chatId)
-    if (bindingRevisions.get(binding) !== bindingRevision) return modelError(stale)
+    if (!isModelBindingCurrent(menu.chatId, binding, sessionId, bindingRevision)) return modelError(stale)
     const target = menu.items.find(item => item.id === event.option)
     if (!target || sameModel(target.selection, menu.model.current)) return modelError('操作不可用。')
     if (menu.model.selected && menu.model.selected !== target) return modelError('模型已选择，请重新发送 /models。')
@@ -2340,6 +2371,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (!menu.model.selected) {
       const result = await selectSessionModel(sessionId, target, config => {
         if (!config.enableFeishuCard || navigation.validate(event, new Set(splitIds(config.allowOpenIds))) !== menu) return '菜单已过期或无权操作，请重新发送 /models。'
+        if (!isModelBindingCurrent(menu.chatId, binding, sessionId, bindingRevision)) return stale
       })
       if (typeof result === 'string') return modelError(result)
       menu.model.selected = target

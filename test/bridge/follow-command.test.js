@@ -1101,6 +1101,94 @@ test('[FOLLOW-15] revoking access drops queued progress and prevents settlement 
   assert.equal(f.bridge.diagnostics().retainedResults, 0);
 });
 
+test('[FOLLOW-15] restoring access during the same turn requires a fresh follow', async t => {
+  const f = await setup(t, { cards: true, secondChat: true, config: { allowOpenIds: 'owner,other-owner' } });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  f.start(1);
+  await f.receive('old-follow', '/follow');
+  await f.receive('other-follow', '/follow', 'other-chat', 'p2p', { openId: 'other-owner' });
+  await f.bridge.idle();
+  const oldCard = progressCardId(f, 'old-follow');
+  const otherCard = progressCardId(f, 'other-follow');
+  f.say(1, 'commentary', '撤权前排队的进展');
+  const oldUpdates = progressUpdates(f, oldCard).length;
+
+  f.config.allowOpenIds = 'other-owner';
+  const revoked = f.bridge.reconfigure();
+  f.config.allowOpenIds = 'owner,other-owner';
+  await Promise.all([revoked, f.bridge.reconfigure()]);
+  f.say(1, 'commentary', '恢复授权后尚未重新跟进的进展');
+  t.mock.timers.tick(1500);
+  await f.bridge.idle();
+  assert.equal(progressUpdates(f, oldCard).length, oldUpdates);
+  assert.match(JSON.stringify(progressUpdates(f, otherCard)), /恢复授权后尚未重新跟进的进展/);
+
+  await f.receive('new-follow', '/follow');
+  await f.bridge.idle();
+  const newCard = progressCardId(f, 'new-follow');
+  assert.notEqual(newCard, oldCard);
+  f.say(1, 'commentary', '重新跟进后的进展');
+  t.mock.timers.tick(1500);
+  await f.bridge.idle();
+  assert.match(JSON.stringify(progressUpdates(f, newCard)), /重新跟进后的进展/);
+  f.say(1, 'final', '重新跟进后本轮的结果');
+  f.end(1);
+  await f.bridge.idle();
+  assert.equal(progressUpdates(f, oldCard).length, oldUpdates);
+  assert.equal(f.replies('old-follow').length, 1);
+  assert.equal(f.replies('new-follow', '重新跟进后本轮的结果').length, 1);
+  assert.equal(f.replies('other-follow', '重新跟进后本轮的结果').length, 1);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[FOLLOW-15] an event or card timer that observes revocation invalidates the follow', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  for (const source of ['event', 'timer']) {
+    const f = await setup(t, { cards: true });
+    f.start(1);
+    await f.receive('follow', '/follow');
+    await f.bridge.idle();
+    const cardId = progressCardId(f, 'follow');
+    f.say(1, 'commentary', '授权撤销前尚未发送的进展');
+    const updateCount = progressUpdates(f, cardId).length;
+    f.config.allowOpenIds = 'another-owner';
+    if (source === 'event') f.say(1, 'commentary', '撤权时宿主发布的进展');
+    else t.mock.timers.tick(1500);
+    f.config.allowOpenIds = 'owner';
+    f.say(1, 'commentary', '恢复授权后旧卡不可见的进展');
+    t.mock.timers.tick(1500);
+    f.say(1, 'final', '恢复授权后旧命令不可见的结果');
+    f.end(1);
+    await f.bridge.idle();
+    assert.equal(progressUpdates(f, cardId).length, updateCount, source);
+    assert.equal(f.replies('follow').length, 1, source);
+    assert.equal(f.bridge.diagnostics().retainedResults, 0, source);
+  }
+});
+
+test('[FOLLOW-15] revoking access removes a follow result queued for delivery', async t => {
+  const f = await setup(t, { cards: true });
+  f.start(1);
+  await f.receive('follow', '/follow');
+  await f.bridge.idle();
+  const cardId = progressCardId(f, 'follow');
+  const updateCount = progressUpdates(f, cardId).length;
+  f.say(1, 'final', '已结算但未开始发送的跟进结果');
+  f.end(1);
+  assert.equal(f.bridge.diagnostics().retainedResults, 1);
+
+  f.config.allowOpenIds = 'another-owner';
+  const revoked = f.bridge.reconfigure();
+  f.config.allowOpenIds = 'owner';
+  await Promise.all([revoked, f.bridge.reconfigure()]);
+  await f.bridge.idle();
+  assert.equal(progressUpdates(f, cardId).length, updateCount);
+  assert.equal(f.replies('follow').length, 1);
+  assert.deepEqual(JSON.parse(await f.readState()).outbox, []);
+  await f.receive('resend', '/resend follow');
+  assert.equal(f.replies('resend', '没有可重发的结果。').length, 1);
+});
+
 function attachSteering(t, f) {
   const pending = new Map();
   const send = t.mock.fn(input => pending.set(input.id, input));

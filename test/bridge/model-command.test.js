@@ -5,7 +5,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import files, { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -27,7 +28,7 @@ const catalog = { groups: [
   { id: 'secondary', name: 'Secondary Provider', models: [{ id: 'seventh', name: 'Seventh Model' }] },
 ] };
 
-async function setup(t, { bound = true, cards = true, models = catalog, initial = currentModel, savedTitle, listedSessions = true, openId = 'owner' } = {}) {
+async function setup(t, { bound = true, cards = true, models = catalog, initial = currentModel, savedTitle, listedSessions = true, openId = 'owner', start = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-bridge-model-'));
   const statePath = join(dir, 'state.json');
   const replies = [];
@@ -115,9 +116,10 @@ async function setup(t, { bound = true, cards = true, models = catalog, initial 
     assert.deepEqual(profileSelections, [], 'model commands never change the profile default');
     assert.deepEqual(prompts, [], 'model commands never become session prompts');
   });
-  await bridge.start();
+  if (start) await bridge.start();
   return {
     agent, bridge, config, hooks, host, services, patches, replies, selections, validations, providerLookups, privateCards,
+    statePath,
     readState: async () => JSON.parse(await readFile(statePath, 'utf8')),
     receive: (messageId, text = '/models', chatId = 'chat') => bridge.receive({
       messageId, chatId, chatType: 'p2p', openId, senderType: 'user', messageType: 'text', content: { text },
@@ -1166,3 +1168,56 @@ test('[MODEL-01] help and command open the same choices under their respective m
   await f.bridge.idle();
   assert.deepEqual(f.patches.map(patch => patch.messageId), [help.messageId]);
 });
+
+for (const entry of ['text', 'card']) {
+  test(`[MODEL-15] ${entry} selection is rejected when a pending state restore replaces its binding`, { timeout: 5_000 }, async t => {
+    const f = await setup(t, { start: false });
+    const read = files.readFile;
+    const reading = Promise.withResolvers();
+    const restoreState = Promise.withResolvers();
+    const validating = Promise.withResolvers();
+    const releaseValidation = Promise.withResolvers();
+    const replacement = JSON.stringify({ chats: {
+      chat: { workspaceId: 'workspace', sessionId: entry === 'text' ? 'new-binding' : sessionId },
+    } });
+    let stateReads = 0;
+    const mockRead = t.mock.method(files, 'readFile', (path, ...args) => {
+      if (path === f.statePath && ++stateReads === 1) {
+        reading.resolve();
+        return restoreState.promise;
+      }
+      return read(path, ...args);
+    });
+    syncBuiltinESMExports();
+    const slowStart = f.bridge.start();
+    try {
+      await reading.promise;
+      await f.bridge.start();
+      const picker = entry === 'card' ? await openModel(f) : undefined;
+      f.hooks.validate = () => { validating.resolve(); return releaseValidation.promise; };
+      const request = picker
+        ? f.click(picker.messageId, actions(picker.content, 'model-select')[1])
+        : f.receive('stale-selection', '/model Second Model');
+      await validating.promise;
+      restoreState.resolve(replacement);
+      await slowStart;
+      releaseValidation.resolve();
+      await request;
+      await f.bridge.idle();
+
+      const messageId = picker?.messageId ?? 'stale-selection';
+      const command = picker ? '/models' : '/model';
+      assert.deepEqual(f.texts(messageId), [`当前绑定的会话已变更，请重新发送 ${command}。`]);
+      assert.deepEqual(f.validations, [secondModel]);
+      assert.deepEqual(f.selections, []);
+      assert.deepEqual(f.agent.model.current(), currentModel);
+      assert.deepEqual(f.patches, []);
+    } finally {
+      restoreState.resolve(replacement);
+      releaseValidation.resolve();
+      mockRead.mock.restore();
+      syncBuiltinESMExports();
+      await slowStart;
+    }
+  });
+}

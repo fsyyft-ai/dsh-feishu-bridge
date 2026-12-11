@@ -172,18 +172,23 @@ export function activateHost(
     }, { global: true }),
   ]
 
+  let startupSettled = false
   const started = refreshSecret().then(() => {
     if (!disposed) return bridge.start()
   }).catch(() => {
     console.error('[feishu-bridge] 启动失败，请查看凭据与连接配置')
+  }).finally(() => {
+    startupSettled = true
   })
 
   disposers.push(
     ctx.on('settings/document-updated', namespace => {
       if (namespace !== name || disposed) return
-      void started.then(() => {
+      void (async () => {
+        // A running bridge must observe revocation before the next settings notification.
+        if (!startupSettled) await started
         if (!disposed) return bridge.reconfigure()
-      }).catch(() => {
+      })().catch(() => {
         console.warn('[feishu-bridge] SETTINGS_RECONFIGURE_FAILED')
       })
     }, { global: true }),
