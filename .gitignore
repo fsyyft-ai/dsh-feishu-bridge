@@ -194,8 +194,9 @@ docs/_build/
 .devcontainer/devcontainer.json
 .devcontainer/docker-compose.yml
 
-# 本地 Agent 入口及临时脚本
+# 本地 Agent 入口、临时脚本和任务工作区
 .claude
 .dsh
 /AGENTS.md
 /.agents/scripts/tmp/
+/.worktrees/

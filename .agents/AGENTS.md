@@ -16,6 +16,8 @@ SPDX-License-Identifier: MIT
 
 ## 开发工作流
 
+开始或接续任务、安排并行开发、交付或清理工作区前，先阅读并执行 [Git worktree 工作流](rules/worktree-workflow.md)。
+
 处理仓库变更、代码评审或分支合并（包括本地合并和 GitHub PR 合并）前，必须阅读并执行[开发与验收规范](../docs/development/README.md)。
 
 ## 目录规则

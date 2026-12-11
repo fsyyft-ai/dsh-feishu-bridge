@@ -77,7 +77,9 @@ fi
 
 ## 在任务分支同步
 
-开发者在获授权的任务分支上核对 `git branch --show-current`、`git status --short` 和 `git rev-parse HEAD`，确认分支正确、工作区和暂存区干净、当前 HEAD 与已记录的 `H` 一致。满足条件后，在任务分支运行 `git merge "$T"`。遇到需要决定业务行为的冲突，先向需求方确认，再完成合并。即使 Git 没有报告冲突，也要追查共用处理逻辑和调用方，检查相邻行为是否仍符合原单。
+开发者在获授权的任务分支上核对 `git branch --show-current`、`git status --short` 和 `git rev-parse HEAD`，确认分支正确、工作区和暂存区干净、当前 HEAD 与已记录的 `H` 一致。
+
+上表判定需要同步时，采用 Agent worktree 流程的任务在第一次用户核对通过后运行 `git merge --no-ff --edit "$T"`，在提交说明中写明基线带来的实际变化。其他流程可运行 `git merge "$T"`。遇到需要决定业务行为的冲突，先向需求方确认，再完成合并。即使 Git 没有报告冲突，也要追查共用处理逻辑和调用方，检查相邻行为是否仍符合原单。
 
 合并完成后，记录任务分支 HEAD 的完整 SHA 为新 `H`，重新确认 `T` 已在新 `H` 中。任务分支上新增的冲突处理和其他实际差异都纳入验收范围。
 
@@ -236,6 +238,8 @@ npm run merge:check -- --pr /path/to/pr-acceptance.json refs/remotes/origin/feat
 
 **本地目标。** 对明确要求生成合并提交的任务，用固定 `H` 和 `T`，并保持父顺序为 `T`、`H`。已确认 `T` 是 `H` 的祖先时，可在有权更新的本地裸仓库或未检出目标分支的仓库中，以 `git commit-tree "${H}^{tree}" -p "$T" -p "$H" -m "$merge_message"` 准备候选提交 `M`。若任务引用和目标引用均在该仓库，用同一笔 `git update-ref --stdin` 事务提交 `verify <任务引用> <H>` 与 `update <目标引用> <M> <T>`。Git 在更新时持锁并校验旧值，任一不符则整笔事务失败，回到预检。仅在目标未被任何工作区检出、且该操作符合仓库既有审批及钩子规则时使用此方式；可用 `git worktree list --porcelain` 核对目标是否已被检出。无法使用带旧值校验的更新或同等有效的互斥机制时，暂停操作。事前读两次 SHA 仍可能遇到检查后的变动。下面给出可在满足条件时执行的本地步骤；`T`、`H` 必须填记录中的已审完整 SHA，不能用执行前重新 `rev-parse` 的结果替代：
 
+执行下例前设置 `merge_title` 和 `merge_body`。标题概括本单实际功能或修复，正文说明行为变化、必要的冲突处理、工作单依据、验证结果与边界。分支引用和记录路径替换为本单实际值。
+
 ```sh
 (
   set -eu
@@ -263,7 +267,8 @@ $worktrees
 EOF
   test "$(git show-ref --verify --hash "$target_ref")" = "$T"
   test "$(git show-ref --verify --hash "$task_ref")" = "$H"
-  M="$(git commit-tree "${H}^{tree}" -p "$T" -p "$H" -m "Merge reviewed ${H} into ${target_ref}")" || exit 1
+  M="$(git commit-tree "${H}^{tree}" -p "$T" -p "$H" \
+    -m "${merge_title:?请填写合入标题}" -m "${merge_body:?请填写合入正文}")" || exit 1
   printf 'verify %s %s\nupdate %s %s %s\n' "$task_ref" "$H" "$target_ref" "$M" "$T" \
     | git update-ref --stdin || exit 1
   printf 'M=%s\nrecord=%s\n' "$M" "$record"
