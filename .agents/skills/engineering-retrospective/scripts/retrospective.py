@@ -17,6 +17,7 @@ import re
 import tempfile
 
 from git_range import _git, history, mechanical
+import lesson_index
 from lesson_stats import check_source, statistics, validate_record
 
 FOLDERS = {'R': 'retrospectives', 'L': 'lessons'}
@@ -304,6 +305,12 @@ def execute(root, common, request, write=False):
     require(not pending or pending == [run], f'请先恢复中断的运行 {pending}')
     require('files' in request, '写入前请填写预览结果、完整草稿和 complete')
     data = prepare(request, info, docs, acceptance)
+    # 在预留编号前拦截无效关联，避免不可恢复的坏草稿占用 pending 运行。
+    # 首次登记前拒绝过期索引，允许调用者在尚未持久化 pending 时独立修复。
+    # 中断后，部分 L 可能已发布，此时只验证分组，最后重新生成派生区。
+    known = lesson_index.groups(docs) if old else lesson_index.index(docs)[0]
+    for key in info['ids'][1:]:
+        lesson_index.summary(docs, key, data[key].decode().replace('\r\n', '\n'), known)
     hashes = {k: digest(v) for k, v in data.items()}
     if old:
         require(old['hashes'] == hashes and old['commits'] == info['commits'], '续跑内容与登记不符')
@@ -329,6 +336,8 @@ def execute(root, common, request, write=False):
     require(history(root, info['branch'], info['start'], info['end']) == info['commits'], '历史已改变')
     for key, expected in hashes.items():
         require(digest(locate(docs, key).read_bytes()) == expected, f'{key} 被并发修改')
+    # 新增 L 时同步派生区。复用旧教训时只校验，不能暗中改写其他任务的索引。
+    lesson_index.index(docs, write=bool(info['newLessons']))
     if info['mode'] == 'incremental':
         state['cursor'] = dict(branch=info['branch'], end=info['end'], run=run)
     state['runs'][run]['status'] = info['status'] = 'done'
@@ -343,24 +352,36 @@ def main():
     统计遇到未完成登记时停止，避免将已发布的部分记录作为完整结果。
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('request', help='请求 JSON 路径，或 stats')
+    parser.add_argument('request', help='请求 JSON 路径，或 stats、query、check、rebuild')
+    filters = ('subsystem', 'keyword', 'stage', 'category', 'path', 'symbol')
+    for name in filters:
+        parser.add_argument('--' + name, action='append', default=[])
     parser.add_argument('--write', action='store_true')
     args = parser.parse_args()
     root = Path.cwd()
     require(Path(git('rev-parse', '--show-toplevel')).resolve() == root, '请从工作树根目录运行')
     common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
-    if args.request == 'stats':
-        require(not args.write, '统计仅支持只读')
-        ledger = common / 'engineering-retrospective.json'
+    terms = [term for name in filters for term in getattr(args, name)]
+    require(not terms or (args.request == 'query' and all(t.strip() for t in terms)), '查询参数仅用于 query 且不能为空')
+    docs = root / 'docs/development'
+    ledger = common / 'engineering-retrospective.json'
+    if args.request in ('stats', 'query', 'check'):
+        require(not args.write, '统计、查询与校验仅支持只读')
         if ledger.exists():
             require(not any(r['status'] == 'pending' for r in load(ledger)['runs'].values()), '存在中断的运行，请先续跑')
-        result = statistics(root / 'docs/development', common / 'acceptance')
+        result = statistics(docs, common / 'acceptance') if args.request == 'stats' else lesson_index.command(docs, args)
     elif args.write:
         import fcntl
         with (common / 'engineering-retrospective.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            result = execute(root, common, load(Path(args.request)), True)
+            if args.request == 'rebuild':
+                require(not ledger.exists() or not any(r['status'] == 'pending' for r in load(ledger)['runs'].values()),
+                        '存在中断的运行，请先续跑')
+                result = lesson_index.command(docs, args)
+            else:
+                result = execute(root, common, load(Path(args.request)), True)
     else:
+        require(args.request != 'rebuild', '重建须显式指定 --write')
         result = execute(root, common, load(Path(args.request)))
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

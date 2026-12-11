@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 会话历史压缩
 
+[相关教训](../LESSONS.md#session-compaction)
+
 ## 职责与边界
 
 飞书用户发送 `/compact`，或点击帮助卡「维护与恢复」页的「压缩」。桥接插件根据发起聊天的会话绑定确定目标，检查目标 Agent 的运行状态，向 DSH 提交斜杠命令并尝试回送结果。DSH 负责实际压缩会话历史。普通消息的提交与当前轮的停止由各自的流程处理。

@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 结果重发
 
+[相关教训](../LESSONS.md#session-result-replay)
+
 ## 职责与边界
 
 会话轮次结束时，桥接先保存待投递结果，再尝试将正文和生成的图片、文件回复到原消息。重发从 `/resend` 或失败提示卡的「重发结果」按钮开始，复用这份保留结果及已有投递回执，不向 DSH 再提交任务。

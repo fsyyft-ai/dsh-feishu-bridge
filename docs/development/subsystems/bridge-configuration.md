@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 桥接配置与运行诊断
 
+[相关教训](../LESSONS.md#bridge-configuration)
+
 ## 职责与边界
 
 从 DSH 安装插件及配置飞书或 Lark 应用开始，到保存账号和消息体验设置、启动或更新长连接，并提供连接与消息诊断。当前 DSH profile 保存设置，DSH 凭据服务保存新密钥，桥接插件读写运行状态与本地日志。启动私聊的发送、去重与页脚见[启动私聊通知](startup-notification.md)。

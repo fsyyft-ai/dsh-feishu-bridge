@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 启动私聊通知
 
+[相关教训](../LESSONS.md#startup-notification)
+
 ## 职责与边界
 
 桥接启动连接后，向配置允许的个人发送一张「DSH · 飞书桥已启动」私聊卡，并记录发送结果，供重启后继续去重。凭据、平台和允许发言名单由[桥接配置与运行诊断](bridge-configuration.md)维护。通知来自启动时机，用户无需进入私聊或发命令。

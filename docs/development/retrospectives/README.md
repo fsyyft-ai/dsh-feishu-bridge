@@ -78,4 +78,4 @@ SPDX-License-Identifier: MIT
 
 - R 的 `type` 是复盘类型的非空字符串。`lessonIds` 是本次有证据支撑、实际用于解释发现或确定预防措施的 L 编号数组。仅供阅读的链接、正文提及和索引不计入。
 - 一份 R 可引用多条 L，同一条 L 可被多份 R 引用。只在 R 的 `lessonIds` 维护关系。按编号定位 `../lessons/<编号>.md`，反向查找引用时汇总各 R 的数组。L 的[事件与分类字段](../lessons/README.md#事件与分类字段)独立维护，不从复盘次数推算事件数。
-- [总索引](../LESSONS.md)仅用于导航。5.5 自动生成时只替换 `BEGIN GENERATED LESSONS` 与 `END GENERATED LESSONS` 注释之间的内容。修改事实或状态时回到对应记录，不在索引维护副本。
+- [总索引](../LESSONS.md)仅用于导航。新增或修改 L 后[重建并校验](../lessons/README.md#更新和校验)，仅替换 `BEGIN GENERATED LESSONS` 与 `END GENERATED LESSONS` 注释之间的内容。修改事实或状态时回到对应记录，不在索引维护副本。

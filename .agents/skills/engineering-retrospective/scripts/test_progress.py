@@ -48,6 +48,12 @@ class Progress(unittest.TestCase):
         for folder in app.FOLDERS.values():
             Path('docs/development',folder).mkdir(parents=True)
         (self.common/'acceptance').mkdir()
+        docs = self.root / 'docs/development'
+        (docs / 'subsystems').mkdir()
+        (docs / 'subsystems/README.md').write_text('## 业务流程索引\n- [模拟](demo.md)\n')
+        (docs / 'subsystems/demo.md').write_text('# 模拟\n')
+        (docs / 'LESSONS.md').write_text('<!-- BEGIN GENERATED LESSONS -->\n<!-- END GENERATED LESSONS -->\n')
+        app.lesson_index.index(docs, write=True)
 
     def call(self, req, write=False):
         """在单用例私有仓库直接调用登记逻辑，锁竞争由命令行测试覆盖。"""
@@ -83,9 +89,36 @@ class Progress(unittest.TestCase):
         for key in ids[1:]:
             lesson = dict(eventIds=['X/E1'], eventEvidence=[dict(**ref,eventId='X/E1')],
                           subsystems=['engineering'], tags=['模拟'], stages=['测试'], level='建议',
-                          decision='待决', implementation='未开始')
+                          decision='待决', implementation='未开始', category='验证')
             Path(files[key]).write_text(record(lesson) + ''.join('\n## '+h+'\n模拟\n' for h in ('适用条件','问题与原因','流程为何漏掉','预防动作','事件依据','处理记录','正式规范')))
         return dict(req, ids=ids, files=files, complete=True, commits=info['commits'])
+
+    def test_index_commands_and_recovery(self):
+        """重建失败保留待续状态，恢复后可只读查询、校验和幂等重建。"""
+        req = self.draft(count=1)
+        original = app.lesson_index.index
+
+        def fail_rebuild(docs, write=False):
+            """仅在新增教训发布后模拟索引重建失败，保留登记前的只读检查。"""
+            if write:
+                raise OSError('read only')
+            return original(docs)
+
+        with patch.object(app.lesson_index, 'index', side_effect=fail_rebuild):
+            with self.assertRaises(OSError):
+                self.call(req, True)
+        self.assertIsNone(app.load(self.ledger)['cursor'])
+        self.call(req, True)
+        initial = self.ledger.read_bytes()
+        for argv, status in [(['check'], 'valid'), (['query','--keyword','模拟'], 'matched'),
+                             (['rebuild','--write'], 'valid')]:
+            with patch('sys.argv', ['retro', *argv]), patch('builtins.print') as output:
+                app.main()
+                self.assertEqual(json.loads(output.call_args.args[0])['status'], status)
+        for argv in [['query','--write'], ['rebuild'], ['query','--keyword',' '], ['check','--path','x']]:
+            with patch('sys.argv', ['retro', *argv]), self.assertRaises(ValueError):
+                app.main()
+        self.assertEqual(initial, self.ledger.read_bytes())
 
     def test_incremental_after_overlapping_runs(self):
         """重叠的专项、区间和回放不能改变增量起点或使旧重试回退进度。"""

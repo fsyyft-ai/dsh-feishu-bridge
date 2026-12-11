@@ -10,9 +10,12 @@ SPDX-License-Identifier: MIT
 {
   "eventIds": ["<稳定事件标识>"],
   "eventEvidence": [{"eventId": "<稳定事件标识>", "file": "<验收文件名>.json", "id": "<证据编号>"}],
+  "category": "<类别>",
   "subsystems": ["<子系统>"],
   "tags": ["<检索词>"],
   "stages": ["<适用阶段>"],
+  "paths": [],
+  "symbols": [],
   "level": "建议",
   "decision": "待决",
   "implementation": "未开始"
@@ -21,7 +24,7 @@ SPDX-License-Identifier: MIT
 
 ## 适用条件
 
-<何时适用，哪些情况排除。>
+<用一小段话说明触发条件和排除项。这段文字直接用作检索摘要。>
 
 ## 问题与原因
 
@@ -45,4 +48,4 @@ SPDX-License-Identifier: MIT
 
 ## 正式规范
 
-<链接到生效条款，未纳入时说明现状。>
+<已采纳并实施且纳入规范时，填写一条指向生效条款的相对 Markdown 链接。否则用纯文本说明现状。>

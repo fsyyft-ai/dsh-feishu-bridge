@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 会话模型切换
 
+[相关教训](../LESSONS.md#session-models)
+
 ## 职责与边界
 
 飞书桥接通过 `/models`、帮助卡「模型」和 `/model` 查阅可用模型或切换当前聊天绑定的 DSH 会话。宿主提供模型目录和调用配置校验，桥接通过该会话的 `Agent.model.select()` 写入会话选择。宿主控制器的全局默认模型保存流程在此路径之外，其他会话各自保有模型选择。多个聊天绑定同一会话时，操作指向同一个 Agent。工作区选择和会话绑定见[工作区与会话导航](session-navigation.md)。

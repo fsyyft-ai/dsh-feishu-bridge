@@ -70,6 +70,8 @@ run_engineering_retrospective .agents/scripts/tmp/request.json
 
 ## 登记与续跑
 
+先按[本地检索](../lessons/README.md#本地检索)查询可能复用的教训，核对正式索引。新增 L 的授权须包含受管索引区域。登记工具在发布新记录后重建并校验索引，成功后才保存完成状态及适用的增量进度。更新已有 L 后按[更新和校验](../lessons/README.md#更新和校验)操作。
+
 1. 将预览的 `ids`、`commits` 原样加入请求。按[复盘模板](_template.md)和[教训模板](../lessons/_template.md)在忽略目录填写草稿，保留各二级标题。将 `run`、`branch`、`start`、`end` 同步到 R，`type` 用前述中文名称。`lessonIds` 包括所有新条目及实质复用的旧条目。
 2. R 的 `evidence` 每项引用[已有验收记录](../baseline-sync.md#本地验收记录与证据入口)的直属文件名与 `evidence.id`。核对 `workOrder.original`、`review` 和证据行的 `T/H/build`。`H` 应在本轮提交列表内，单点复查用该快照。每项需有实际通过或失败结果及非空 `reference`。L 的事件依据可来自之前的工作单。缺证先补证，不能编造。
 3. 逐项确认提交已核查、证据确实支持结论、无遗留占位内容，再加入 `"complete": true` 和 `"files": {"R00001":".agents/scripts/tmp/r.md","L000001":".agents/scripts/tmp/l.md"}`。键使用实际预览编号，值是相对工作树根的草稿路径。没有新教训时只提供 R。工具验证清单、结构和关联，无法代替人工判断正文或外部证据的真实性。
