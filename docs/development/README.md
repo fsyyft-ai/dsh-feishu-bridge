@@ -29,6 +29,32 @@ SPDX-License-Identifier: MIT
 
 回归测试使用可控的模拟事件、SDK 或宿主服务，以及隔离的临时状态。选用与真实事件结构相符的合成数据，并收尾测试启动的定时器或异步任务。验证记录和示例只保留必要的脱敏内容，去除密钥、令牌、真实用户标识和聊天原文。
 
+### 多参数负例验证
+
+测试声称“拒绝非法参数 A”时，要能区分 A 校验失败和其他参数报错。
+
+1. **成功对照**。先用一组合法输入调用同一接口，断言预期的成功结果，证明能走通目标路径。
+2. **唯一变化**。从成功对照出发，只改变目标参数或条件，其余输入和前置状态保持合法且不变。若要验证多个非法条件的报错优先级，另列组合用例，明确预期先报哪个错。
+3. **错误来源**。优先匹配能定位目标条件的稳定错误码、字段或专属异常类型。没有这些标识时，匹配能区分原因的稳定消息片段。仅检查抛错、匹配通用 `Error` 或填写断言失败提示都不够。
+4. **反例**。设想移除 A 的校验或改由 B 报错，原断言应当失败。独立评审按[验证关键断言能发现回归](independent-review.md#验证关键断言能发现回归)在隔离副本中核实，在现有关键断言记录中保留结果。
+
+以 [releaseVersion](../../.github/scripts/npm-version.mjs#L39-L53) 为例。下列反例同时传入非法基础版本并漏传分支发布所需的 `runId`。在 Node.js 的 `assert.throws(fn, '说明')` 中，字符串用作断言失败提示，不匹配异常原因。即使移除基础版本校验，运行编号错误仍可能让测试通过。
+
+```js
+assert.throws(() => releaseVersion('0.0', 'refs/heads/develop'), '0.0')
+```
+
+下面先验证分支发布成功，再只改变基础版本。此时返回成功或抛出运行编号错误都会使负例失败。
+
+```js
+const ref = 'refs/heads/develop'
+const runId = '123456'
+assert.deepEqual(releaseVersion('0.0.1', ref, {}, runId), {
+  version: '0.0.1-pre.r001', tag: 'pre'
+})
+assert.throws(() => releaseVersion('0.0', ref, {}, runId), /Expected a stable base version/)
+```
+
 ## 本仓库的检查命令
 
 在仓库根目录使用[包清单](../../package.json)声明的 Node.js 版本，通过 `npm ci` 安装锁定依赖。Git LFS、本地构建和挂载步骤见[插件开发规则](../../.agents/rules/plugin-development.md#开发与验收)。
