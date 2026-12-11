@@ -1839,9 +1839,21 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       if (!record.resultSent) {
         const previous = previousTurnText(record)
         const body = record.previousTurnLabel ? `${previous}\n\n${record.text}` : record.text
+        const tableProgress = record.tableProgress ?? { sent: [], rejected: [] }
+        let rejectedCount = tableProgress.rejected.length
         const replies = await (record.config.enableFeishuCard ? replyResult : replyText)(conn.client, record.messageId, body, {
           deliveryKey: record.requestId, isActive: () => !stopped && !record.isMuted?.(),
           footerData: record.footerData, footerText: record.footerText, displayPathVersion: record.displayPathVersion,
+          tableProgress,
+          saveTableProgress: async () => {
+            record.tableProgress = tableProgress
+            await saveResultProgress(record, 'table-segment')
+            if (tableProgress.rejected.length > rejectedCount) {
+              rejectedCount = tableProgress.rejected.length
+              await appendActivity({ kind: 'card-table-limit', requestId: record.requestId, messageId: record.messageId,
+                sessionId: record.sessionId, stage: 'result', error: true, errorCode: 'CARD_TABLE_LIMIT' })
+            }
+          },
         })
         record.resultSent = true
         await saveResultProgress(record, 'result')
@@ -1858,7 +1870,9 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     } catch (error) {
       if (record.isMuted?.()) return
       const label = record.previousTurnLabel || isPreviousTurn(record) ? `${previousTurnText(record)}。` : ''
-      const failure = `${label}结果发送未完成。发送 /resend ${record.requestId} 重发未送达内容，不重跑任务。`
+      const tableLimit = error instanceof Error && 'code' in error && error.code === 'CARD_TABLE_LIMIT'
+      const reason = tableLimit ? '飞书卡片表格数量超限，' : ''
+      const failure = `${label}${reason}结果发送未完成。发送 /resend ${record.requestId} 重发未送达内容，不重跑任务。`
       if (record.config.enableFeishuCard && !stopped && connection) {
         const attempt = replayAttempts.get(record) ?? { result: new WeakRef(record) }
         replayAttempts.set(record, attempt)
@@ -1873,7 +1887,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
           await safeReply(record, failure)
         }
       } else await safeReply(record, failure)
-      await recordActivity({ kind: 'delivery-failed', ...record, stage: record.resultSent ? 'attachments' : 'result', error: true, errorCode: errorCode(error, 'TRANSPORT_ERROR') })
+      await recordActivity({ kind: 'delivery-failed', ...record, stage: record.resultSent ? 'attachments' : 'result', error: true, errorCode: tableLimit ? 'CARD_TABLE_LIMIT' : errorCode(error, 'TRANSPORT_ERROR') })
       return
     }
     record.delivered = true
@@ -1917,6 +1931,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         // Explicit replay may repeat the result, but keeps attachment delivery receipts.
         replayAttempts.delete(record)
         record.resultSent = false
+        delete record.tableProgress
         record.delivered = false
         record.requestId = randomUUID()
         record.displayPathVersion = 1

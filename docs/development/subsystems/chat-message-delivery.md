@@ -29,6 +29,8 @@ SPDX-License-Identifier: MIT
 
 - 轮次结束时，桥接发送该轮保留的完整最终正文。显式 `final` 或未带工具调用的无频道公开文本可成为最终正文，后续工具调用会清掉过时的候选。随后逐项从 DSH 附件服务读取助手输出中有效的图片和文件引用，发回原消息。最终发送可以在开进度卡尚未返回时开始，卡片随后按投递结果收尾。附件字节上限为 20 MiB。来源被撤销后，已开始的附件读取结束也会再次检查是否仍可发送。
 - 启用卡片时，最终正文按 Markdown 拆分为结果卡片，末张以分隔线和纯文本附页脚。关闭卡片时，正文以普通文字分段发送，签名放末段或独立末条，签名中的飞书提及标记会转义。两者共用路径显示转换，未完成的旧记录可沿用早期分段规则以保留发送 UUID。
+- [正式答复分卡](../../../src/transport/cards.ts#L350)保留原分段编号，在跨表格的字节边界合并相邻段后，按[表格范围](../../../src/transport/table-chunks.ts#L41)重新切分。每张结果卡只有一个 Markdown 组件，最多显示四个表格。单表过长时续表重复表头，连一行和表头都放不下时该部分改发文本。
+- 飞书返回 11310 且明确报告 `card table number over limit` 时，只将被拒的片段拆成单表卡。无法再拆或单表卡仍因相同原因被拒时，改发转义提及标记的文本。其他错误保留原失败流程。分段回执见 [REPLAY-16](session-result-replay.md#业务测试矩阵)。
 - `replyFooterTemplate` 控制页脚，空模板关闭，非法值回退默认模板。轮次结束时读取标题、工作区、模型及用量等资料，并将渲染值随结果保存。`{TIME}` 以宿主本地时间显示为 `MMddHHmm`，`{DURATION}` 取该轮起止时间差并格式化为时、分、秒，缺少起点时为 `X`。会话导航的更新时间使用 `Asia/Shanghai`，格式为 `YYYY-MM-DD HH:mm:ss`。完整变量和编辑方式见[正式回复签名](../../../README.md#正式回复签名)。
 - 正文和附件保存各自的送达记录。发送遇到失败时，桥接尝试在原消息下发出「重发结果」按钮或 `/resend` 文字提示。持久记录的恢复、原发起人限制和重发顺序见[结果重发](session-result-replay.md)。
 
@@ -42,7 +44,7 @@ SPDX-License-Identifier: MIT
 | [`acknowledge()`](../../../src/bridge.ts#L1199)、[`beginOwned()`](../../../src/bridge.ts#L1206)、[`createReactionStates()`](../../../src/reaction-state.ts#L21)、[`deliverResult()`](../../../src/bridge.ts#L1776) | 表情阶段、回执晚到时的替换与清除、送达后完成条件。 |
 | [`onEvent()`](../../../src/bridge.ts#L1575)、[`rememberSummary()`](../../../src/bridge.ts#L165)、[`pushCard()`](../../../src/bridge.ts#L1873)、[`openCard()`](../../../src/feishu.ts#L703) | 事件所有权、公开文本筛选、摘要限制和卡片更新。 |
 | [`finishOwned()`](../../../src/bridge.ts#L1718)、[`sendResult()`](../../../src/bridge.ts#L1813)、[`sendGeneratedFiles()`](../../../src/bridge.ts#L1908)、[`readAttachment()`](../../../src/bridge.ts#L1923) | 保留结果、完成投递与卡片收尾、附件读取和去重。 |
-| [`liveConfig()`](../../../src/bridge.ts#L519)、[`formatTemplatedReplyFooter()`](../../../src/reply-footer.ts#L175)、[`formatUpdatedAt()`](../../../src/navigation.ts#L136)、[`replyText()`](../../../src/feishu.ts#L538)、[`replyResult()`](../../../src/feishu.ts#L862) | 页脚配置、时区和时长、纯文本及结果卡片的格式。 |
+| [`liveConfig()`](../../../src/bridge.ts#L519)、[`formatTemplatedReplyFooter()`](../../../src/reply-footer.ts#L175)、[`formatUpdatedAt()`](../../../src/navigation.ts#L136)、[`replyText()`](../../../src/feishu.ts#L541)、[`replyResult()`](../../../src/feishu.ts#L875) | 页脚配置、时区和时长、纯文本及结果卡片的格式。 |
 
 ## 如何验证
 
@@ -66,8 +68,18 @@ SPDX-License-Identifier: MIT
 | DELIVERY-14 | 配置自定义、空或非法页脚，分别用卡片与纯文字返回长结果，轮次中更改模板或标题。 | 末张卡或末段文字包含按轮次结束时资料生成的签名，文字提及被转义。时间用宿主本地格式，时长用轮次起止，空模板关闭，非法值用默认。 | [`[DELIVERY-14] reads the live signature template and title at turn completion`](../../../test/bridge/bridge.test.js#L4612)、[`freezes a reply signature at turn completion and uses it after reload and template edits`](../../../test/bridge/bridge.test.js#L208)（仅首次留存与新请求的断言）、[`falls back from invalid profile templates and missing live title projections`](../../../test/bridge/bridge.test.js#L263)、[`frozen signatures keep the card style and stay together on the last text chunk`](../../../test/feishu.test.js#L502)、[`plain and result deliveries normalize across split boundaries and preserve historical reply UUIDs`](../../../test/feishu.test.js#L727)（仅文字和卡片分段的断言）。 | [场景 ③](#场景-③私聊普通消息)。部分覆盖，可核对当前格式及页脚，长结果、关闭卡片、自定义或空模板和非默认宿主时区缺独立操作。 |
 | DELIVERY-15 | 正在下载入站资源时关闭桥接、撤销来源代次，或者切换凭据使旧连接失效。下载放行后，再送新的有效探针。 | 旧入站附件不会进入宿主，失败重连时中止剩余图片下载，晚到的旧表情不再创建。当前有效新请求仍可提交。 | [`does not prompt after shutdown interrupts inbound resource download`](../../../test/bridge/bridge.test.js#L2924)、[`discards an inbound attachment whose ownership generation changed during download`](../../../test/bridge/bridge.test.js#L3256)、[`a failed reconnect aborts a multi-image prompt and suppresses late reaction creation`](../../../test/bridge/bridge.test.js#L3488)。 | 待补充，需控制真实下载并复现关闭、换源或重连时序。 |
 | DELIVERY-16 | 首次投递的正文或附件已获确认，随后一次结果进度或诊断写入失败。 | 写入失败单独报告，已送内容不会重新发送，不提示投递失败。重试快照后保留送达记录。 | [`a failed resultSent write after final reply does not prompt a resend`](../../../test/bridge/bridge.test.js#L969)、[`a failed delivered write after final reply does not prompt a resend`](../../../test/bridge/bridge.test.js#L969)、[`a failed diagnostics write after final reply does not prompt a resend`](../../../test/bridge/bridge.test.js#L969)、[`a failed sentAttachments write after final reply does not prompt a resend`](../../../test/bridge/bridge.test.js#L969)。 | 待补充，需受控写入故障并核对真实飞书端只有一份已确认内容。 |
+| DELIVERY-17 | 开启卡片，普通答复或 `/follow` 结果包含 4、5、12 个独立 Markdown 表格，另混入代码围栏、转义竖线和长表格。 | 按[飞书富文本限制](https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/rich-text.md)每卡最多四表。能放下的表格完整换卡，长表按行续表并保留表头，签名只在末尾。 | [`[DELIVERY-17] preserves content and caps each card at four actual tables`](../../../test/table-chunks.test.js#L13)、[`[DELIVERY-17] twelve short tables fit four per card and preserve the last signature`](../../../test/table-delivery.test.js#L26)、[`[DELIVERY-17] /follow delivers twelve numbered tables to the original message and closes the progress card`](../../../test/bridge/follow-command.test.js#L1371) | [多表格结果联调](#多表格结果联调) |
+| DELIVERY-18 | 飞书在正文中途拒收，返回 11310 和 `card table number over limit`，再分别模拟继续超限、其他错误和撤销来源。 | 只对拒收片段拆成单表卡，仍超限则转文字。无关错误不触发转换，撤销后不再发。 | [`[DELIVERY-18] isolate rejected cards and fall back only for the rejected child`](../../../test/table-delivery.test.js#L56) | 待受控拒收环境验证。 |
 
 普通消息占位、推进、切绑后保留队列归属及重启恢复见 [STOP-15、STOP-17、STOP-13、STOP-14](session-stop-and-queue.md#业务测试矩阵)，`/stop` 后的队列与可见回复见 [STOP-02、STOP-03](session-stop-and-queue.md#业务测试矩阵)。已撤销的旧轮次若未留存结果，重发行为见 [REPLAY-15](session-result-replay.md#业务测试矩阵)。
+
+### 多表格结果联调
+
+`DELIVERY-17` 字节边界回归用例见[末尾换行与表格完整性](../../../test/table-delivery.test.js#L107)。表格正文按 JSON 转义后为 7,967 或 7,968 字节，分别追加 LF 和 CRLF。仅尾部空白超出预算时，表头和数据仍应在同一卡片，不能单独发送空白卡片。
+
+在测试私聊绑定会话，先直接请求生成 12 张带连续编号的短表，再从桌面发起同样任务并在运行中发送 `/follow`。分别对照 DSH 实际输出与原消息下的结果卡。核对每卡最多四表、编号无重漏、仅末卡带已配置的签名，跟进结束后没有待重发提示。需要故障恢复验证时见 [REPLAY-16](session-result-replay.md#业务测试矩阵)。
+
+Issue #2 的离线验证中，12 张短表从单卡改为每卡 4 张。升级前保留的跟进结果另按[真实联调记录](#真实联调记录)核对命令补发和客户端展示。
 
 ### 自动化断言
 
@@ -129,6 +141,14 @@ SPDX-License-Identifier: MIT
 在已授权的测试私聊，先关闭、再开启「附加发送者信息」，每种设置分别发送带合成标记的文字和图片。开启时在 DSH 的实际输入中核对只出现一次上下文前缀，`sender_id` 与飞书入站事件发送者的 `open_id` 一致。关闭时输入没有该前缀。再用未授权测试账号发消息，核对飞书提示未授权且 DSH 没有认领任务。取证仅记录匹配结果和脱敏后的来源，不保留实际 ID。
 
 ### 真实联调记录
+
+#### Issue #2 多表格结果展示
+
+`DELIVERY-17` 的旧结果补发场景通过。DSH `0.3.0-rc.2`，桌面端飞书桥 `0.1.9-pre.r004`。插件启动记录与安装版本一致，34 个已安装 JavaScript 文件与 `c57d4d01f1d1a888e5433fafe3067e519238dae6` 工作树构建按发布规则压缩后的产物逐一匹配。
+
+用户在飞书私聊执行 `/resend` 后确认收到 5 张正式答复卡片，12 个表格均正常渲染，无断裂、缺失或重复。仅末卡显示模型、会话等页脚，原进度卡显示「本轮跟进结束」。原分段表格数为 7、5、0，补发分布为 4、3、4、1、0。详见[补发回执核对](session-result-replay.md#issue-2-升级后补发旧跟进结果)。本次未重新发起普通任务或新一轮 `/follow`，未触发 `DELIVERY-18` 的拒收降级。
+
+#### 早期私聊和群聊联调
 
 DSH `0.3.0-rc.1`，飞书桥 `0.1.8-pre.r002`。在飞书 Web 的测试机器人私聊及测试群操作，进入宿主的测试输入使用合成标记。各正常轮以宿主认领为 `00:00`，操作无需用户介入。
 
