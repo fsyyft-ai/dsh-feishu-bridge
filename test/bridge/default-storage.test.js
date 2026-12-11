@@ -6,7 +6,8 @@
 
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { syncBuiltinESMExports } from 'node:module';
+import os, { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createBridge } from '../../dist/bridge.js';
@@ -53,4 +54,22 @@ test('default plugin startup resumes legacy state and writes new activity under 
   } finally {
     await bridge.stop();
   }
+});
+
+test('reports an unreadable migration source without exposing its path', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-bridge-migration-failure-'));
+  const mock = t.mock.method(os, 'homedir', () => home);
+  syncBuiltinESMExports();
+  t.after(async () => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    await rm(home, { recursive: true, force: true });
+  });
+  await mkdir(join(home, '.dsh'));
+  await writeFile(join(home, '.dsh', 'feishu-bridge'), 'unexpected file');
+  const warnings = [];
+  const bridge = createBridge({ get() {}, logger: { warn: text => warnings.push(text) } }, {});
+  await assert.rejects(bridge.start(), { code: 'ENOTDIR' });
+  await bridge.stop();
+  assert.deepEqual(warnings, ['[feishu-bridge] STATE_MIGRATION_FAILED']);
 });

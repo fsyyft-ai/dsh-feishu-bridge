@@ -84,10 +84,11 @@ function read(value: unknown, key: string): unknown {
 }
 
 // Only whitelisted receipts reach disk. Recovery does not restore leases or payloads.
-export function createNativeSender({ route, client, persist, now = Date.now }: {
+export function createNativeSender({ route, client, persist, report, now = Date.now }: {
   route(sessionId: string): NativeOrigin | undefined
   client(): FeishuClient | undefined
   persist(): unknown
+  report?(failure: Pick<NativeDeliveryRecord, 'deliveryId' | 'action' | 'status' | 'errorCode' | 'sentParts' | 'totalParts'>): void
   now?: () => number
 }) {
   const records = new Map<string, NativeDeliveryRecord>()
@@ -230,11 +231,21 @@ export function createNativeSender({ route, client, persist, now = Date.now }: {
     const inflight = running.get(row.deliveryId)
     if (inflight) return inflight
     const work = Promise.resolve().then(async () => {
-      try {
-        row.status = 'sending'
-        row.errorCode = undefined
-        await persist()
-        while (row.sentParts < row.totalParts) {
+      const persistFailure = 'NATIVE_PERSIST_FAILED'
+      async function saveReceipt() {
+        try { await persist(); return true } catch { return false }
+      }
+      row.status = 'sending'
+      row.errorCode = undefined
+      while (row.sentParts < row.totalParts) {
+        // Persist progress before each new part so a failed checkpoint stops further sends.
+        if (!await saveReceipt()) {
+          row.status = row.sentParts ? 'partial' : 'failed'
+          row.errorCode = persistFailure
+          report?.(row)
+          break
+        }
+        try {
           if (!active(sessionId, row, signal)) fail('DELIVERY_REVOKED')
           const options = { deliveryKey: `native:${row.deliveryId}:${row.sentParts}`, isActive: () => active(sessionId, row, signal) }
           const currentClient = client()
@@ -245,24 +256,31 @@ export function createNativeSender({ route, client, persist, now = Date.now }: {
             await transport(currentClient, origin.messageId, content.payload, content.name, options)
           }
           row.sentParts++
-          await persist()
+        } catch (error) {
+          row.status = row.sentParts ? 'partial' : 'failed'
+          const sdkCode = read(error, 'code')
+          const code = typeof sdkCode === 'number' && Number.isSafeInteger(sdkCode) ? sdkCode : undefined
+          const http = read(read(error, 'response'), 'status') ?? read(error, 'status') ?? read(error, 'statusCode')
+          const hasHttp = typeof http === 'number' && Number.isInteger(http)
+          const permanentHttp = hasHttp && http >= 400 && http < 500 && ![408, 429].includes(http)
+          const permanentCode = code !== undefined && ![0, 408, 429, 2200, 99991400, 99991401, 99991663].includes(code) && !(code >= 500 && code <= 599)
+          row.permanent = read(error, 'permanent') === true || permanentHttp || permanentCode
+          row.errorCode = signal?.aborted ? 'EXECUTION_ABORTED' : !active(sessionId, row, signal) ? 'DELIVERY_REVOKED'
+            : code !== undefined ? `SDK_${code}` : hasHttp ? `HTTP_${http}` : 'TRANSPORT_ERROR'
+          if (row.permanent) stash.delete(row.deliveryId)
+          if (row.errorCode !== 'DELIVERY_REVOKED' && row.errorCode !== 'EXECUTION_ABORTED') report?.(row)
+          break
         }
+      }
+      if (row.sentParts === row.totalParts) {
         row.status = 'sent'
         stash.delete(row.deliveryId)
-      } catch (error) {
-        row.status = row.sentParts ? 'partial' : 'failed'
-        const sdkCode = read(error, 'code')
-        const code = typeof sdkCode === 'number' && Number.isSafeInteger(sdkCode) ? sdkCode : undefined
-        const http = read(read(error, 'response'), 'status') ?? read(error, 'status') ?? read(error, 'statusCode')
-        const hasHttp = typeof http === 'number' && Number.isInteger(http)
-        const permanentHttp = hasHttp && http >= 400 && http < 500 && ![408, 429].includes(http)
-        const permanentCode = code !== undefined && ![0, 408, 429, 2200, 99991400, 99991401, 99991663].includes(code) && !(code >= 500 && code <= 599)
-        row.permanent = read(error, 'permanent') === true || permanentHttp || permanentCode
-        row.errorCode = signal?.aborted ? 'EXECUTION_ABORTED' : !active(sessionId, row, signal) ? 'DELIVERY_REVOKED'
-          : code !== undefined ? `SDK_${code}` : hasHttp ? `HTTP_${http}` : 'TRANSPORT_ERROR'
-        if (row.permanent) stash.delete(row.deliveryId)
       }
-      await persist()
+      // A failed final save cannot change what Feishu already acknowledged.
+      if (!await saveReceipt() && row.errorCode !== persistFailure) {
+        report?.({ ...row, errorCode: persistFailure })
+        await saveReceipt()
+      }
       return view(row)
     }).finally(() => running.delete(row.deliveryId))
     running.set(row.deliveryId, work)

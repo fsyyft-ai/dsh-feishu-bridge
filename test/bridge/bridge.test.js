@@ -903,6 +903,177 @@ test('startup sends a private card after 30 seconds using the installed version'
   assert.ok(f.log.some(entry => entry.text.includes('STARTUP_DESKTOP_')));
 });
 
+test('records startup delivery receipts and failures without storing the card or recipients in activity logs', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await setup(t, { config: {
+    appId: 'app', appSecret: 'startup-private-secret', allowOpenIds: 'ou_first ou_second ou_third',
+    startupFooterMarkdown: 'startup-private-footer',
+  } });
+  f.hooks.createMessage = ({ data }) => {
+    if (data.receive_id === 'ou_first') return ok({ message_id: 'startup-receipt' });
+    if (data.receive_id === 'ou_second') return { code: 10014, msg: 'startup-private-error' };
+    return ok({});
+  };
+  t.mock.timers.tick(30_000);
+  await Promise.resolve();
+  await f.bridge.idle();
+  const activity = await readFile(join(f.dir, 'activity.log'), 'utf8');
+  const entries = activity.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(entries.map(({ kind, level, messageId, errorCode }) => [kind, level, messageId, errorCode]), [
+    ['startup-sent', 'INFO', 'startup-receipt', undefined],
+    ['startup-failed', 'WARN', undefined, 10014],
+    ['startup-failed', 'WARN', undefined, 'STARTUP_RECEIPT_MISSING'],
+  ]);
+  assert.doesNotMatch(activity, /startup-private|ou_first|ou_second|ou_third/);
+});
+
+test('records failures handled by the command and reply paths at WARN level', async t => {
+  const f = await setup(t, { config: { logLevel: 'WARN', enableFeishuCard: true } });
+  f.services.sessionController.modelCatalog = async () => { throw new Error('private-catalog-detail'); };
+  await f.bridge.receive(message('catalog-failed', '/model private-model-name'));
+  assert.match(f.texts('catalog-failed')[0], /无法读取可用模型/);
+  f.hooks.reply = () => ({ code: 10014, msg: 'private-reply-detail' });
+  await f.bridge.receive(message('reply-failed', '/status'));
+  const activity = await readFile(join(f.dir, 'activity.log'), 'utf8');
+  const entries = activity.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(entries.map(({ kind, stage, level, messageId, errorCode }) => [kind, stage, level, messageId, errorCode]), [
+    ['command-failed', 'model-catalog', 'WARN', 'catalog-failed', 'MODEL_CATALOG_FAILED'],
+    ['reply-failed', 'reply', 'WARN', 'reply-failed', 10014],
+  ]);
+  assert.doesNotMatch(activity, /private-/);
+});
+
+test('records missing callback receipts and failed native sends without exposing message content', async t => {
+  const f = await setup(t, { config: { logLevel: 'WARN', enableFeishuCard: true, progressStyle: 'none' } });
+  f.hooks.reply = () => ok({});
+  await f.bridge.receive(message('missing-help-receipt', '/help'));
+  await f.bridge.receive(message('native-origin'));
+  f.claim(0, 1);
+  f.hooks.reply = () => ({ code: 10014, msg: 'private-native-error' });
+  const delivery = await f.bridge.nativeSend('s', { action: 'message', text: 'private-native-text' }, undefined, 'send-call');
+  assert.equal(delivery.status, 'failed');
+  await f.bridge.idle();
+  const activity = await readFile(join(f.dir, 'activity.log'), 'utf8');
+  const [missing, failed] = activity.trim().split('\n').map(JSON.parse);
+  assert.equal(missing.kind, 'navigation-failed');
+  assert.equal(missing.messageId, 'missing-help-receipt');
+  assert.equal(missing.errorCode, 'CARD_RECEIPT_MISSING');
+  assert.equal(failed.kind, 'native-send-failed');
+  assert.equal(failed.deliveryId, delivery.deliveryId);
+  assert.equal(failed.errorCode, 'SDK_10014');
+  assert.deepEqual([failed.sentParts, failed.totalParts], [0, 1]);
+  assert.doesNotMatch(activity, /private-native/);
+});
+
+for (const stage of ['resultSent', 'delivered', 'diagnostics', 'sentAttachments']) {
+  test(`a failed ${stage} write after final reply does not prompt a resend`, async t => {
+    const f = await setup(t, { config: { logLevel: 'INFO', enableFeishuCard: false } });
+    const withFile = stage === 'sentAttachments';
+    if (withFile) f.services.attachments = { async *readFileStream() { yield Buffer.from('file contents'); } };
+    await f.bridge.receive(message('final-origin'));
+    f.claim(0, 1);
+    const originalWrite = fs.writeFile;
+    const diagnostics = stage === 'diagnostics';
+    const target = diagnostics ? join(f.dir, 'diagnostics.json') : f.statePath + '.tmp';
+    let interrupted = false;
+    const restore = mockBuiltin(t, fs, 'writeFile', async (file, data, ...args) => {
+      if (file === target && !interrupted) {
+        const snapshot = JSON.parse(data);
+        const result = snapshot.outbox?.[0];
+        const matches = diagnostics ? snapshot.lastEvent === 'delivered'
+          : withFile ? result?.sentAttachments?.length === 1 && !result.delivered
+          : result?.resultSent && Boolean(result.delivered) === (stage === 'delivered');
+        if (matches) {
+          interrupted = true;
+          throw new Error('private-final-write-error');
+        }
+      }
+      return originalWrite(file, data, ...args);
+    });
+    try {
+      const parts = withFile ? [{ type: 'file', attachment: { id: 'document', name: 'file.txt' } }] : [];
+      f.answer(1, 'RESULT', { parts });
+      await f.end(1);
+    } finally { restore(); }
+
+    assert.equal(interrupted, true);
+    assert.equal(f.texts('final-origin').length, 1);
+    assert.match(f.texts('final-origin')[0], /^RESULT/);
+    assert.doesNotMatch(f.texts('final-origin')[0], /重发|\/resend/);
+    assert.equal(f.bridge.diagnostics().deliveryFailures, 0);
+    const [result] = (await f.readState()).outbox;
+    assert.equal(result.resultSent, true);
+    assert.equal(result.delivered, true);
+    if (withFile) {
+      assert.equal(f.calls.filter(call => call.kind === 'file').length, 1);
+      assert.equal(f.replies('final-origin', 'file').length, 1);
+      assert.equal(result.sentAttachments.length, 1);
+    } else {
+      assert.deepEqual(result.outputs.flatMap(output => output.content), []);
+      assert.deepEqual(result.sentAttachments, []);
+    }
+    const activity = await readFile(join(f.dir, 'activity.log'), 'utf8');
+    assert.doesNotMatch(activity, /delivery-failed|private-final-write-error/);
+    const rows = activity.trim().split('\n').map(JSON.parse).filter(row => row.requestId === result.requestId);
+    assert.equal(rows.filter(row => row.kind === 'delivered').length, 1);
+    const failures = rows.filter(row => row.kind === 'result-persist-failed');
+    if (diagnostics) {
+      assert.deepEqual(failures, []);
+      assert.ok(f.log.some(({ text }) => text.includes('LOG_FILE_WRITE_FAILED file=diagnostics.json stage=write')));
+    } else {
+      assert.equal(failures.length, 1);
+      assert.equal(failures[0].level, 'WARN');
+    }
+  });
+}
+
+test('logs a failed receipt save separately after successful native delivery', async t => {
+  const f = await setup(t, { config: { logLevel: 'WARN' } });
+  await f.bridge.receive(message('native-origin'));
+  f.claim(0, 1);
+  const rename = fs.rename;
+  let interrupted = false;
+  const restore = mockBuiltin(t, fs, 'rename', async (from, to) => {
+    if (!interrupted && to === f.statePath && JSON.parse(await readFile(from, 'utf8')).nativeDeliveries[0]?.status === 'sent') {
+      interrupted = true;
+      throw new Error('private-write-error');
+    }
+    return rename(from, to);
+  });
+  try {
+    const receipt = await f.bridge.nativeSend('s', { action: 'message', text: 'private-content' }, undefined, 'native-test');
+    await f.bridge.idle();
+    assert.equal(receipt.status, 'sent');
+    assert.equal((await f.readState()).nativeDeliveries[0].status, 'sent');
+    const activity = await readFile(join(f.dir, 'activity.log'), 'utf8');
+    assert.doesNotMatch(activity, /native-send-failed|private-/);
+    const row = activity.trim().split('\n').map(JSON.parse).find(entry => entry.kind === 'native-persist-failed');
+    assert.deepEqual([row.errorCode, row.stage, row.sentParts, row.totalParts], ['NATIVE_PERSIST_FAILED', 'sent', 1, 1]);
+  } finally { restore(); }
+});
+
+test('reports a local log write outage once and resumes writing after recovery', async t => {
+  const f = await setup(t);
+  const activity = join(f.dir, 'activity.log');
+  await mkdir(activity);
+  await f.bridge.receive(message('during-outage', '/status'));
+  assert.match(f.texts('during-outage')[0], /会话：s/);
+  const warnings = () => f.log.filter(({ text }) => text.includes('LOG_FILE_WRITE_FAILED file=activity.log stage=write'));
+  assert.equal(warnings().length, 1);
+  await rm(activity, { recursive: true });
+  await f.bridge.receive(message('after-recovery', '/status'));
+  assert.match(await readFile(activity, 'utf8'), /after-recovery/);
+  const stat = fs.stat;
+  const restore = mockBuiltin(t, fs, 'stat', async (file, ...args) => {
+    if (file === activity) throw Object.assign(new Error('private-stat-error'), { code: 'EACCES' });
+    return stat(file, ...args);
+  });
+  await f.bridge.receive(message('second-outage', '/status'));
+  restore();
+  assert.equal(warnings().length, 2);
+  assert.doesNotMatch(JSON.stringify(f.log), /private-stat-error/);
+});
+
 function goal(fixture, operation, id = 'goal-1') {
   fixture.emit('goal/change', { operation, goal: { id } });
 }
@@ -2304,6 +2475,46 @@ test('uses an owner-bound replay card after failed result delivery and falls bac
   await f.end(2);
   assert.match(f.texts('second')[0], /重发未送达内容/);
   assert.equal(f.calls.filter(call => call.kind === 'card').length, 0);
+});
+
+for (const [label, receipt] of [['missing', {}], ['blank', { message_id: '  \t' }]]) {
+  test(`a ${label} replay card receipt triggers a text fallback for the same result`, async t => {
+    const f = await setup(t, { config: { enableFeishuCard: true, progressStyle: 'none' } });
+    f.hooks.reply = request => {
+      if (request.data.content.includes('RESULT')) throw new Error('unavailable');
+      if (request.data.msg_type === 'interactive') return ok(receipt);
+      return ok({ message_id: `reply-${f.calls.length}` });
+    };
+    await f.bridge.receive(message('source'));
+    f.claim(0, 1);
+    f.answer(1);
+    await f.end(1);
+    const [record] = (await f.readState()).outbox;
+    assert.match(f.replies('source', 'interactive').at(-1).request.data.content, /重发结果/);
+    assert.equal(f.texts('source').length, 1);
+    assert.ok(f.texts('source')[0].includes(`/resend ${record.requestId}`));
+    const activity = await readFile(join(f.dir, 'activity.log'), 'utf8');
+    const failed = activity.trim().split('\n').map(JSON.parse).filter(entry => entry.stage === 'replay-card');
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0].failed, true);
+    assert.equal(failed[0].requestId, record.requestId);
+  });
+}
+
+test('command timeouts and signals are logged separately from user stops and explicit tool errors', async t => {
+  const f = await setup(t);
+  await f.bridge.receive(message('commands'));
+  f.claim(0, 1);
+  for (const [id, content] of [['signal', '[killed by signal: SIGTERM]'], ['timeout', '[timed out after 30ms]'], ['stop', '[stopped: user]'], ['explicit', 'failed']]) {
+    f.emit('tool/call', { turn: 1, name: 'bash', callId: id });
+    f.emit('tool/result', { turn: 1, message: { toolCallId: id, content, isError: id === 'explicit' } });
+  }
+  f.answer(1);
+  await f.end(1);
+  const logs = (await readFile(join(f.dir, 'activity.log'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(logs.filter(row => row.kind === 'tool-failed').map(row => [row.toolCallId, row.errorCode]), [
+    ['signal', 'TOOL_TERMINATED'], ['timeout', 'TOOL_TIMEOUT'], ['explicit', 'TOOL_ERROR'],
+  ]);
 });
 
 test('keeps bounded public commentary and tool progress while preserving the final answer only', async t => {

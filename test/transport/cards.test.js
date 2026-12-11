@@ -8,7 +8,7 @@ import crypto from 'node:crypto'
 import { syncBuiltinESMExports } from 'node:module'
 import test from 'node:test'
 
-import { codeBlock, createProgress, formatToolResult, progressView, progressVisibleLimit, resultCard, resultChunks, toolPresentation, updateProgress } from '../../dist/transport/cards.js'
+import { codeBlock, commandEnd, createProgress, formatToolResult, progressView, progressVisibleLimit, resultCard, resultChunks, toolKind, toolPresentation, updateProgress } from '../../dist/transport/cards.js'
 
 const actionsOf = (result, action) => result.actions.filter(entry => entry.action === action).map(entry => entry.params)
 
@@ -146,6 +146,49 @@ test('progress statuses and named tools render their labels', () => {
   assert.match(tools[5], /input alias/)
   assert.match(tools[5], /exit code: 0/)
   assert.match(tools[6], /运行中/)
+})
+
+test('command presentation and classification agree for qualified tool names', () => {
+  for (const name of ['functions.BASH', 'ns:pwsh', 'ns/powershell', 'shell', 'exec', 'exec_command', 'command', 'run_shell_command']) {
+    assert.equal(toolKind(name), 'command')
+    assert.equal(toolPresentation(name).title, '执行命令')
+  }
+  assert.equal(toolKind('  '), 'unknown')
+  assert.equal(toolKind('functions/ask_user_question'), 'interaction')
+  assert.equal(toolKind('ns:exit_plan_mode'), 'interaction')
+  assert.equal(toolKind('read'), 'ordinary')
+  assert.match(progressView({ tools: { name: 'ns:pwsh', input: { command: 'Get-Date' } } }).tools[0].content, /```powershell\nGet-Date/)
+})
+
+test('command status reads only terminal markers in host order', () => {
+  for (const [text, expected] of [
+    ['body', { status: '完成' }],
+    ['[exit code: 0]', { status: '完成', exitCode: 0 }],
+    ['[exit code: 7]\n[exit code: -1]', { status: '失败', exitCode: -1 }],
+    ['body\n[killed by signal: SIGTERM]', { status: '已终止' }],
+    ['[stopped: user]\n[killed by signal: SIGTERM]', { status: '已停止' }],
+    ['[stopped: user]\n[exit code: 1]', { status: '已停止', exitCode: 1 }],
+    ['[timed out after 30000ms]', { status: '超时' }],
+    ['body\r\n[timed out after 5ms]\r\n[stopped: user]\r\n[exit code: 1]\r\n', { status: '超时', exitCode: 1 }],
+    ['[timed out after 500ms]\n[killed by signal: SIGKILL]', { status: '超时' }],
+    ['[stopped: user]\nbody\n[exit code: 2]', { status: '失败', exitCode: 2 }],
+    ['[timed out after 1ms]\nbody [killed by signal: SIGTERM]', { status: '完成' }],
+  ]) assert.deepEqual(commandEnd(text), expected, text)
+})
+
+test('interrupted commands keep their status and details on restored cards', () => {
+  const tools = [
+    { id: 'a', status: '已终止', result: 'before signal' },
+    { id: 'b', status: '已停止', result: 'manual', exitCode: 1 },
+    { id: 'c', status: '超时', result: 'partial output' },
+    { id: 'd', status: '已停止' },
+  ]
+  const saved = JSON.parse(JSON.stringify(createProgress({ tools }).model))
+  const rows = updateProgress(saved, { status: '本轮跟进结束' }).model.view.tools
+  assert.match(rows[0].content, /red'>工具失败.*已终止.*before signal/s)
+  assert.match(rows[1].content, /grey'>工具结果.*已停止 · exit code: 1.*manual/s)
+  assert.match(rows[2].content, /red'>工具失败.*超时.*partial output/s)
+  assert.match(rows[3].content, /grey'>工具结果.*已停止.*无输出/s)
 })
 
 test('tool output preserves original operators and trims large or multiline output', () => {

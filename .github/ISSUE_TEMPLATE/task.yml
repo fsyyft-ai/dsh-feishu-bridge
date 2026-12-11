@@ -1,0 +1,35 @@
+name: 通用任务
+description: 明确文档、调查、测试或维护任务的范围、交付物和完成标准。
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 任务目标
+      description: 这项工作要回答什么问题，或完成什么维护事项？
+      placeholder: 例如，核对关闭飞书卡片后，机器人私聊中的 /help 是否仍能返回文字帮助。
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 本次做什么、哪些事留待另做？
+      description: 请分别写出要覆盖的操作、配置和入口，以及本次范围之外的工作。
+      placeholder: 例如，仅验证机器人私聊、关闭卡片时的 /help。群聊和其他命令留待另做，回复逻辑保持原样。
+    validations:
+      required: true
+  - type: textarea
+    id: deliverables
+    attributes:
+      label: 具体交付物
+      description: 写出交付的文档、调查结论、测试记录或其他成果，以及验收人在哪里能找到它们。
+      placeholder: 例如，在本 Issue 留一份脱敏验证记录，列出 DSH 与插件版本、卡片设置、操作步骤和实际回复类型。
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 如何验收？
+      description: 写明检查步骤和判定完成所需的结果或证据。
+      placeholder: 例如，按记录在关闭卡片的情况下向机器人私聊发送 /help，在原私聊收到包含 /resend 的文字帮助，并记录是否符合预期。
+    validations:
+      required: true

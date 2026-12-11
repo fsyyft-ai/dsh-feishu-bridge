@@ -4,6 +4,7 @@
 
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
+import type { ToolKind } from '../bridge/types.js'
 import { displayPathProjection, displayPathText } from '../display-path.js'
 
 const LANES = [['thinking', '思考摘要'], ['tools', '工具'], ['updates', '更新']] as const
@@ -138,9 +139,38 @@ function elementIds(data: ProgressData) {
   return ids
 }
 
+function toolName(name: unknown) {
+  return String(name ?? '').trim().toLowerCase().split(/[./:]/).at(-1)!
+}
+
+function classify(tool: string): ToolKind {
+  if (!tool) return 'unknown'
+  if (tool === 'ask_user_question' || tool === 'exit_plan_mode') return 'interaction'
+  return /^(pwsh|powershell|bash|shell|exec|exec_command|run_shell_command|command)$/.test(tool) ? 'command' : 'ordinary'
+}
+
+export function toolKind(name: string): ToolKind {
+  return classify(toolName(name))
+}
+
+/** DSH appends timeout, stop and signal or exit markers in that order. Keep the original output for display. */
+export function commandEnd(text: string): { status: '完成' | '失败' | '已停止' | '已终止' | '超时'; exitCode?: number } {
+  const lines = text.trimEnd().split(/\r?\n/)
+  const last = lines.at(-1)!
+  const exit = /^\[exit code: *(-?\d+)\]$/i.exec(last)
+  const signal = /^\[killed by signal: [^\]]+\]$/.test(last)
+  if (exit || signal) lines.pop()
+  const stopped = /^\[stopped: [^\]]+\]$/.test(lines.at(-1) ?? '')
+  if (stopped) lines.pop()
+  const timeout = /^\[timed out after \d+ms\]$/.test(lines.at(-1) ?? '')
+  const exitCode = exit ? Number(exit[1]) : undefined
+  const status = timeout ? '超时' : stopped ? '已停止' : signal ? '已终止' : exitCode ? '失败' : '完成'
+  return exitCode === undefined ? { status } : { status, exitCode }
+}
+
 export function toolPresentation(name: unknown) {
-  const tool = String(name ?? '').split('.').at(-1)!.toLowerCase()
-  if (/^(pwsh|powershell|bash|shell|exec|exec_command|run_shell_command|command)$/.test(tool)) return { title: '执行命令', icon: 'command_outlined' }
+  const tool = toolName(name)
+  if (classify(tool) === 'command') return { title: '执行命令', icon: 'command_outlined' }
   if (/^(read|read_file|read_image|open)$/.test(tool)) return { title: tool === 'read_image' ? '读取图片' : '读取文件', icon: 'file-link-text_outlined' }
   if (/^(edit|write|write_file|patch|apply_patch)$/.test(tool)) return { title: /write/.test(tool) ? '写入文件' : '修改文件', icon: 'edit_outlined' }
   if (tool === 'grep') return { title: '搜索文本', icon: 'doc-search_outlined' }
@@ -185,8 +215,9 @@ function rowElement(key: Lane, row: SavedRow, id: string): Markdown {
     if (key === 'thinking') return markdown(id, `<font color='grey'>${text}</font>`)
     return markdown(id, `${/^(失败|failed|error)$/.test(String(row.status)) ? "<text_tag color='red'>错误</text_tag> " : ''}${text}`)
   }
-  const failed = /^(失败|failed|error)$/i.test(String(row.status)) || (row.exitCode != null && Number(row.exitCode) !== 0)
-  const done = failed || /^(完成|completed|success|succeeded|ok)$/i.test(String(row.status)) || row.result !== undefined || row.exitCode != null
+  const stopped = row.status === '已停止'
+  const failed = !stopped && (/^(失败|已终止|超时|failed|error)$/i.test(String(row.status)) || (row.exitCode != null && Number(row.exitCode) !== 0))
+  const done = stopped || failed || /^(完成|completed|success|succeeded|ok)$/i.test(String(row.status)) || row.result !== undefined || row.exitCode != null
   const presentation = toolPresentation(row.name)
   let content = `<text_tag color='blue'>工具调用</text_tag> **${presentation.title}**`
   if (row.name) content += `\n工具：${plain(bounded(row.name, 80, 1))}`
@@ -194,14 +225,15 @@ function rowElement(key: Lane, row: SavedRow, id: string): Markdown {
   if (description) content += '\n\n说明：\n\n' + codeBlock(bounded(description, 240, 2), 'text')
   const input = row.input ?? row.text ?? row.content
   if (input !== undefined) {
-    const pwsh = /(?:^|\.)(pwsh|powershell)$/i.test(String(row.name))
+    const pwsh = /^(pwsh|powershell)$/.test(toolName(row.name))
     const language = pwsh ? 'powershell' : typeof input === 'object' ? 'json' : 'text'
     const detail = pwsh ? objectFields(input)?.command ?? input : input
     content += '\n\n调用参数：\n\n' + codeBlock(bounded(detail), language)
   }
   if (done) {
     const detail = formatToolResult(row.result)
-    content += `\n\n<text_tag color='${failed ? 'red' : 'turquoise'}'>${failed ? '工具失败' : '工具结果'}</text_tag> ${plain(row.status || (failed ? '失败' : '完成'))}` +
+    const color = stopped ? 'grey' : failed ? 'red' : 'turquoise'
+    content += `\n\n<text_tag color='${color}'>${failed ? '工具失败' : '工具结果'}</text_tag> ${plain(row.status || (failed ? '失败' : '完成'))}` +
       (row.exitCode != null ? ` · exit code: ${plain(row.exitCode)}` : '') + `\n\n${detail}`
   } else content += `\n<font color='blue'>${plain(row.status || '运行中')}</font>`
   return { tag: 'markdown', element_id: id, icon: { tag: 'standard_icon', token: presentation.icon }, content }

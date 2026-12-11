@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import semver from 'semver';
 import { parse } from 'yaml';
 import { stageRelease } from '../.github/scripts/npm-version.mjs';
 
@@ -40,6 +41,15 @@ function run(command, args, cwd) {
   ].join('\n'));
   return result.stdout;
 }
+
+test('published compatibility admits supported 0.2 hosts and the exact 0.3 RC', async () => {
+  const manifest = JSON.parse(await readFile(join(workspace, 'package.json'), 'utf8'));
+  const lock = JSON.parse(await readFile(join(workspace, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.packages[''].engines.dsh, manifest.engines.dsh);
+  const accepts = version => semver.satisfies(version, manifest.engines.dsh, { includePrerelease: true });
+  for (const version of ['0.2.2-rc.5', '0.2.3-alpha.4', '0.3.0-rc.1']) assert.equal(accepts(version), true, version);
+  for (const version of ['0.2.2-rc.4', '0.3.0-alpha.1', '0.3.0-rc.2', '0.3.0', '0.4.0']) assert.equal(accepts(version), false, version);
+});
 
 test('npm tarball has the expected files and works in an offline consumer', async (t) => {
   const scratch = await mkdtemp(join(tmpdir(), 'dsh-feishu-bridge-pack-'));
@@ -127,6 +137,7 @@ test('npm tarball has the expected files and works in an offline consumer', asyn
   const manifest = JSON.parse(await readFile(join(installed, 'package.json'), 'utf8'));
   assert.equal(manifest.name, packageName);
   assert.equal(manifest.version, version);
+  assert.deepEqual(manifest.engines, project.engines);
   assert.equal(manifest.localReleaseId, localReleaseId);
   assert.equal(manifest.githubActionsRunId, undefined);
   assert.equal(manifest.license, 'MIT');

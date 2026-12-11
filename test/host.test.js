@@ -149,7 +149,7 @@ test('host delegates question waterfall and follows question projections until s
   const request = { agent: { session }, questions: [] };
   const answer = { answers: [] };
   assert.equal(await runtime.events.get('user-questions/request')(request, async () => answer), answer);
-  runtime.events.get('agent/created')({ session });
+  runtime.events.get('agent/created')({ agent: { session }, source: 'resume' });
   projection(session, 'ignored');
   projection(session, 'userQuestions');
   assert.deepEqual(runtime.calls.filter(([event]) => event === 'projection' || event === 'question'),
@@ -201,6 +201,24 @@ test('host handles listener failures and asynchronous reload failures', async t 
     '[feishu-bridge] 凭据更新失败，请重试保存',
   ]);
   await stop();
+});
+
+test('host warns about unexpected claim and settings callback failures without writing their payloads', async t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const runtime = harness({
+    onClaimed() { throw new Error('private-claim-detail'); },
+    async reconfigure() { throw new Error('private-reconfigure-detail'); },
+  });
+  const stop = activateHost(runtime.context, {}, runtime.makeBridge);
+  await setImmediate();
+  runtime.events.get('agent/inbox/claimed')({});
+  runtime.events.get('settings/document-updated')(name);
+  await setImmediate();
+  await stop();
+  assert.deepEqual(warn.mock.calls.map(({ arguments: [message] }) => message), [
+    '[feishu-bridge] AGENT_CLAIM_LISTENER_FAILED',
+    '[feishu-bridge] SETTINGS_RECONFIGURE_FAILED',
+  ]);
 });
 
 test('host persists the default startup footer once and preserves raw profile settings', async () => {

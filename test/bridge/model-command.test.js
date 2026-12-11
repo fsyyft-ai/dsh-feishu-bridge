@@ -83,7 +83,8 @@ async function setup(t, { bound = true, cards = true, models = catalog, initial 
   };
   const connection = { stop: async () => {}, client: { im: { message: {
     reply: async request => {
-      await hooks.reply?.(request);
+      const override = await hooks.reply?.(request);
+      if (override) return override;
       const messageId = `reply-${replies.length + 1}`;
       replies.push({ messageId, request, content: JSON.parse(request.data.content) });
       return { code: 0, data: { message_id: messageId } };
@@ -191,6 +192,32 @@ test('/model switches by a display name with spaces without a picker or enabled 
   assert.deepEqual(f.patches, []);
 });
 
+test('DSH RC model catalog powers both the picker and name lookup without the legacy method', async t => {
+  const f = await setup(t);
+  delete f.host.sessionController.modelCatalog;
+  let reads = 0;
+  const controller = {
+    async catalog() {
+      assert.equal(this, controller);
+      reads++;
+      return catalog;
+    },
+  };
+  f.services.modelController = controller;
+  const picker = await openModel(f, 'rc-picker');
+  assert.match(JSON.stringify(picker.content), /Second Model/);
+
+  f.host.sessionController.modelCatalog = async () => assert.fail('the modern catalog takes precedence');
+  assert.equal(await textModel(f, 'rc-name', '/model Second Model'), '已切换到 Primary Provider / Second Model。');
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.equal(reads, 2);
+
+  controller.catalog = async () => { throw new Error('catalog unavailable'); };
+  f.host.sessionController.modelCatalog = async () => catalog;
+  assert.match(await textModel(f, 'rc-failed', '/model Third Model'), /无法读取可用模型/);
+  assert.deepEqual(f.selections, [secondModel]);
+});
+
 test('/model reports ambiguous names with provider/model IDs and accepts a qualified ID', async t => {
   const f = await setup(t, { models: { groups: [
     catalog.groups[0],
@@ -240,6 +267,27 @@ test('/model uses the last successfully sent numbers for the current chat', asyn
     '已切换到 Primary Provider / First Model。');
   assert.deepEqual(f.selections, [secondModel, currentModel]);
 });
+
+for (const [label, receipt] of [['missing', {}], ['blank', { message_id: '  \t' }]]) {
+  test(`/models rejects a ${label} card receipt and keeps the previous model numbers`, async t => {
+    const f = await setup(t);
+    await openModel(f, 'confirmed-picker');
+    f.hooks.catalog = () => ({ groups: [catalog.groups[1], catalog.groups[0]] });
+    let attempts = 0;
+    f.hooks.reply = request => {
+      if (request.data.msg_type === 'interactive') {
+        attempts++;
+        return { code: 0, data: receipt };
+      }
+    };
+    await f.receive('unconfirmed-picker');
+    await f.bridge.idle();
+    assert.equal(attempts, 1);
+    assert.match(f.texts('unconfirmed-picker').join('\n'), /发送失败/);
+    assert.equal(await textModel(f, 'confirmed-number', '/model 2'), '已切换到 Primary Provider / Second Model。');
+    assert.deepEqual(f.selections, [secondModel]);
+  });
+}
 
 test('/model maps the numbers from the picker opened through /help', async t => {
   const f = await setup(t);
