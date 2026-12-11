@@ -703,6 +703,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (name === 'resend') { await replay(event, arg); return undefined }
     if (name === 'sessions' || name === 'list') return listSessions(event.chatId)
     if (name === 'status') return statusText(event.chatId)
+    if (name === 'rename') return renameSession(event.chatId, arg)
     if (name === 'unbind') return unbind(event.chatId)
     if (name === 'models') return showModels(event)
     if (name === 'model') return switchModelByText(event, arg)
@@ -732,6 +733,29 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     bindSession(ensureChat(chatId), { id: sessionId, title: 'new session' })
     await saveState()
     return `已新建并绑定会话 ${sessionId}。`
+  }
+
+  async function renameSession(chatId: string, proposedTitle: string) {
+    if (!proposedTitle) return '请发送 /rename <新名称>。'
+    const sessionId = chats.get(chatId)?.sessionId
+    if (!sessionId) return '当前聊天还没有绑定会话。'
+    const controller = hostService(host, 'sessionController', 'rename')
+    if (!controller) return '当前 DSH 版本不支持会话改名。'
+
+    const { title } = await controller.rename({ sessionId, title: proposedTitle }).catch(error => {
+      if (record(error)?.code === 'session/title-invalid') throw new Error('会话名称必须包含可见字符。', { cause: error })
+      throw error
+    })
+    const snapshot = sessionSnapshot.find(item => item.sessionId === sessionId)
+    if (snapshot) snapshot.title = title
+    for (const chat of chats.values()) {
+      if (chat.sessionId === sessionId) chat.sessionTitle = title
+      if (chat.questionPrevious?.sessionId === sessionId) chat.questionPrevious.sessionTitle = title
+      const listed = chat.sessions.find(item => item.id === sessionId)
+      if (listed) listed.title = title
+    }
+    await saveState()
+    return `已将会话改名为「${title}」。`
   }
 
   function currentStopTarget(sessionId: string): StopTarget | undefined {

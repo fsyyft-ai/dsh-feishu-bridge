@@ -152,6 +152,59 @@ function manualGate() {
   };
 }
 
+test('renames the bound DSH session and stores the canonical title across chat bindings', async t => {
+  const f = await setup(t, { state: { chats: {
+    chat: { sessionId: 's', sessionTitle: '原名称', sessions: [{ id: 's', title: '原名称' }] },
+    another: { sessionId: 's', sessionTitle: '原名称' },
+    question: { sessionId: 'other', sessionTitle: '待答会话', questionPrevious: { sessionId: 's', sessionTitle: '原名称' } },
+  } } });
+  f.services.sessionController.rename = async request => {
+    assert.deepEqual(request, { sessionId: 's', title: '新会话 名称' });
+    assert.equal(f.agent.status, 'running');
+    f.sessions[0].title = 'DSH 保存的名称';
+    return { title: f.sessions[0].title, seq: 42 };
+  };
+  f.agent.status = 'running';
+  await f.bridge.receive(message('rename', '/rename   新会话 名称  '));
+  assert.deepEqual(f.texts('rename'), ['已将会话改名为「DSH 保存的名称」。']);
+  assert.deepEqual(f.prompts, []);
+  const { chats } = await f.readState();
+  assert.equal(chats.chat.sessionId, 's');
+  assert.equal(chats.chat.sessionTitle, 'DSH 保存的名称');
+  assert.equal(chats.chat.sessions[0].title, 'DSH 保存的名称');
+  assert.equal(chats.another.sessionTitle, 'DSH 保存的名称');
+  assert.equal(chats.question.sessionTitle, '待答会话');
+  assert.equal(chats.question.questionPrevious.sessionTitle, 'DSH 保存的名称');
+  await f.bridge.receive(message('rename-status', '/status'));
+  await f.bridge.receive(message('rename-sessions', '/sessions'));
+  assert.match(f.texts('rename-status')[0], /会话：DSH 保存的名称/);
+  assert.match(f.texts('rename-sessions')[0], /1\. DSH 保存的名称/);
+});
+
+test('rejects invalid or unauthorized renames and keeps the title on Host failure', async t => {
+  const f = await setup(t, { state: { chats: { chat: { sessionId: 's', sessionTitle: '原名称' } } } });
+  await f.bridge.receive(message('rename-no-argument', '/rename   '));
+  await f.bridge.receive(message('rename-no-binding', '/rename 名称', { chatId: 'unbound' }));
+  await f.bridge.receive(message('rename-unsupported', '/rename 名称'));
+  assert.deepEqual(f.texts('rename-no-argument'), ['请发送 /rename <新名称>。']);
+  assert.deepEqual(f.texts('rename-no-binding'), ['当前聊天还没有绑定会话。']);
+  assert.deepEqual(f.texts('rename-unsupported'), ['当前 DSH 版本不支持会话改名。']);
+
+  const attempted = [];
+  f.services.sessionController.rename = async ({ title }) => {
+    attempted.push(title);
+    if (title === '\u200B') throw Object.assign(new Error('Invalid title'), { code: 'session/title-invalid' });
+    throw new Error('会话暂不可用。');
+  };
+  await f.bridge.receive(message('rename-unauthorized', '/rename 拒绝', { openId: 'outsider' }));
+  await f.bridge.receive(message('rename-invalid', '/rename \u200B'));
+  await f.bridge.receive(message('rename-failed', '/rename 失败'));
+  assert.deepEqual(attempted, ['\u200B', '失败']);
+  assert.deepEqual(f.texts('rename-invalid'), ['处理失败：会话名称必须包含可见字符。']);
+  assert.deepEqual(f.texts('rename-failed'), ['处理失败：会话暂不可用。']);
+  assert.equal((await f.readState()).chats.chat.sessionTitle, '原名称');
+});
+
 test('freezes a reply signature at turn completion and uses it after reload and template edits', async t => {
   const projection = { title: '原会话《{MODEL}》' };
   const f = await setup(t, {
@@ -1476,7 +1529,7 @@ test('help tabs and read-only shortcuts keep navigation tied to the original cal
     .filter(element => element.tag === 'markdown').map(element => element.content);
   assert.ok(markdown.includes('`/use <序号>`'));
   assert.ok(markdown.includes('`/switch <序号>`'));
-  assert.ok(markdown.includes('<font color="grey">进入工作区</font>'));
+  assert.ok(markdown.includes('<font color="grey">进入工作区。</font>'));
   assert.equal(body.at(-1).text_size, 'notation');
   assert.equal(markdown.at(-1), '<font color="grey">欢迎使用 @fsyyft-ai/dsh-feishu-bridge 飞书桥接插件，有需求或问题可到</font> [https://github.com/fsyyft-ai/dsh-feishu-bridge/issues](https://github.com/fsyyft-ai/dsh-feishu-bridge/issues) <font color="grey">反馈。</font>');
   assert.equal((await click(select(buttons, 'workspaces'))).toast.type, 'success');

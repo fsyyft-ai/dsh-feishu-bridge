@@ -95,6 +95,7 @@ interface HostServiceMethods {
   }
   sessionController: {
     create(request: { workspaceId?: string; cwd?: string }): Promise<{ sessionId?: string; agent?: Agent }>
+    rename(request: { sessionId: string; title: string }): Promise<{ title: string; seq: number }>
     modelCatalog(): Promise<ModelCatalog>
     list(request: Record<string, never>, signal: AbortSignal): Promise<{ items: SessionListItem[] } | SessionListItem[] | undefined>
     prompt(request: { sessionId: string; requestId: string; content: PromptPart[]; mode: 'queue'; clientTimeZone: string }, signal: AbortSignal): Promise<unknown>
