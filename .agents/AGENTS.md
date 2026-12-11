@@ -14,7 +14,7 @@ SPDX-License-Identifier: MIT
 
 ## 开发工作流
 
-凡会修改仓库的任务（包括代码、测试、文档和配置），动手前必须阅读并执行 [Git worktree 工作流](rules/worktree-workflow.md)。
+处理仓库变更或评审前，必须阅读并执行[开发与验收规范](../docs/development/README.md)。
 
 ## 目录规则
 
