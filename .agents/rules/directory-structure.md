@@ -44,6 +44,7 @@ dsh-feishu-bridge/
 │   ├── development/
 │   │   ├── README.md                        # 人和 Agent 共用的开发与验收规范
 │   │   ├── feishu-integration-testing.md     # 真实飞书联调的共用准备与取证
+│   │   ├── independent-review.md            # 独立 Agent 评审指南与结论模板
 │   │   └── subsystems/                      # 子系统说明与编写模板
 │   │       └── README.md                    # 编写规则与业务流程索引
 │   ├── feishu-bot-setup.md                   # 面向用户的机器人创建与权限说明
