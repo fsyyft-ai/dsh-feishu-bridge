@@ -47,6 +47,25 @@ SPDX-License-Identifier: MIT
 
 ## 如何验证
 
+### 业务测试矩阵
+
+| 场景编号 | 业务场景（前置条件与操作） | 可观察的预期结果 | 自动化用例 | 真实联调步骤 |
+| --- | --- | --- | --- | --- |
+| `SUPPLEMENT-01` | 飞书发起的 A 正在运行，普通消息 B 已排队，从同一聊天发带内部换行的 `/ps` C，随后宿主认领 C。 | C 作为 `next-step` 输入提交给 A，`wakeup` 为 `false`，保留换行。命令下仅有提交回执，A 最终结果引用 A，审批仍通知原发起人。B 待 A 结束后才进入下一轮，并回复 B 原消息。 | [`/ps injects text into the live turn and keeps the original reply and approval route`](../../../test/bridge/bridge.test.js#L3966)断言补充参数、单条回执、A 的原回复、审批对象，以及 B 的提交顺序和次数。待补充 B 最终回复的引用及条数断言。 | [场景 ⑩ 步骤 1–4](#场景-⑩ps-补充当前轮并保留普通队列)覆盖同轮认领、回传和队列。待补充跨操作者的审批路由对照。 |
+| `SUPPLEMENT-02` | 目标轮正在运行，同一 `/ps` 入站消息 ID 被并发重复投递。 | 只呼叫一次宿主补充入口，原命令只收到一条回执，普通 `prompt` 不因重复而增加。 | [`/ps injects text into the live turn and keeps the original reply and approval route`](../../../test/bridge/bridge.test.js#L3966) | 待补充同一个飞书消息 ID 重投和两端次数取证。 |
+| `SUPPLEMENT-03` | 私聊已通过 `/follow` 跟进桌面轮且有进度卡。对该轮发 `/ps`，让宿主认领补充，再完成目标和后续桌面轮。 | 原卡继续更新，最终结果仍只回复原 `/follow`。`/ps` 下有提交回执，无任务结果，后续桌面轮不会继承此跟进。 | [`/ps supplements a followed desktop turn while the same follow card and final route stay active`](../../../test/bridge/follow-command.test.js#L772) | 待补充桌面发起、同轮认领和卡片连续性的可重复步骤。 |
+| `SUPPLEMENT-04` | 同聊天普通提交尚在等待宿主回执，但宿主已认领该任务。此时发送 `/ps`。 | 普通提交尚未返回时，补充已发给本轮且命令已收到提交回执，普通 `prompt` 仍只有一次。 | [`/ps can reach the live turn while a same-chat prompt still awaits its host receipt`](../../../test/bridge/bridge.test.js#L4013) | 待补充可独立阻塞普通提交回执的宿主环境和取证步骤。 |
+| `SUPPLEMENT-05` | 目标正在运行时发空参或纯空白 `/ps`。另在已绑定但空闲、未绑定的聊天发带文字的 `/ps`。 | 分别提示用法、无运行轮次或先绑定，均无宿主补充或普通提交。 | [`/ps with no text replies with usage even while a turn is running`](../../../test/bridge/bridge.test.js#L4040)、[`/ps reports that an idle session has no running turn and never starts one`](../../../test/bridge/bridge.test.js#L4052)、[`/ps tells an unbound chat to bind a session`](../../../test/bridge/bridge.test.js#L4063) | 待补充可复用的空参与空闲拒绝步骤，以及未绑定的操作和两端检查。 |
+| `SUPPLEMENT-06` | 授权聊天绑定到运行轮。宿主缺少补充插入或收件箱移除能力时发送 `/ps`。 | 原命令提示 DSH 不支持补充。没有可清理能力时也不调用已提供的 `send`，不增加普通 `prompt`。 | [`/ps requires the host to support both insertion and removal`](../../../test/bridge/bridge.test.js#L4075) | 待补充可独立禁用两种宿主能力的测试环境。 |
+| `SUPPLEMENT-07` | 运行轮收到未授权用户、应用发送者或缺少必要提及的群聊 `/ps`。另由授权成员正确提及后发送。 | 未授权用户收到提示。应用消息和不符合提及规则的消息被过滤。只有合法来源能进入同轮补充。 | [`/ps does not reach the host for an unauthorized sender`](../../../test/bridge/bridge.test.js#L4090)覆盖未授权。相邻的普通消息用例 [`prevents unauthorized, app and unmentioned group inputs from reaching the host`](../../../test/bridge/bridge.test.js#L2182)验证共用入口。待补充 `/ps` 的应用、群聊过滤和提及后的成功提交。 | 待补充授权与未授权账号、群提及设置、宿主认领的对照步骤。 |
+| `SUPPLEMENT-08` | 命令收到后、实际提交前换绑，或解绑后重新绑定原会话。 | 即使绑回原会话，仍提示绑定已变并要求重发。旧命令对两边都无宿主提交。 | [`/ps rejects a change to the chat binding while it is pending`](../../../test/bridge/bridge.test.js#L4103)、[`/ps rejects an unbind and rebind to the same live session`](../../../test/bridge/bridge.test.js#L4126) | 待补充可控制入站写入和绑回时序的测试步骤。 |
+| `SUPPLEMENT-09` | 命令等待入站持久化时，目标轮结束或被替换。另保留轮次号但替换起始序号。 | 命令提示目标轮已结束或变化并要求重发。不向旧轮、下一轮或替换轮提交。 | [`/ps rejects a replacement of the same turn number during receipt persistence`](../../../test/bridge/bridge.test.js#L4160)。部分缺口：缺少只结束当前轮且未启动替换轮的直接断言。 | 待补充可控制持久化与轮次边界的步骤。 |
+| `SUPPLEMENT-10` | 已提交补充但宿主尚未认领。先收到停止请求回执，随后目标轮结束。另检查自然结束、桥接停止与不匹配结束事件。 | 停止请求回执不会提前清理。匹配轮结束或桥接停止后，未认领输入从收件箱移除且后续轮不会认领。不匹配事件不影响原轮补充。 | [`/ps removes an unclaimed supplement when the live turn is aborted`](../../../test/bridge/bridge.test.js#L4192)断言用户中止后只移除对应 ID，收件箱为空。待补充仅收到停止回执、自然结束、桥接停止、不匹配结束事件及启动下一轮的直接断言。 | 待补充如何稳定保留未认领输入，分别触发各结束条件并对照收件箱与后续轮次。 |
+| `SUPPLEMENT-11` | 混合大小写命令与富文本提及、内嵌图片一起进入补充入口，分别启用和关闭 `injectSender`。 | 宿主收到已归一化的文字，启用时附发送者上下文。内嵌图片不上传或进入普通队列。 | [`normalizes message identifiers and leaves post text, image and file extraction predictable`](../../../test/feishu.test.js#L387)、[`sender context uses only trusted user IDs and explicit opt-in`](../../../test/helpers/sender-context.test.js#L9)覆盖共用提取和发送者上下文。待补充 `/ps` 直达宿主的混合输入、注入开关与图片未派发断言。 | 待补充保留真实富文本与提及结构的输入步骤，以及宿主文本和附件取证。 |
+| `SUPPLEMENT-12` | 宿主已接到补充，随后飞书提交回执发送失败。 | 仍可由目标轮认领补充或在结束时清理。失败回执可在桥接诊断定位，原任务结果继续沿原回复路径返回。 | 待补充该路径的补充收件箱、回执故障和原路由断言。 | 待补充只让命令回执失败并核对 DSH 认领、清理和原任务回复的步骤。 |
+
+### 自动化断言
+
 以下是仓库已有的模拟用例及其断言，本次撰写查阅了源码和测试，未运行用例。主要用例以 `Map` 模拟宿主收件箱，由测试控制 I/O 阻塞、认领和轮次事件，并记录飞书发送调用。
 
 | 测试用例 | 前置条件与输入事件 | 关键断言 |
