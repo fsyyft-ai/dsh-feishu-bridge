@@ -4337,3 +4337,838 @@ test('unbinding a follow drops its throttled progress update before closing the 
   assert.match(JSON.stringify(f.calls), /已结束跟进/);
   assert.doesNotMatch(JSON.stringify(f.calls), /等待发送的进展/);
 });
+
+test('[DELIVERY-01] rejects invalid routes and unauthorised senders before admitting a newly allowed request', async t => {
+  const f = await setup(t, { config: { allowOpenIds: '' } });
+  await f.bridge.receive(message('', 'missing message ID'));
+  await f.bridge.receive(message('missing-chat', 'missing chat ID', { chatId: '' }));
+  await f.bridge.receive(message('from-app', 'application payload', { senderType: 'app' }));
+  await f.bridge.receive(message('unknown-sender', 'missing open ID', { openId: undefined, userId: 'owner' }));
+  await f.bridge.receive(message('empty-allowlist', 'eligible after configuration'));
+  await f.bridge.receive(message('denied-group', 'private request', { chatType: 'group', openId: 'outsider' }));
+  assert.deepEqual(f.prompts, []);
+  const replies = () => f.calls.filter(call => call.kind === 'reply').map(call => call.request);
+  assert.deepEqual(replies().map(request => request.path.message_id), ['unknown-sender', 'empty-allowlist', 'denied-group']);
+  assert.match(replies()[0].data.content, /没有可用的 open_id/);
+  assert.match(replies()[1].data.content, /allowOpenIds.*`owner`/);
+  assert.match(replies()[2].data.content, /allowOpenIds.*`outsider`/);
+  assert.doesNotMatch(JSON.stringify(replies()), /eligible after configuration|private request/);
+
+  f.config.allowOpenIds = 'owner';
+  await f.bridge.receive(message('new-allowed', 'send only the new request'));
+  assert.deepEqual(f.prompts.map(request => [request.sessionId, request.content]), [
+    ['s', [{ type: 'text', text: 'send only the new request' }]],
+  ]);
+});
+
+test('[DELIVERY-02] applies the group mention gate and replies to each accepted original group message', async t => {
+  const f = await setup(t, { config: { replyFooterTemplate: '' } });
+  await f.bridge.receive(message('default-group', 'default group body', { chatType: 'group' }));
+  f.claim(0, 1);
+  f.answer(1, 'default group result');
+  await f.end(1);
+
+  f.config.groupReplyAll = false;
+  await f.bridge.receive(message('no-mention', 'ignored body', { chatType: 'group', mentions: [] }));
+  for (const [index, id, openId] of [[1, 'robot-mention', 'test-bot'], [2, 'person-mention', 'another-member']]) {
+    await f.bridge.receive(message(id, `@_user_1 ${id} body`, {
+      chatType: 'group', mentions: [{ key: '@_user_1', id: { open_id: openId } }],
+    }));
+    f.claim(index, index + 1);
+    f.answer(index + 1, `${id} result`);
+    await f.end(index + 1);
+  }
+  assert.deepEqual(f.prompts.map(request => [request.sessionId, request.content[0].text]), [
+    ['s', 'default group body'], ['s', 'robot-mention body'], ['s', 'person-mention body'],
+  ]);
+  assert.deepEqual(f.calls.filter(call => call.kind === 'reply').map(({ request }) => [
+    request.path.message_id, JSON.parse(request.data.content).text,
+  ]), [
+    ['default-group', 'default group result'], ['robot-mention', 'robot-mention result'], ['person-mention', 'person-mention result'],
+  ]);
+});
+
+test('[DELIVERY-03] parallel copies of one inbound message create exactly one runnable request and one reply', async t => {
+  const f = await setup(t, { config: { replyFooterTemplate: '' } });
+  const incoming = message('repeated-source', 'one request');
+  await Promise.all([f.bridge.receive(incoming), f.bridge.receive(incoming)]);
+  assert.deepEqual((await f.readState()).pending.map(row => row.messageId), ['repeated-source']);
+  f.claim(0, 1);
+  f.answer(1, 'one result');
+  await f.end(1);
+  await f.bridge.receive(incoming);
+  await f.bridge.idle();
+  assert.equal(f.prompts.length, 1);
+  assert.deepEqual(f.texts('repeated-source'), ['one result']);
+  const state = await f.readState();
+  assert.deepEqual(state.pending, []);
+  assert.deepEqual(state.seen, ['repeated-source']);
+});
+
+test('[DELIVERY-04] prompts unbound private and group chats to select a workspace without entering DSH', async t => {
+  const f = await setup(t, { state: null });
+  for (const chatType of ['p2p', 'group']) {
+    const id = `unbound-${chatType}`;
+    await f.bridge.receive(message(id, 'ordinary text', { chatId: chatType, chatType }));
+    assert.equal(f.texts(id).length, 1);
+    assert.match(f.texts(id)[0], /还没有绑定会话.*\/workspaces.*\/use/);
+  }
+  assert.deepEqual(f.prompts, []);
+  const state = await f.readState();
+  assert.ok(Object.values(state.chats).every(chat => chat.sessionId === undefined));
+  assert.deepEqual(state.pending, []);
+});
+
+test('[DELIVERY-05] submits rich text with two link forms and its image together and replies to the post', async t => {
+  const { normalizeEvent } = await import('../../dist/feishu.js');
+  const f = await setup(t, { config: { replyFooterTemplate: '' } });
+  f.hooks.download = () => png;
+  const post = { title: 'Test title', content: [[{ tag: 'text', text: 'Body ' },
+      { tag: 'a', text: 'Displayed link', href: 'https://example.test/displayed' },
+      { tag: 'text', text: ' ' }, { tag: 'a', href: 'https://example.test/fallback' }],
+    [{ tag: 'img', image_key: 'inline-image' }]],
+  };
+  await f.bridge.receive(normalizeEvent({ event: {
+    message: { message_id: 'rich-post', chat_id: 'chat', chat_type: 'p2p', message_type: 'post', content: JSON.stringify(post) },
+    sender: { sender_type: 'user', sender_id: { open_id: 'owner' } },
+  } }));
+  assert.deepEqual(f.calls.filter(call => call.kind === 'download').map(({ request }) => request.path), [
+    { message_id: 'rich-post', file_key: 'inline-image' },
+  ]);
+  assert.deepEqual(f.prompts.map(request => [request.sessionId, request.mode, request.clientTimeZone, request.content]), [
+    ['s', 'queue', 'Asia/Shanghai', [
+      { type: 'text', text: 'Test title\nBody Displayed link https://example.test/fallback' },
+      { type: 'image', name: 'image', mediaType: 'image/png', data: png.toString('base64') },
+    ]],
+  ]);
+  f.claim(0, 1);
+  f.answer(1, 'post response');
+  await f.end(1);
+  assert.deepEqual(f.texts('rich-post'), ['post response']);
+});
+
+test('[DELIVERY-07] sender context is opt-in and is added once only after admission', async t => {
+  const f = await setup(t);
+  await f.bridge.receive(message('context-off', 'plain body'));
+  assert.deepEqual(f.prompts[0].content, [{ type: 'text', text: 'plain body' }]);
+  f.claim(0, 1);
+  await f.end(1);
+
+  f.config.injectSender = true;
+  await f.bridge.receive(message('context-denied', 'never submit this', { openId: 'outsider', userId: 'owner' }));
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.replies('context-denied', 'interactive').length, 1);
+  f.hooks.download = () => png;
+  await f.bridge.receive(message('context-on', '', { messageType: 'image', content: { image_key: 'sample' } }));
+  assert.equal(f.prompts.length, 2);
+  const [prefix, image] = f.prompts[1].content;
+  assert.equal(prefix.type, 'text');
+  assert.equal(prefix.text.match(/\[feishu-bridge /g)?.length, 1);
+  assert.match(prefix.text, /chat_id="chat" message_id="context-on"\]\n\n$/);
+  assert.equal(image.type, 'image');
+  assert.equal(f.prompts[1].content.length, 2);
+});
+
+test('[DELIVERY-08] honours each disabled reaction and removes processing on a failed goal turn', async t => {
+  const f = await setup(t, { config: { replyFooterTemplate: '' } });
+  for (const [index, [key, expected]] of [
+    ['ackEmoji', ['OnIt', 'Done']], ['reactionEmoji', ['Get', 'Done']], ['doneEmoji', ['Get', 'OnIt']],
+  ].entries()) {
+    const id = `without-${key}`;
+    f.config[key] = '';
+    await f.bridge.receive(message(id));
+    await f.bridge.idle();
+    f.claim(index, index + 1);
+    await f.bridge.idle();
+    goal(f, 'create');
+    goal(f, 'complete');
+    f.answer(index + 1, `${id} result`);
+    await f.end(index + 1);
+    assert.deepEqual(f.emojis(id), expected);
+    assert.deepEqual(f.texts(id), [`${id} result`]);
+    delete f.config[key];
+  }
+  await f.bridge.receive(message('failed-with-goal'));
+  await f.bridge.idle();
+  f.claim(3, 4);
+  await f.bridge.idle();
+  const processing = f.calls.findIndex(({ kind, request }) => kind === 'reaction'
+    && request.path.message_id === 'failed-with-goal' && request.data.reaction_type.emoji_type === 'OnIt');
+  assert.ok(processing >= 0);
+  goal(f, 'create');
+  goal(f, 'complete');
+  await f.end(4, 'failed');
+  assert.deepEqual(f.emojis('failed-with-goal'), ['Get', 'OnIt']);
+  assert.deepEqual(f.texts('failed-with-goal'), ['处理未完成：failed']);
+  assert.deepEqual(f.calls.filter(({ kind, request }) => kind === 'deleteReaction'
+    && request.path.message_id === 'failed-with-goal').at(-1)?.request.path, {
+    message_id: 'failed-with-goal', reaction_id: `reaction-${processing + 1}`,
+  });
+});
+
+test('[DELIVERY-09] coalesces live card updates for 1500 ms and uses the newest visibility limit', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true, progressVisibleLimit: 3 } });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  await f.bridge.receive(message('progress-source'));
+  await f.bridge.idle();
+  f.claim(0, 1);
+  const updates = () => f.calls.filter(call => call.kind === 'cardUpdate' || call.kind === 'batch');
+  f.answer(1, 'First public marker.', { channel: 'commentary' });
+  t.mock.timers.tick(0);
+  await f.bridge.idle();
+  const [initial] = updates();
+  assert.equal(updates().length, 1);
+  assert.match(JSON.stringify(initial), /First public marker/);
+
+  f.answer(1, 'Earlier pending marker.', { channel: 'commentary' });
+  f.answer(1, 'Latest pending marker.', { channel: 'commentary' });
+  f.answer(1, 'Hidden reasoning marker', { channel: 'reasoning' });
+  f.bridge.onStream({ agent: { id: 's' }, frame: { type: 'reasoning-delta', turn: 1, text: 'Hidden stream marker' } });
+  f.config.progressVisibleLimit = 1;
+  t.mock.timers.tick(1499);
+  await f.bridge.idle();
+  assert.equal(updates().length, 1);
+  t.mock.timers.tick(1);
+  await f.bridge.idle();
+  assert.equal(updates().length, 2);
+  const latest = updates()[1];
+  assert.equal(latest.request.path.card_id, initial.request.path.card_id);
+  assert.match(JSON.stringify(latest), /Latest pending marker/);
+  assert.doesNotMatch(JSON.stringify(latest), /First public marker|Earlier pending marker|Hidden reasoning marker|Hidden stream marker/);
+
+  f.answer(1, 'Final answer');
+  await f.end(1);
+  assert.equal(f.calls.filter(call => call.kind === 'card').length, 1);
+  assert.match(JSON.stringify(f.replies('progress-source', 'interactive')), /Final answer/);
+  assert.doesNotMatch(JSON.stringify(f.calls), /Hidden reasoning marker|Hidden stream marker/);
+  const [{ summary }] = (await f.readState()).outbox;
+  assert.deepEqual(summary.thinking.map(item => item.text), ['First public marker.', 'Earlier pending marker.', 'Latest pending marker.']);
+  assert.equal(summary.totals.thinking, 3);
+});
+
+test('[DELIVERY-11] clears stale final candidates after tools and retains only the valid replacement or turn fallback', async t => {
+  const f = await setup(t, { config: { replyFooterTemplate: '' } });
+  for (const [index, variant] of ['tool-event', 'embedded-tool', 'replacement', 'failed'].entries()) {
+    const turn = index + 1;
+    await f.bridge.receive(message(variant));
+    f.claim(index, turn);
+    f.emit('assistant/message', { turn, message: { content: [{ type: 'text', text: 'stale candidate' }] } });
+    if (variant === 'embedded-tool') {
+      f.answer(turn, 'working', { channel: 'commentary', parts: [{ type: 'tool-call', id: 'embedded', name: 'read' }] });
+    } else {
+      f.emit('tool/call', { turn, callId: 'standalone', name: 'read' });
+    }
+    if (variant === 'replacement') f.answer(turn, 'fresh complete final\nsecond line');
+    f.answer(turn, 'public progress only', { channel: 'commentary' });
+    await f.end(turn, variant === 'failed' ? 'failed' : 'completed');
+  }
+  assert.deepEqual(f.texts('tool-event'), ['本轮结束，等待后续进展。']);
+  assert.deepEqual(f.texts('embedded-tool'), ['本轮结束，等待后续进展。']);
+  assert.deepEqual(f.texts('replacement'), ['fresh complete final\nsecond line']);
+  assert.deepEqual(f.texts('failed'), ['处理未完成：failed']);
+  assert.doesNotMatch(JSON.stringify((await f.readState()).outbox), /stale candidate/);
+});
+
+test('[DELIVERY-12] confirms text and distinct attachments before Done and ignores duplicate output references and turn ends', async t => {
+  const f = await setup(t, { config: { replyFooterTemplate: '' } });
+  const reads = [];
+  f.services.attachments = {
+    async readImage(ref) { reads.push(ref.id); return { data: png.toString('base64') }; },
+    async *readFileStream(ref) { reads.push(ref.id); yield Buffer.from('sample file'); },
+  };
+  const fileReply = f.gate();
+  f.hooks.reply = async request => {
+    if (request.data.msg_type === 'file') await fileReply.wait(request);
+    return ok({ message_id: `reply-${f.calls.length}` });
+  };
+  await f.bridge.receive(message('three-outputs'));
+  f.claim(0, 1);
+  goal(f, 'create');
+  goal(f, 'complete');
+  const image = { type: 'image', attachment: { id: 'picture', name: 'picture.png' } };
+  const file = { type: 'file', attachment: { id: 'document', name: 'notes.txt' } };
+  f.answer(1, 'complete text', { parts: [image, file, image, file] });
+  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await fileReply.entered;
+  assert.deepEqual(f.texts('three-outputs'), ['complete text']);
+  const [partial] = (await f.readState()).outbox;
+  assert.equal(partial.resultSent, true);
+  assert.equal(partial.sentAttachments.length, 1);
+  assert.ok(!f.emojis('three-outputs').includes('Done'));
+  fileReply.release();
+  await f.bridge.idle();
+  await f.end(1);
+  assert.deepEqual(reads, ['picture', 'document']);
+  assert.deepEqual(f.calls.filter(call => call.kind === 'reply').map(({ request }) => [
+    request.path.message_id, request.data.msg_type,
+  ]), [['three-outputs', 'text'], ['three-outputs', 'image'], ['three-outputs', 'file']]);
+  const [delivered] = (await f.readState()).outbox;
+  assert.equal(delivered.resultSent, true);
+  assert.equal(delivered.sentAttachments.length, 2);
+  assert.equal(delivered.summary.status, '已完成');
+  assert.equal(f.emojis('three-outputs').at(-1), 'Done');
+});
+
+test('[DELIVERY-14] reads the live signature template and title at turn completion', async t => {
+  const title = { title: 'Before claim' };
+  const f = await setup(t, {
+    config: { replyFooterTemplate: '{SESSIONID}' },
+    services: { sessionProjections: { snapshot: () => ({ values: title }) } },
+  });
+  await f.bridge.receive(message('live-signature'));
+  f.claim(0, 1);
+  f.answer(1, 'Final body');
+  f.config.replyFooterTemplate = 'End title {SESSION}';
+  title.title = 'Updated while running';
+  await f.end(1);
+  const [{ footerText }] = (await f.readState()).outbox;
+  assert.equal(footerText, 'End title Updated while running');
+  assert.deepEqual(f.texts('live-signature'), ['Final body\n\n────────\nEnd title Updated while running']);
+});
+
+async function executeSendTool(f) {
+  const { registerSendTool } = await import('../../dist/send-tool.js');
+  let tool;
+  const source = { filePath: 'samples/report.txt', bytes: Buffer.from('sample text') };
+  registerSendTool({
+    tools: { register(definition) { tool = definition; } },
+    workingDirectory: { ensure: () => '/workspace' },
+    fs: {
+      resolve(path) { assert.equal(path, source.filePath); return path; },
+      stat: () => ({ type: 'file', size: source.bytes.length }),
+      readBytes: () => source.bytes,
+    },
+  }, f.bridge);
+  const signal = new AbortController().signal;
+  return Object.assign(source, {
+    run(args, callId, sessionId = 's', executionSignal = signal) {
+      return tool.execute(args, { agent: { session: { id: sessionId }, ctx: {} }, callId, signal: executionSignal });
+    },
+  });
+}
+
+test('[SEND-01] routes all registered tool actions and the final answer to each claimed private or group request', async t => {
+  const f = await setup(t, { state: { chats: { private: { sessionId: 's' }, group: { sessionId: 's' } } }, config: { replyFooterTemplate: '' } });
+  const tool = await executeSendTool(f);
+  for (const [index, [chatId, chatType]] of [['private', 'p2p'], ['group', 'group']].entries()) {
+    const id = `request-${chatId}`;
+    await f.bridge.receive(message(id, 'please send the samples', { chatId, chatType }));
+    f.claim(index, index + 1);
+    for (const [args, bytes] of [
+      [{ action: 'message', text: `independent ${chatId} message` }],
+      [{ action: 'file', file_path: 'samples/report.txt' }, Buffer.from('sample text')],
+      [{ action: 'image', file_path: 'samples/picture.png' }, png],
+    ]) {
+      if (bytes) {
+        tool.filePath = args.file_path;
+        tool.bytes = bytes;
+      }
+      const receipt = await tool.run(args, args.action);
+      assert.equal(receipt.status, 'sent');
+      assert.equal(receipt.sentParts, 1);
+      assert.equal(receipt.totalParts, 1);
+      assert.deepEqual(await tool.run({ action: 'status', deliveryId: receipt.deliveryId }), receipt);
+    }
+    f.answer(index + 1, `final ${chatId} answer`);
+    await f.end(index + 1);
+    assert.deepEqual(f.texts(id), [`independent ${chatId} message`, `final ${chatId} answer`]);
+  }
+  assert.deepEqual(f.calls.filter(call => call.kind === 'reply').map(({ request }) => [request.path.message_id, request.data.msg_type]), [
+    ['request-private', 'text'], ['request-private', 'file'], ['request-private', 'image'], ['request-private', 'text'],
+    ['request-group', 'text'], ['request-group', 'file'], ['request-group', 'image'], ['request-group', 'text'],
+  ]);
+  assert.equal(f.calls.filter(call => call.kind === 'createMessage').length, 0);
+});
+
+test('[SEND-02] retains a settled origin until a new claim and refuses an old receipt across chat origins', async t => {
+  const f = await setup(t, { state: { chats: { chat: { sessionId: 's' }, group: { sessionId: 's' } } }, config: { replyFooterTemplate: '' } });
+  const tool = await executeSendTool(f);
+  const send = (text) => tool.run({ action: 'message', text }, text);
+  await f.bridge.receive(message('old-private'));
+  assert.deepEqual(await tool.run({ action: 'status' }), { available: false, deliveries: [] });
+  await assert.rejects(send('before claim'), { message: 'NO_ACTIVE_FEISHU_ORIGIN' });
+  f.claim(0, 1);
+  f.answer(1, 'private final');
+  await f.end(1);
+
+  f.hooks.reply = request => {
+    if (request.data.content.includes('temporary failure')) throw new Error('temporary reply failure');
+    return ok({ message_id: `reply-${f.calls.length}` });
+  };
+  const previous = await send('temporary failure');
+  assert.equal(previous.status, 'failed');
+  assert.equal(previous.retryable, true);
+  assert.equal((await tool.run({ action: 'status' })).available, true);
+
+  await f.bridge.receive(message('new-group', 'new source', { chatId: 'group', chatType: 'group' }));
+  f.claim(1, 2);
+  const count = f.calls.filter(call => call.kind === 'reply').length;
+  assert.equal((await tool.run({ action: 'status', deliveryId: previous.deliveryId })).status, 'failed');
+  await assert.rejects(tool.run({ action: 'retry', deliveryId: previous.deliveryId }), { message: 'DELIVERY_REVOKED' });
+  assert.equal(f.calls.filter(call => call.kind === 'reply').length, count);
+  assert.equal((await send('valid in new group')).status, 'sent');
+  assert.deepEqual(f.texts('new-group'), ['valid in new group']);
+  assert.deepEqual(f.texts('old-private'), ['private final', 'temporary failure']);
+});
+
+test('[SEND-06] leaves an uploaded file out of both chats if another request is claimed during upload', async t => {
+  const f = await setup(t, { state: { chats: { chat: { sessionId: 's' }, group: { sessionId: 's' } } }, config: { replyFooterTemplate: '' } });
+  const tool = await executeSendTool(f);
+  await f.bridge.receive(message('old-file-origin'));
+  f.claim(0, 1);
+  f.answer(1, 'old final');
+  await f.end(1);
+
+  const upload = f.gate();
+  f.hooks.file = async request => {
+    const chunks = [];
+    for await (const chunk of request.data.file) chunks.push(chunk);
+    await upload.wait(Buffer.concat(chunks));
+    return ok({ file_key: 'unused-upload' });
+  };
+  const pending = tool.run({ action: 'file', file_path: tool.filePath }, 'upload-call');
+  assert.deepEqual(await upload.entered, tool.bytes);
+  await f.bridge.receive(message('new-file-origin', 'another request', { chatId: 'group', chatType: 'group' }));
+  const beforeClaim = (await tool.run({ action: 'status' })).available;
+  f.claim(1, 2);
+  upload.release();
+  const receipt = await pending;
+  assert.equal(beforeClaim, true);
+  assert.equal(receipt.status, 'failed');
+  assert.equal(receipt.errorCode, 'DELIVERY_REVOKED');
+  assert.equal(receipt.sentParts, 0);
+  assert.equal(receipt.retryable, false);
+  assert.equal(f.calls.filter(call => call.kind === 'reply' && call.request.data.msg_type === 'file').length, 0);
+  assert.equal((await tool.run({ action: 'message', text: 'fresh probe' }, 'probe')).status, 'sent');
+  assert.deepEqual(f.texts('new-file-origin'), ['fresh probe']);
+});
+
+test('[SEND-07] retries the same Host call without sending again and includes the filename in the key conflict check', async t => {
+  const f = await setup(t);
+  const tool = await executeSendTool(f);
+  await f.bridge.receive(message('idempotent-root'));
+  f.claim(0, 1);
+  const args = { action: 'message', text: 'call ID is the default key' };
+  const first = await tool.run(args, 'original-call');
+  const repeated = await tool.run(args, 'original-call');
+  assert.equal(first.status, 'sent');
+  assert.equal(repeated.deliveryId, first.deliveryId);
+  assert.equal(repeated.alreadySent, true);
+  await assert.rejects(tool.run({ ...args, text: 'changed text' }, 'original-call'), { message: 'IDEMPOTENCY_CONFLICT' });
+  const other = await tool.run(args, 'other-call');
+  assert.equal(other.status, 'sent');
+  assert.notEqual(other.deliveryId, first.deliveryId);
+  assert.deepEqual(f.texts('idempotent-root'), [args.text, args.text]);
+
+  const file = { action: 'file', file_path: tool.filePath, deliveryId: 'file-key' };
+  const sent = await tool.run(file, 'file-call');
+  assert.equal(sent.status, 'sent');
+  tool.filePath = 'different-dir/report.txt';
+  assert.equal((await tool.run({ ...file, file_path: tool.filePath }, 'same-name')).deliveryId, sent.deliveryId);
+  tool.filePath = 'samples/renamed.txt';
+  await assert.rejects(tool.run({ ...file, file_path: tool.filePath }, 'different-name'), { message: 'IDEMPOTENCY_CONFLICT' });
+  assert.equal(f.calls.filter(call => call.kind === 'file').length, 1);
+  assert.equal(f.replies('idempotent-root', 'file').length, 1);
+});
+
+test('[SEND-12] limits status list and receipt lookups to the trusted execution session', async t => {
+  const f = await setup(t, { state: { chats: { chat: { sessionId: 's' }, other: { sessionId: 'other-session' } } } });
+  const tool = await executeSendTool(f);
+  const send = (sessionId, text) => tool.run({ action: 'message', text }, text, sessionId);
+  await f.bridge.receive(message('status-origin'));
+  f.claim(0, 1);
+  await f.bridge.receive(message('other-status-origin', 'other request', { chatId: 'other' }));
+  f.claim(1, 1);
+  f.hooks.reply = ({ data }) => {
+    if (data.content.includes('failed body')) throw new Error('private transport detail');
+    return ok({ message_id: `reply-${f.calls.length}` });
+  };
+  const sent = await send('s', 'private successful body');
+  const failed = await send('s', 'failed body');
+  const foreign = await send('other-session', 'other session body');
+  assert.equal(sent.status, 'sent');
+  assert.equal(failed.status, 'failed');
+  assert.equal(foreign.status, 'sent');
+  const ownList = await tool.run({ action: 'status' });
+  assert.deepEqual(ownList, { available: true, deliveries: [sent, failed] });
+  assert.doesNotMatch(JSON.stringify(ownList), /originToken|private successful body|failed body|private transport detail/);
+  assert.deepEqual(await tool.run({ action: 'status', deliveryId: failed.deliveryId }), failed);
+  assert.deepEqual(await tool.run({ action: 'status' }, undefined, 'other-session'), { available: true, deliveries: [foreign] });
+  await assert.rejects(tool.run({ action: 'status', deliveryId: foreign.deliveryId }), { message: 'DELIVERY_NOT_FOUND' });
+  await assert.rejects(tool.run({ action: 'status', deliveryId: sent.deliveryId }, undefined, 'other-session'), { message: 'DELIVERY_NOT_FOUND' });
+});
+
+test('[SEND-13] restores actual receipts after bridge restart without restoring the old route or content', async t => {
+  const f = await setup(t, { config: { replyFooterTemplate: '' } });
+  const tool = await executeSendTool(f);
+  await f.bridge.receive(message('before-restart'));
+  f.claim(0, 1);
+  f.hooks.reply = ({ data }) => {
+    if (data.content.includes('transient payload')) return { code: 2200, msg: 'secret error' };
+    if (data.content.includes('permanent payload')) return { code: 234001, msg: 'secret error' };
+    return ok({ message_id: `reply-${f.calls.length}` });
+  };
+  const send = text => tool.run({ action: 'message', text }, text);
+  const sent = await send('sent payload');
+  const temporary = await send('transient payload');
+  const permanent = await send('permanent payload');
+  assert.equal(sent.status, 'sent');
+  assert.equal(temporary.retryable, true);
+  assert.equal(permanent.retryable, false);
+  await f.end(1);
+  await f.bridge.idle();
+  const stored = await f.readState();
+  assert.doesNotMatch(JSON.stringify(stored), /sent payload|transient payload|permanent payload|secret error/);
+  await f.bridge.stop();
+  await f.startBridge().start();
+  const restored = await executeSendTool(f);
+  assert.deepEqual(await restored.run({ action: 'status' }), {
+    available: false, deliveries: [sent, { ...temporary, status: 'expired', errorCode: 'CONTENT_EXPIRED', retryable: false }, permanent],
+  });
+  const count = f.calls.filter(call => call.kind === 'reply').length;
+  await assert.rejects(restored.run({ action: 'retry', deliveryId: temporary.deliveryId }), { message: 'NO_ACTIVE_FEISHU_ORIGIN' });
+  assert.equal(f.calls.filter(call => call.kind === 'reply').length, count);
+  await f.bridge.receive(message('after-restart'));
+  f.claim(1, 2);
+  await assert.rejects(restored.run({ action: 'retry', deliveryId: temporary.deliveryId }), { message: 'DELIVERY_REVOKED' });
+  assert.equal((await restored.run({ action: 'message', text: 'after restart probe' }, 'new-call')).status, 'sent');
+  assert.deepEqual(f.texts('after-restart'), ['after restart probe']);
+});
+
+async function openCompactHelp(f) {
+  const trigger = 'compact-help';
+  await f.bridge.receive(message(trigger, '/help'));
+  const { buttons, ...event } = menuEvent(f, trigger);
+  const click = value => f.bridge.onAction({ ...event, value });
+  await click(buttons.find(button => button.id === 'maintenance'));
+  await f.bridge.idle();
+  const button = () => patchedButtons(f, event.messageId).find(button => button.id === 'compact');
+  assert.ok(button());
+  return { event, click, button };
+}
+
+async function compactRoute(f, entry) {
+  if (entry === 'text') return { id: 'compact', submit: () => f.bridge.receive(message('compact', '/compact')) };
+  const { event, click, button } = await openCompactHelp(f);
+  return {
+    id: event.messageId,
+    async submit() {
+      assert.deepEqual(await click(button()), { toast: { type: 'info', content: '正在处理，请稍候。' } });
+    },
+  };
+}
+
+async function compactActivity(f, kind) {
+  const activity = await readFile(join(f.dir, 'activity.log'), 'utf8');
+  return activity.trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.kind === kind);
+}
+
+test('[COMPACT-01] both busy entries skip execution, cancellation and new model work', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const routes = await Promise.all(['text', 'help'].map(entry => compactRoute(f, entry)));
+  const hostCalls = [];
+  f.services.commands = { execute() { hostCalls.push('execute'); } };
+  f.services.sessions = { async flush() { hostCalls.push('flush'); } };
+  f.services.sessionController.cancel = () => { hostCalls.push('cancel'); return { accepted: true }; };
+
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 7 });
+  for (const { id, submit } of routes) {
+    await submit();
+    await f.bridge.idle();
+    assert.deepEqual(f.texts(id), ['未执行：当前会话忙碌，不打断当前任务。']);
+    assert.equal(f.emojis(id).includes('Done'), false);
+  }
+  await f.bridge.receive(message('busy-status', '/status'));
+  assert.match(f.texts('busy-status')[0], /状态：正在回复.*\n排队：0/);
+  assert.deepEqual(hostCalls, []);
+  assert.deepEqual(f.prompts, []);
+  f.agent.status = 'idle';
+  await f.end(7);
+});
+
+test('[COMPACT-04] a changed target, tab or page revision refreshes help without executing compact', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  f.sessions.push({ sessionId: 's2', title: 'Second session', cwd: f.workspaces[0].path });
+  f.services.agents.get = id => ({ s: f.agent, s2: { status: 'idle', session: { id: 's2' } } })[id];
+  const { event, click, button } = await openCompactHelp(f);
+  const executions = [];
+  f.services.commands = { execute(agent, text) { executions.push([agent.session.id, text]); } };
+  const patches = () => f.calls.filter(call => call.kind === 'patch' && call.request.path.message_id === event.messageId);
+  const checkStale = async value => {
+    const count = patches().length;
+    assert.equal((await click(value)).toast.type, 'info');
+    await f.bridge.idle();
+    assert.deepEqual(executions, []);
+    assert.equal(patches().length, count + 1);
+    assert.match(f.texts(event.messageId).at(-1), /操作目标已变化.*请重新确认/);
+  };
+  const first = button();
+  await click(patchedButtons(f, event.messageId).find(value => value.id === 'questions'));
+  await f.bridge.idle();
+  await checkStale(first);
+  await click(patchedButtons(f, event.messageId).find(value => value.id === 'maintenance'));
+  await f.bridge.idle();
+  assert.notEqual(button().revision, first.revision);
+  await checkStale(first);
+
+  const current = button();
+  await f.bridge.receive(message('switch-compact-target', '/switch s2'));
+  assert.equal((await f.readState()).chats.chat.sessionId, 's2');
+  await checkStale(current);
+  assert.match(patches().at(-1).request.data.content, /压缩会话「Second session」/);
+  assert.equal(f.emojis(event.messageId).includes('Done'), false);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[COMPACT-04] another allowed operator and an expired menu cannot execute or refresh compact', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, click, button } = await openCompactHelp(f);
+  const value = button();
+  const executions = [];
+  f.services.commands = { execute(...args) { executions.push(args); } };
+  const count = f.calls.length;
+
+  const rejected = { toast: { type: 'error', content: '菜单已过期或无权操作，请重新发送命令。' } };
+  assert.deepEqual(await f.bridge.onAction({ ...event, value, openId: 'other' }), rejected);
+  now += 10 * 60_000;
+  assert.deepEqual(await click(value), rejected);
+  await f.bridge.idle();
+  assert.deepEqual(f.calls.slice(count), []);
+  assert.deepEqual(executions, []);
+  assert.deepEqual(f.prompts, []);
+});
+
+for (const entry of ['text', 'help']) {
+  test(`[COMPACT-06] ${entry} compact reports a Host throw and removes its processing reaction`, { timeout: 5000 }, async t => {
+    const f = await setup(t, { config: { enableFeishuCard: true } });
+    const { id, submit } = await compactRoute(f, entry);
+    const exercising = f.gate();
+    const processing = Promise.withResolvers();
+    f.hooks.reaction = request => {
+      if (request.data.reaction_type.emoji_type === 'OnIt') {
+        processing.resolve();
+        return ok({ reaction_id: 'compact-processing' });
+      }
+      return ok({ reaction_id: `reaction-${f.calls.length}` });
+    };
+    const executions = [];
+    const flushes = [];
+    f.services.commands = { async execute(agent, text) {
+      executions.push({ agent, text });
+      await exercising.wait();
+      throw new Error('宿主拒绝压缩');
+    } };
+    f.services.sessions = { async flush(session) { flushes.push(session); } };
+
+    const work = submit();
+    await exercising.entered;
+    await processing.promise;
+    assert.deepEqual(f.texts(id), []);
+    exercising.release();
+    await work;
+    await f.bridge.idle();
+
+    assert.deepEqual(executions, [{ agent: f.agent, text: '/compact' }]);
+    assert.deepEqual(f.texts(id), ['处理失败：宿主拒绝压缩']);
+    assert.ok(f.calls.some(({ kind, request }) => kind === 'deleteReaction'
+      && request.path.message_id === id && request.path.reaction_id === 'compact-processing'));
+    assert.equal(f.emojis(id).includes('Done'), false);
+    assert.deepEqual(flushes, []);
+    assert.deepEqual(f.prompts, []);
+  });
+}
+
+test('[COMPACT-07] logs command flush failures while retaining successful and failed Host outcomes', async t => {
+  const f = await setup(t);
+  const steps = [];
+  f.services.sessions = { async flush(session) {
+    assert.equal(session, f.agent.session);
+    steps.push('flush');
+    throw new Error('simulated flush rejection');
+  } };
+  f.hooks.reply = ({ path }) => {
+    steps.push(path.message_id);
+    return ok({ message_id: `reply-${f.calls.length}` });
+  };
+
+  for (const [kind, expected] of [['success', '宿主报告成功'], ['error', '处理失败：宿主报告失败']]) {
+    const id = `flush-${kind}`;
+    f.services.commands = { execute() {
+      steps.push('execute');
+      return { result: { kind, text: kind === 'success' ? '宿主报告成功' : '宿主报告失败' } };
+    } };
+    await f.bridge.receive(message(id, '/compact'));
+    await f.bridge.idle();
+    assert.deepEqual(f.texts(id), [expected]);
+    assert.equal(f.emojis(id).includes('Done'), kind === 'success');
+  }
+  assert.deepEqual(steps, ['execute', 'flush', 'flush-success', 'execute', 'flush', 'flush-error']);
+  assert.deepEqual((await compactActivity(f, 'session-flush-failed'))
+    .map(({ failed, sessionId, stage, errorCode }) => ({ failed, sessionId, stage, errorCode })),
+  Array.from({ length: 2 }, () => ({ failed: true, sessionId: 's', stage: 'command-flush', errorCode: 'SESSION_FLUSH_FAILED' })));
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[COMPACT-08] a successful Host result after timeout still reaches Feishu once', { timeout: 5000 }, async t => {
+  const f = await setup(t, { config: { compactTimeoutSeconds: 1 } });
+  const host = f.gate();
+  const executions = [];
+  const flushes = [];
+  f.services.commands = { async execute(agent, text, args, signal) {
+    executions.push({ agent, text, args });
+    await host.wait(signal);
+    return { result: { kind: 'success', text: '取消请求后的宿主成功' } };
+  } };
+  f.services.sessions = { async flush(session) { flushes.push(session); } };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const work = f.bridge.receive(message('late-compact', '/compact'));
+  const signal = await host.entered;
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1000);
+  assert.equal(signal.aborted, true);
+  assert.equal(signal.reason.name, 'CompactWaitTimeout');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.texts('late-compact'), []);
+  assert.deepEqual(flushes, []);
+  host.release();
+  await work;
+  await f.bridge.idle();
+
+  assert.deepEqual(f.texts('late-compact'), ['取消请求后的宿主成功']);
+  assert.equal(f.emojis('late-compact').filter(emoji => emoji === 'Done').length, 1);
+  assert.deepEqual(executions, [{ agent: f.agent, text: '/compact', args: [] }]);
+  assert.deepEqual(flushes, [f.agent.session]);
+  assert.deepEqual(f.prompts, []);
+});
+
+for (const entry of ['text', 'help']) {
+  test(`[COMPACT-09] ${entry} compact suppresses a successful result returned after bridge shutdown begins`, { timeout: 5000 }, async t => {
+    const f = await setup(t, { config: { enableFeishuCard: true, compactTimeoutSeconds: 0 } });
+    const { id, submit } = await compactRoute(f, entry);
+    const host = f.gate();
+    const issued = [];
+    f.services.commands = { async execute(_agent, text, _args, signal) {
+      issued.push(text);
+      await host.wait(signal);
+      return { result: { kind: 'success', text: '关闭后返回成功' } };
+    } };
+
+    const work = submit();
+    const signal = await host.entered;
+    assert.equal(signal.aborted, false);
+    const closing = f.bridge.stop();
+    try {
+      assert.equal(signal.aborted, true);
+    } finally {
+      host.release();
+      await Promise.all([work, closing]);
+    }
+    assert.deepEqual(f.texts(id), []);
+    assert.equal(f.emojis(id).includes('Done'), false);
+    assert.deepEqual(issued, ['/compact']);
+    assert.deepEqual(f.prompts, []);
+  });
+}
+
+test('[COMPACT-10] the bridge preserves case and parameter spacing on the text command', { timeout: 5000 }, async t => {
+  const f = await setup(t, { config: { doneEmoji: 'OK' } });
+  const host = f.gate();
+  f.services.commands = { async execute(agent, text, args, signal) {
+    await host.wait({ agent, text, args, signal });
+    return { result: { kind: 'success' } };
+  } };
+  const raw = '/CoMpAcT  keep   recent';
+  const work = f.bridge.receive(message('text-variant', raw));
+  const { agent, text, args, signal } = await host.entered;
+  assert.equal(agent, f.agent);
+  assert.equal(text, raw);
+  assert.deepEqual(args, []);
+  assert.equal(signal.aborted, false);
+  host.release();
+  await work;
+  await f.bridge.idle();
+  assert.deepEqual(f.texts('text-variant'), ['已执行。']);
+  assert.equal(f.emojis('text-variant').at(-1), 'OK');
+  assert.equal(f.emojis('text-variant').includes('Done'), false);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[COMPACT-11] compact resolves the new binding after queued switching and holds later commands', { timeout: 5000 }, async t => {
+  const f = await setup(t);
+  const secondTitle = 'Queue target';
+  const second = { status: 'idle', session: { id: 's2' } };
+  f.sessions.push({ sessionId: 's2', title: secondTitle, cwd: f.workspaces[0].path });
+  f.services.agents.get = id => ({ s: f.agent, s2: second })[id];
+  const listing = f.gate();
+  const host = f.gate();
+  f.services.sessionController.list = async () => {
+    await listing.wait();
+    return { items: f.sessions };
+  };
+  const executions = [];
+  f.services.commands = { async execute(agent) {
+    executions.push(agent);
+    await host.wait();
+    return { result: { kind: 'success', text: '完成新会话压缩' } };
+  } };
+
+  const switching = f.bridge.receive(message('compact-switch', '/switch s2'));
+  await listing.entered;
+  assert.equal((await f.readState()).chats.chat.sessionId, 's');
+  const compacting = f.bridge.receive(message('queued-compact', '/compact'));
+  const reporting = f.bridge.receive(message('compact-status', '/status'));
+  assert.deepEqual(executions, []);
+  listing.release();
+  await host.entered;
+  assert.deepEqual(executions, [second]);
+  assert.match(f.texts('compact-switch')[0], /会话：Queue target/);
+  assert.deepEqual(f.texts('queued-compact'), []);
+  assert.deepEqual(f.texts('compact-status'), []);
+  host.release();
+  await Promise.all([switching, compacting, reporting]);
+  await f.bridge.idle();
+
+  const routeIds = f.calls.filter(({ kind, request }) => kind === 'reply' && request.data.msg_type === 'text')
+    .map(({ request }) => request.path.message_id);
+  assert.deepEqual(routeIds, ['compact-switch', 'queued-compact', 'compact-status']);
+  assert.deepEqual(f.texts('queued-compact'), ['完成新会话压缩']);
+  assert.match(f.texts('compact-status')[0], /会话：Queue target/);
+  assert.deepEqual(f.prompts, []);
+});
+
+for (const entry of ['text', 'help']) {
+  test(`[COMPACT-12] ${entry} compact logs Feishu reply failure without repeating the successful Host command`, async t => {
+    const f = await setup(t, { config: { enableFeishuCard: true, logLevel: 'WARN' } });
+    const { id, submit } = await compactRoute(f, entry);
+    const calls = [];
+    const successText = '宿主已经压缩';
+    f.services.commands = { execute(agent) {
+      calls.push(['execute', agent.session.id]);
+      return { result: { kind: 'success', text: successText } };
+    } };
+    f.services.sessions = { async flush(session) { calls.push(['flush', session.id]); } };
+    const delivered = [];
+    f.hooks.reply = ({ path, data }) => {
+      assert.equal(path.message_id, id);
+      const { text } = JSON.parse(data.content);
+      if (text === successText) return { code: 234001, msg: 'simulated Feishu rejection' };
+      delivered.push(text);
+      return ok({ message_id: 'failure-feedback' });
+    };
+
+    await submit();
+    await f.bridge.idle();
+    const fallback = '命令已处理，结果发送失败。';
+    assert.deepEqual(f.texts(id), entry === 'text' ? [successText] : [successText, fallback]);
+    assert.deepEqual(delivered, entry === 'text' ? [] : [fallback]);
+    assert.deepEqual(calls, [['execute', 's'], ['flush', 's']]);
+    assert.deepEqual((await compactActivity(f, 'reply-failed'))
+      .map(({ failed, messageId, stage, errorCode }) => ({ failed, messageId, stage, errorCode })),
+    [{ failed: true, messageId: id, stage: 'reply', errorCode: 234001 }]);
+    assert.deepEqual(f.prompts, []);
+  });
+}

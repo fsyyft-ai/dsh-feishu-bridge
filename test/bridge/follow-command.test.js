@@ -11,8 +11,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { createBridge } from '../../dist/bridge.js';
+import { normalizeEvent } from '../../dist/feishu.js';
 
-async function setup(t, { cards = false, bound = true, secondChat = false, cardCreateCode = 0, online = true } = {}) {
+async function setup(t, { cards = false, bound = true, secondChat = false, cardCreateCode = 0, online = true, config: overrides } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-bridge-follow-'));
   const statePath = join(dir, 'state.json');
   const calls = [];
@@ -54,6 +55,7 @@ async function setup(t, { cards = false, bound = true, secondChat = false, cardC
           reply: transport('reply', () => ({ message_id: `reply-${calls.length}` })),
           patch: transport('patch'),
         },
+        messageResource: { get: transport('download') },
         messageReaction: {
           create: transport('reaction', () => ({ reaction_id: `reaction-${calls.length}` })),
           delete: transport('deleteReaction'),
@@ -71,7 +73,8 @@ async function setup(t, { cards = false, bound = true, secondChat = false, cardC
   const binding = { workspaceId: 'w', sessionId: 's' };
   const state = { chats: { ...(bound && { chat: binding }), ...(secondChat && { 'other-chat': binding }) } };
   await writeFile(statePath, JSON.stringify(state));
-  const makeBridge = connected => createBridge({}, { allowOpenIds: 'owner', enableFeishuCard: cards, groupReplyAll: true, replyFooterTemplate: '' }, {
+  const config = { allowOpenIds: 'owner', enableFeishuCard: cards, groupReplyAll: true, replyFooterTemplate: '', ...overrides };
+  const makeBridge = connected => createBridge({}, config, {
     statePath, ...(connected && { connection: makeConnection() }), services,
   });
   let bridge = makeBridge(online);
@@ -98,17 +101,18 @@ async function setup(t, { cards = false, bound = true, secondChat = false, cardC
 
   return {
     get bridge() { return bridge; },
-    session, agent, calls, prompts, cancellations, hooks, emit,
+    session, agent, calls, prompts, cancellations, hooks, emit, config, services,
     readState: () => readFile(statePath, 'utf8'),
+    readActivity: () => readFile(join(dir, 'activity.log'), 'utf8'),
     restart: async (connected = online) => {
       await bridge.stop();
       await bridge.idle();
       bridge = makeBridge(connected);
       await bridge.start();
     },
-    receive: (messageId, text, chatId = 'chat', chatType = 'p2p') => bridge.receive({
+    receive: (messageId, text, chatId = 'chat', chatType = 'p2p', overrides = {}) => bridge.receive({
       messageId, chatId, chatType, openId: 'owner', senderType: 'user',
-      messageType: 'text', content: { text },
+      messageType: 'text', content: { text }, ...overrides,
     }),
     start: (turn, options) => emit('turn/start', { turn }, options),
     end: (turn, reason = { kind: 'completed' }, options) => emit('turn/end', { turn, reason }, options),
@@ -934,4 +938,344 @@ test('/follow shows a generic tool status when the host did not record a tool na
   f.end(1);
   await f.bridge.idle();
   assert.equal(f.replies('unnamed-tool-follow', '其他宿主输入不影响本轮结果标记').length, 1);
+});
+
+test('[FOLLOW-01] text progress only catches up once and the result keeps its configured format', async t => {
+  for (const cards of [false, true]) {
+    const f = await setup(t, { cards, config: { progressStyle: 'none' } });
+    f.start(1);
+    f.say(1, 'commentary', '历史公开进度');
+    f.say(1, 'analysis', '历史私密推理');
+    await f.receive('follow', '/follow');
+    await f.bridge.idle();
+    assert.deepEqual(f.replies('follow').map(({ request }) => request.data.msg_type), ['text']);
+    assert.equal(f.replies('follow', '历史公开进度').length, 1);
+    assert.doesNotMatch(JSON.stringify(f.calls), /历史私密推理/);
+
+    const callCount = f.calls.length;
+    f.say(1, 'commentary', '跟进建立后的公开进度');
+    await f.bridge.idle();
+    assert.equal(f.calls.length, callCount);
+    f.say(1, 'final', '最终正文');
+    f.end(1);
+    await f.bridge.idle();
+    assert.deepEqual(f.replies('follow', '最终正文').map(({ request }) => request.data.msg_type), [cards ? 'interactive' : 'text']);
+    assert.equal(f.calls.filter(({ kind }) => kind === 'card').length, 0);
+    assert.deepEqual(f.prompts, []);
+  }
+});
+
+test('[FOLLOW-07] rejects events without a sequence and events from a replacement session object', async t => {
+  const f = await setup(t);
+  f.start(1);
+  await f.receive('follow', '/follow');
+  await f.bridge.idle();
+  const valid = f.say(1, 'final', '仍属原会话对象的结果');
+  const invalid = text => ({ ...valid.data, message: { channel: 'final', content: [{ type: 'text', text }] } });
+  f.bridge.onEvent(f.session, { type: valid.type, data: invalid('无序号的结果') });
+  f.bridge.onEvent({ id: f.session.id }, { ...valid, seq: valid.seq + 10, data: invalid('替换对象的结果') });
+  const end = { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } };
+  f.bridge.onEvent(f.session, end);
+  f.bridge.onEvent({ id: f.session.id }, { ...end, seq: valid.seq + 10 });
+  await f.bridge.idle();
+  assert.equal(f.replies('follow', '仍属原会话对象的结果').length, 0);
+  assert.equal(f.replies('follow').length, 1);
+
+  f.end(1);
+  await f.bridge.idle();
+  assert.equal(f.replies('follow', '仍属原会话对象的结果').length, 1);
+  assert.doesNotMatch(JSON.stringify(f.calls), /无序号的结果|替换对象的结果/);
+});
+
+test('[FOLLOW-09] reads at most the last 200 sequence positions of the running turn', async t => {
+  const f = await setup(t);
+  f.start(1);
+  const excluded = f.say(1, 'commentary', '历史边界以外的进度', { publish: false });
+  const included = f.say(1, 'commentary', '历史边界以内的进度', { publish: false });
+  for (let index = 0; index < 199; index++) f.emit('step/end', { turn: 1 }, { publish: false });
+  const snapshot = t.mock.method(f.session, 'snapshotEvents');
+
+  await f.receive('follow', '/follow');
+  await f.bridge.idle();
+  assert.deepEqual(snapshot.mock.calls.map(call => call.arguments), [[included.seq, f.session.seq]]);
+  assert.equal(included.seq, excluded.seq + 1);
+  assert.equal(f.replies('follow', '历史边界以内的进度').length, 1);
+  assert.doesNotMatch(JSON.stringify(f.calls), /历史边界以外的进度/);
+});
+
+test('[FOLLOW-10] a failed progress card falls back to text and keeps the admission result format', async t => {
+  const f = await setup(t, { cards: true, cardCreateCode: 724 });
+  f.start(1);
+  await f.receive('follow', '/follow');
+  await f.bridge.idle();
+  assert.equal(f.calls.filter(({ kind }) => kind === 'card').length, 1);
+  assert.deepEqual(f.replies('follow', '正在跟进当前轮').map(({ request }) => request.data.msg_type), ['text']);
+  f.config.enableFeishuCard = false;
+  f.say(1, 'final', '建卡失败后的正式结果');
+  f.end(1);
+  await f.bridge.idle();
+  assert.deepEqual(f.replies('follow', '建卡失败后的正式结果').map(({ request }) => request.data.msg_type), ['interactive']);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[FOLLOW-11] switching one chat closes its old card while another chat keeps the follow', async t => {
+  const f = await setup(t, { cards: true, secondChat: true });
+  f.services.sessionController.create = async () => ({ sessionId: 'replacement' });
+  f.start(1);
+  await f.receive('old-follow', '/follow');
+  await f.receive('kept-follow', '/follow', 'other-chat');
+  await f.bridge.idle();
+  const oldCard = progressCardId(f, 'old-follow');
+  const keptCard = progressCardId(f, 'kept-follow');
+
+  await f.receive('switch', '/new');
+  await f.bridge.idle();
+  const { chats } = JSON.parse(await f.readState());
+  assert.equal(chats.chat.sessionId, 'replacement');
+  assert.equal(chats['other-chat'].sessionId, 's');
+  const oldUpdates = progressUpdates(f, oldCard).length;
+  assert.match(JSON.stringify(progressUpdates(f, oldCard).at(-1)), /已结束跟进/);
+  f.say(1, 'commentary', '换绑后仅原会话可见的进展');
+  f.say(1, 'final', '换绑后原会话的最终结果');
+  f.end(1);
+  await f.bridge.idle();
+  assert.equal(progressUpdates(f, oldCard).length, oldUpdates);
+  assert.match(JSON.stringify(progressUpdates(f, keptCard).at(-1)), /换绑后仅原会话可见的进展/);
+  assert.equal(f.replies('old-follow').length, 1);
+  assert.equal(f.replies('kept-follow', '换绑后原会话的最终结果').length, 1);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[FOLLOW-13] a mixed turn never delivers to the rejected follow or revoked task', async t => {
+  const f = await setup(t);
+  await f.receive('original', '来自飞书的请求');
+  f.start(1);
+  f.claim(1, { source: { kind: 'user', rpcId: f.prompts[0].requestId } });
+  f.emit('agent/inbox/spliced', { target: 'next-step', inserted: [{ source: { kind: 'user', rpcId: 'external-input' } }] });
+  await f.receive('follow', '/follow');
+  assert.equal(f.replies('follow', '当前轮已混入其他入口的指令，请在 DSH 中查看。').length, 1);
+
+  f.say(1, 'commentary', '混入外部指令后的进度');
+  f.say(1, 'final', '混入外部指令后的结果');
+  f.end(1);
+  await f.bridge.idle();
+  assert.doesNotMatch(JSON.stringify(f.calls), /混入外部指令后的进度|混入外部指令后的结果/);
+  assert.equal(f.replies('follow').length, 1);
+  assert.equal(f.bridge.diagnostics().retainedResults, 0);
+  assert.equal(f.prompts.length, 1);
+});
+
+test('[FOLLOW-14] a non-user failure delivers once and marks the original follow card incomplete', async t => {
+  const f = await setup(t, { cards: true });
+  f.start(1);
+  await f.receive('follow', '/follow');
+  await f.bridge.idle();
+  const cardId = progressCardId(f, 'follow');
+  f.end(1, { kind: 'error' });
+  await f.bridge.idle();
+  assert.equal(f.replies('follow', '处理未完成：error').length, 1);
+  const card = JSON.parse(progressUpdates(f, cardId).at(-1).request.data.card.data);
+  assert.match(card.header.title.content, /处理失败/);
+  assert.equal(card.header.template, 'red');
+  assert.equal(JSON.parse(await f.readState()).outbox[0].summary.status, '处理未完成');
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[FOLLOW-15] revoking access drops queued progress and prevents settlement delivery', async t => {
+  const f = await setup(t, { cards: true });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  f.start(1);
+  await f.receive('follow', '/follow');
+  await f.bridge.idle();
+  const cardId = progressCardId(f, 'follow');
+  f.say(1, 'commentary', '授权撤销前尚未发送的进展');
+  const updateCount = progressUpdates(f, cardId).length;
+  f.config.allowOpenIds = 'another-owner';
+  t.mock.timers.tick(1500);
+  f.say(1, 'commentary', '授权撤销后收到的进展');
+  f.say(1, 'final', '授权撤销后不得外发的结果');
+  f.end(1);
+  await f.bridge.idle();
+  assert.equal(progressUpdates(f, cardId).length, updateCount);
+  assert.equal(f.replies('follow').length, 1);
+  assert.equal(f.bridge.diagnostics().retainedResults, 0);
+});
+
+function attachSteering(t, f) {
+  const pending = new Map();
+  const send = t.mock.fn(input => pending.set(input.id, input));
+  const remove = t.mock.fn(id => pending.delete(id));
+  Object.assign(f.agent, { send, inbox: { remove } });
+  return { pending, send, remove };
+}
+
+test('[SUPPLEMENT-01] queued work replies to its own message after a supplemented turn finishes', async t => {
+  const f = await setup(t);
+  const { pending, send } = attachSteering(t, f);
+  await f.receive('source-a', '第一条任务');
+  f.start(1);
+  f.claim(1, { source: { kind: 'user', rpcId: f.prompts[0].requestId } });
+  await f.receive('source-b', '下一轮任务');
+  await f.receive('ps', '/ps 第一轮补充');
+  assert.equal(f.prompts.length, 1);
+  assert.equal(send.mock.callCount(), 1);
+  const [supplement] = send.mock.calls[0].arguments;
+  assert.equal(pending.delete(supplement.id), true);
+  f.claim(1, supplement);
+  f.emit('user/message', supplement);
+  f.say(1, 'final', '只回复第一条任务的内容');
+  f.end(1);
+  await f.bridge.idle();
+  assert.equal(f.prompts.length, 2);
+  assert.deepEqual(f.prompts[1].content, [{ type: 'text', text: '下一轮任务' }]);
+  f.start(2);
+  f.claim(2, { source: { kind: 'user', rpcId: f.prompts[1].requestId } });
+  f.say(2, 'final', '只回复第二条任务的内容');
+  f.end(2);
+  await f.bridge.idle();
+  assert.deepEqual(f.replies('source-a').map(({ request }) => JSON.parse(request.data.content).text), ['只回复第一条任务的内容']);
+  assert.deepEqual(f.replies('source-b').map(({ request }) => JSON.parse(request.data.content).text), ['只回复第二条任务的内容']);
+  assert.deepEqual(f.replies('ps').map(({ request }) => JSON.parse(request.data.content).text), ['已提交补充指令，等待当前轮处理。']);
+  assert.equal(f.prompts.length, 2);
+  assert.equal(send.mock.callCount(), 1);
+});
+
+test('[SUPPLEMENT-06] an inbox removal method alone cannot submit a supplement', async t => {
+  const f = await setup(t);
+  const remove = t.mock.fn();
+  f.agent.inbox = { remove };
+  f.start(1);
+  await f.receive('unsupported', '/ps 仅支持移除的宿主');
+  assert.equal(f.replies('unsupported', '当前 DSH 不支持补充指令。').length, 1);
+  f.end(1);
+  await f.bridge.idle();
+  assert.equal(remove.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[SUPPLEMENT-07] only an authorized mentioned group user reaches the live turn', async t => {
+  const f = await setup(t, { config: { groupReplyAll: false } });
+  const { send } = attachSteering(t, f);
+  f.start(1);
+  const mentions = [{ key: '@_user_1' }];
+  await f.receive('unauthorized', '/ps 未授权', 'chat', 'group', { openId: 'outsider', mentions });
+  await f.receive('bot', '/ps 来自应用', 'chat', 'group', { senderType: 'app', mentions });
+  await f.receive('unmentioned', '/ps 没有提及', 'chat', 'group');
+  assert.equal(f.replies('unauthorized', '用户未授权').length, 1);
+  assert.equal(f.replies('bot').length, 0);
+  assert.equal(f.replies('unmentioned').length, 0);
+  assert.equal(send.mock.callCount(), 0);
+
+  await f.receive('mentioned', '@_user_1 /ps 合法群补充', 'chat', 'group', { mentions });
+  assert.equal(f.replies('mentioned', '已提交补充指令').length, 1);
+  assert.equal(send.mock.callCount(), 1);
+  const [message, target, wakeup] = send.mock.calls[0].arguments;
+  assert.deepEqual(message.content, [{ type: 'text', text: '合法群补充' }]);
+  assert.equal(target, 'next-step');
+  assert.equal(wakeup, false);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[SUPPLEMENT-09] a turn ending before receipt finishes cannot receive the stale supplement', async t => {
+  for (const successor of [false, true]) {
+    const f = await setup(t);
+    const { send } = attachSteering(t, f);
+    f.start(1);
+    const receiving = f.receive('ps', '/ps 只补给收到时的轮次');
+    f.end(1);
+    if (successor) f.start(2);
+    await receiving;
+    await f.bridge.idle();
+    assert.equal(f.replies('ps', '收到 /ps 时的轮次已结束或变化，请重新发送 /ps。').length, 1);
+    assert.equal(send.mock.callCount(), 0);
+    assert.deepEqual(f.prompts, []);
+  }
+});
+
+test('[SUPPLEMENT-10] only matching completion or bridge shutdown removes pending supplements', async t => {
+  const f = await setup(t);
+  const { pending, send, remove } = attachSteering(t, f);
+  f.start(1);
+  await f.receive('first-ps', '/ps 未认领的补充');
+  const [first] = send.mock.calls[0].arguments;
+  await f.receive('stop', '/stop');
+  assert.equal(f.replies('stop', '已请求停止当前轮').length, 1);
+  assert.deepEqual(f.cancellations, [{ sessionId: 's' }]);
+  f.bridge.onEvent({ id: f.session.id }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  f.emit('turn/end', { turn: 99, reason: { kind: 'completed' } });
+  await f.bridge.idle();
+  assert.equal(remove.mock.callCount(), 0);
+  assert.equal(pending.get(first.id), first);
+
+  f.end(1);
+  assert.equal(remove.mock.callCount(), 0, 'host inbox removal is deferred until event publication returns');
+  await f.bridge.idle();
+  f.start(2);
+  assert.deepEqual(remove.mock.calls.map(call => call.arguments), [[first.id]]);
+  assert.equal(pending.size, 0, 'the next turn has no pending supplement from its predecessor');
+
+  await f.receive('second-ps', '/ps 关闭桥接时未认领的补充');
+  const [second] = send.mock.calls[1].arguments;
+  assert.equal(pending.get(second.id), second);
+  await f.bridge.stop();
+  assert.deepEqual(remove.mock.calls.map(call => call.arguments), [[first.id], [second.id]]);
+  assert.equal(pending.size, 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[SUPPLEMENT-11] a mixed-case post submits normalized text and honors sender context', async t => {
+  const f = await setup(t);
+  const { send } = attachSteering(t, f);
+  f.start(1);
+  for (const enabled of [false, true]) {
+    f.config.injectSender = enabled;
+    const messageId = enabled ? 'post-with-context' : 'post-without-context';
+    await f.bridge.receive(normalizeEvent({ event: {
+      message: {
+        message_id: messageId, chat_id: 'chat', chat_type: 'p2p', message_type: 'post',
+        content: JSON.stringify({ content: [
+          [{ tag: 'text', text: ' @_user_1  /pS 第一行' }, { tag: 'at', user_id: 'ou_example' }],
+          [{ tag: 'text', text: '第二行 ' }, { tag: 'img', image_key: 'supplement-image' }],
+        ] }),
+        mentions: [{ key: '@_user_1' }],
+      },
+      sender: { sender_type: 'user', sender_id: { open_id: 'owner', user_id: 'owner' } },
+    } }));
+    assert.equal(f.replies(messageId, '已提交补充指令').length, 1);
+  }
+  assert.deepEqual(send.mock.calls.map(({ arguments: [input] }) => input.content), [
+    [{ type: 'text', text: '第一行\n第二行' }],
+    [{ type: 'text', text: '[feishu-bridge platform=feishu sender_id="owner" chat_id="chat" message_id="post-with-context"]\n\n第一行\n第二行' }],
+  ]);
+  assert.equal(f.calls.filter(({ kind }) => kind === 'download').length, 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[SUPPLEMENT-12] a failed receipt leaves the supplement claimable and the original task deliverable', async t => {
+  const f = await setup(t);
+  const { pending, send, remove } = attachSteering(t, f);
+  await f.receive('source', '原始任务');
+  f.start(1);
+  f.claim(1, { source: { kind: 'user', rpcId: f.prompts[0].requestId } });
+  f.hooks.reply = request => request.path.message_id === 'ps' ? { code: 721 } : undefined;
+  await f.receive('ps', '/ps 回执失败也应处理');
+  assert.equal(send.mock.callCount(), 1);
+  const [input] = send.mock.calls[0].arguments;
+  assert.equal(pending.get(input.id), input);
+  const activity = (await f.readActivity()).trim().split('\n').map(JSON.parse);
+  assert.ok(activity.some(entry => entry.kind === 'reply-failed' && entry.messageId === 'ps' && entry.stage === 'reply' && entry.errorCode === 721));
+
+  f.emit('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [input] });
+  assert.equal(pending.delete(input.id), true);
+  f.claim(1, input);
+  f.emit('user/message', input);
+  f.say(1, 'final', '带补充输入的正式结果');
+  f.end(1);
+  await f.bridge.idle();
+  assert.equal(f.replies('source', '带补充输入的正式结果').length, 1);
+  assert.equal(f.replies('ps').length, 1);
+  assert.equal(f.replies('ps', '带补充输入的正式结果').length, 0);
+  assert.deepEqual(remove.mock.calls.map(call => call.arguments), [[input.id]]);
+  assert.equal(pending.size, 0);
+  assert.equal(f.prompts.length, 1);
 });

@@ -7,9 +7,10 @@
 import assert from 'node:assert/strict'
 import files, { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
-import { tmpdir } from 'node:os'
+import os, { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
+import { createBridge } from '../dist/bridge.js'
 import { bridgeStoragePaths, migrateBridgeStorage } from '../dist/bridge/storage.js'
 
 async function setup(t) {
@@ -184,3 +185,66 @@ for (const code of ['EPERM', 'EIO']) {
     assert.deepEqual(await readdir(parent), [])
   })
 }
+
+test('[CONFIG-10] a staged copy failure blocks connection and startup restores legacy deduplication after retry', async t => {
+  const { home, statePath, legacyDirectory, destination, parent } = await setup(t)
+  const src = join(legacyDirectory, 'state.json')
+  await mkdir(legacyDirectory, { recursive: true })
+  const oldState = JSON.stringify({ seen: ['already-seen'] })
+  await writeFile(src, oldState)
+  const restoreHome = mockBuiltin(t, os, 'homedir', () => home)
+  const warnings = []
+  const replies = []
+  let connects = 0
+  const bridge = createBridge({ get() {}, logger: { info() {}, warn: text => warnings.push(text) } }, {
+    appId: 'app', appSecret: 'migration-credential', allowOpenIds: 'ou_operator', enableFeishuCard: false, startupNotification: false,
+  }, {
+    async connectFeishu() {
+      connects++
+      return {
+        client: { im: { message: { async reply(request) { replies.push(request); return { code: 0 } } } } },
+        getConnectionStatus: () => ({ state: 'open', online: true }),
+        async stop() {},
+      }
+    },
+  })
+  const copy = files.copyFile
+  const failure = Object.assign(new Error('private copy failure'), { code: 'EACCES' })
+  const restoreCopy = mockBuiltin(t, files, 'copyFile', async (source, target) => {
+    await copy(source, target)
+    throw failure
+  })
+  try {
+    try { await assert.rejects(bridge.start(), failure) } finally { restoreCopy() }
+    assert.equal(connects, 0)
+    assert.deepEqual(warnings, ['[feishu-bridge] STATE_MIGRATION_FAILED'])
+    assert.deepEqual(await readdir(parent), [])
+    assert.equal(await readFile(src, 'utf8'), oldState)
+
+    await bridge.start()
+    const message = { chatId: 'chat', openId: 'ou_operator', messageType: 'text', content: { text: '/help' } }
+    await bridge.receive({ ...message, messageId: 'already-seen' })
+    await bridge.receive({ ...message, messageId: 'fresh' })
+    await bridge.idle()
+    assert.equal(connects, 1)
+    assert.equal(bridge.diagnostics().online, true)
+    assert.deepEqual(replies.map(reply => reply.path.message_id), ['fresh'])
+    assert.deepEqual(JSON.parse(await readFile(statePath, 'utf8')).seen, ['already-seen', 'fresh'])
+    assert.equal(JSON.parse(await readFile(join(destination, 'diagnostics.json'), 'utf8')).lastEvent, 'reply')
+    assert.equal(await readFile(src, 'utf8'), oldState)
+  } finally {
+    restoreHome()
+    await bridge.stop()
+  }
+})
+
+test('[CONFIG-09] migration keeps historical startup notifications and debug logs in the legacy directory', async t => {
+  const { statePath, legacyDirectory, destination } = await setup(t)
+  const excluded = ['debug.log', 'debug.log.1', 'feishu-messages.log', 'feishu-messages.log.1', 'startup-notifications.json']
+  await mkdir(legacyDirectory, { recursive: true })
+  for (const file of ['state.json', ...excluded]) await writeFile(join(legacyDirectory, file), `previous ${file}`)
+  await migrateBridgeStorage(statePath, legacyDirectory)
+  assert.deepEqual(await readdir(destination), ['state.json'])
+  assert.equal(await readFile(statePath, 'utf8'), 'previous state.json')
+  for (const file of excluded) assert.equal(await readFile(join(legacyDirectory, file), 'utf8'), `previous ${file}`)
+})

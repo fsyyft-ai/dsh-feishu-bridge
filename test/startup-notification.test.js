@@ -9,6 +9,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir, uptime } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
+import { createBridge } from '../dist/bridge.js'
 import { STARTUP_COOLDOWN_MS, STARTUP_DELAY_MS, createStartupNotification, startupCard, startupFacts } from '../dist/startup-notification.js'
 
 const config = { appId: 'sample-app', appSecret: 'private-app-secret', domain: 'feishu', allowOpenIds: 'ou_a, ou_b；ou_a，oc_group;wrong' }
@@ -18,6 +19,67 @@ const currentTime = 1_766_000_000_000
 const fixtureFacts = { hostname: 'sample-host', hostPid: 15, hostStartedAt: currentTime - 1000, systemStartedAt: currentTime - 4000 }
 const processReports = []
 const once = { ...config, allowOpenIds: 'ou_a' }
+
+test('[STARTUP-02] bridge schedules after credentials arrive and skips late changes after an ineligible round', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const [ineligible, update] of [
+    [undefined, { allowOpenIds: 'ou_b' }],
+    [{ startupNotification: false }, { startupNotification: true }],
+    [{ allowOpenIds: 'oc_group;ou_bad-id' }, { allowOpenIds: 'ou_b' }],
+  ]) {
+    const { statePath } = await setup(t)
+    const options = { allowOpenIds: 'ou_a', enableFeishuCard: false, ...ineligible }
+    const requests = []
+    let connected = 0
+    const bridge = createBridge({ get() {}, logger: { info() {}, warn() {}, error() {} } }, options, {
+      statePath,
+      async connectFeishu() {
+        connected++
+        return {
+          getConnectionStatus: () => ({ state: 'reconnecting', online: false }),
+          client: { im: { message: { async create(request) { requests.push(request); return receipt } } } },
+          async stop() {},
+        }
+      },
+    })
+    try {
+      await bridge.start()
+      t.mock.timers.tick(30_000)
+      await bridge.idle()
+      assert.equal(connected, 0)
+      assert.deepEqual(requests, [])
+
+      Object.assign(options, { appId: 'app', appSecret: 'example-secret' })
+      await bridge.reconfigure()
+      assert.equal(connected, 1)
+      assert.equal(bridge.diagnostics().online, false)
+      t.mock.timers.tick(29_999)
+      assert.deepEqual(requests, [])
+      t.mock.timers.tick(1)
+      await bridge.idle()
+
+      const recipients = ineligible ? [] : ['ou_a']
+      assert.deepEqual(requests.map(request => request.data.receive_id), recipients)
+      if (ineligible) {
+        await assert.rejects(readFile(join(dirname(statePath), 'startup-notifications.json')), { code: 'ENOENT' })
+      } else {
+        assert.equal(requests[0].params.receive_id_type, 'open_id')
+        assert.equal(requests[0].data.msg_type, 'interactive')
+        const saved = JSON.parse(await readFile(join(dirname(statePath), 'startup-notifications.json'), 'utf8'))
+        assert.equal(typeof saved.recipients.ou_a.sentAt, 'number')
+      }
+
+      Object.assign(options, update)
+      await bridge.reconfigure()
+      t.mock.timers.tick(30_000)
+      await bridge.idle()
+      assert.equal(connected, 1)
+      assert.deepEqual(requests.map(request => request.data.receive_id), recipients)
+    } finally {
+      await bridge.stop()
+    }
+  }
+})
 
 async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-startup-'))
@@ -451,6 +513,140 @@ test('an instance stopped before its queued work runs leaves state and transport
   assert.equal(JSON.parse(await readFile(statePath, 'utf8')).recipients.ou_a.sentAt, undefined)
 })
 
+test('[STARTUP-04] rejects a whitespace-only receipt ID and retains the pending delivery', async t => {
+  const { make, statePath } = await setup(t)
+  const requests = []
+  const outcomes = []
+  await make({
+    send: async (_client, id, card, uuid) => {
+      requests.push({ id, card, uuid })
+      return { code: 0, data: { message_id: ' \t\n' } }
+    },
+    recordDelivery: outcome => outcomes.push(outcome),
+  }).ready(once, client)
+  assert.equal(requests.length, 1)
+  assert.deepEqual(outcomes, [{ errorCode: 'STARTUP_RECEIPT_MISSING' }])
+  const saved = JSON.parse(await readFile(statePath, 'utf8')).recipients.ou_a
+  assert.equal(saved.sentAt, undefined)
+  assert.equal(saved.uuid, requests[0].uuid)
+  assert.deepEqual(saved.card, requests[0].card)
+})
+
+test('[STARTUP-05] waits the default ten seconds before each timeout and retries only once', async t => {
+  const { make, logs, statePath } = await setup(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const entered = [Promise.withResolvers(), Promise.withResolvers()]
+  const never = new Promise(() => {})
+  const requests = []
+  const notify = make({ send: (...request) => {
+    entered[requests.length]?.resolve()
+    requests.push(request)
+    return never
+  } })
+  t.after(() => notify.stop())
+  const work = notify.ready(once, client)
+  const finished = work.then(() => true)
+  await entered[0].promise
+  for (const attempt of [1, 2]) {
+    t.mock.timers.tick(9_999)
+    assert.equal(await Promise.race([finished, new Promise(resolve => setImmediate(resolve, false))]), false)
+    assert.equal(requests.length, attempt)
+    assert.equal(logs.length, attempt - 1)
+    t.mock.timers.tick(1)
+    if (attempt === 1) await entered[1].promise
+  }
+  await work
+  assert.deepEqual(requests, [requests[0], requests[0]])
+  assert.deepEqual(logs, ['STARTUP_SEND_TIMEOUT', 'STARTUP_SEND_TIMEOUT'])
+  const saved = JSON.parse(await readFile(statePath, 'utf8')).recipients.ou_a
+  assert.equal(saved.uuid, requests[0][3])
+  assert.equal(saved.sentAt, undefined)
+})
+
+test('[STARTUP-06] replays the original footer before upgrade cooldown expires and generates a new card afterward', async t => {
+  const { make, calls, statePath } = await setup(t)
+  const old = { ...once, startupFooterMarkdown: '**old**\n[help](https://example.test/old)' }
+  const fresh = { ...once, startupFooterMarkdown: '**new**' }
+  let at = currentTime
+  const clock = { now: () => at }
+  await make({ ...clock, send: async () => undefined }).ready(old, client)
+  const saved = JSON.parse(await readFile(statePath, 'utf8')).recipients.ou_a
+  assert.equal(saved.card.elements.at(-1).elements[0].content, old.startupFooterMarkdown)
+  await make({ ...clock, send: async (client, id, card, uuid) => {
+    calls.push({ client, id, card, uuid })
+    return undefined
+  } }).ready(fresh, client)
+  assert.equal(calls.length, 1)
+  assert.deepEqual({ card: calls[0].card, uuid: calls[0].uuid }, { card: saved.card, uuid: saved.uuid })
+
+  at += 299_999
+  await make({ ...clock, version: '0.9.2' }).ready(fresh, client)
+  assert.equal(calls.length, 1)
+  at++
+  await make({ ...clock, version: '0.9.2' }).ready(fresh, client)
+  assert.equal(calls.length, 2)
+  assert.notEqual(calls[1].uuid, saved.uuid)
+  assert.equal(rows(calls[1].card)['插件版本'], '0.9.2')
+  assert.equal(calls[1].card.elements.at(-1).elements[0].content, fresh.startupFooterMarkdown)
+})
+
+test('[STARTUP-07] checks live authorization and app identity again before retrying a timed-out send', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const [change, expected] of [
+    [{ allowOpenIds: 'ou_b' }, ['ou_a', 'ou_b']],
+    [{ startupNotification: false }, ['ou_a']],
+    [{ appId: 'other-app' }, ['ou_a']],
+    [{ appSecret: 'other-secret' }, ['ou_a']],
+    [{ domain: 'lark' }, ['ou_a']],
+  ]) {
+    const { make, statePath } = await setup(t)
+    const first = Promise.withResolvers()
+    const recipients = []
+    let latest = config
+    const notify = make({
+      timeoutMs: 10,
+      send: async (_client, id) => {
+        recipients.push(id)
+        if (recipients.length === 1) { first.resolve(id); await new Promise(() => {}) }
+        return receipt
+      },
+      recordDelivery: outcome => {
+        if (outcome.errorCode === 'STARTUP_SEND_TIMEOUT') latest = { ...config, ...change }
+      },
+    })
+    t.after(() => notify.stop())
+    const work = notify.ready(config, client, () => latest)
+    assert.equal(await first.promise, 'ou_a')
+    t.mock.timers.tick(10)
+    await work
+    assert.deepEqual(recipients, expected)
+    const saved = JSON.parse(await readFile(statePath, 'utf8')).recipients
+    assert.equal(saved.ou_a.sentAt, undefined)
+    assert.equal(saved.ou_b?.sentAt, expected.length === 2 ? currentTime : undefined)
+  }
+})
+
+test('[STARTUP-09] fails closed on an inaccessible cooldown file and can read it after recovery', async t => {
+  const { make, logs, statePath, calls } = await setup(t)
+  await make().ready(once, client)
+  const original = await readFile(statePath, 'utf8')
+  let denied = true
+  const read = files.readFile
+  mockBuiltin(t, files, 'readFile', async (path, ...args) => {
+    if (denied && path === statePath) throw failure('EACCES')
+    return read(path, ...args)
+  })
+  const updated = { ...config, allowOpenIds: 'ou_a ou_new' }
+  await make().ready(updated, client)
+  assert.deepEqual(calls.map(call => call.id), ['ou_a'])
+  assert.deepEqual(logs, ['STARTUP_STATE_UNREADABLE'])
+  denied = false
+  assert.equal(await readFile(statePath, 'utf8'), original)
+  assert.deepEqual(await readdir(dirname(statePath)), ['state.json'])
+  await make().ready(updated, client)
+  assert.deepEqual(calls.map(call => call.id), ['ou_a', 'ou_new'])
+})
+
 test('fails closed on corrupt state and sanitizes write errors, even when the reporter throws', async t => {
   const { make, logs, statePath, calls } = await setup(t)
   await mkdir(dirname(statePath))
@@ -644,4 +840,51 @@ test('identifies npm CLI and Web hosts by their real entry and preserves an entr
   const missing = await card()
   assert.equal(missing['DSH 入口命令'], command(otherEntry))
   assert.equal(missing['DSH 版本'], '未确认')
+})
+
+test('[STARTUP-08] stopping an in-flight send leaves its attempt pending and bars the next recipient', async t => {
+  const { make, statePath } = await setup(t)
+  const entered = Promise.withResolvers()
+  const lateReceipt = Promise.withResolvers()
+  const attempts = []
+  const notify = make({ send: (_client, id) => {
+    attempts.push(id)
+    entered.resolve(id)
+    return lateReceipt.promise
+  } })
+  const work = notify.ready(config, client)
+  try {
+    assert.equal(await entered.promise, 'ou_a')
+    notify.stop()
+    await work
+    assert.deepEqual(attempts, ['ou_a'])
+    const pending = await readFile(statePath, 'utf8')
+    const { recipients } = JSON.parse(pending)
+    assert.deepEqual(Object.keys(recipients), ['ou_a'])
+    assert.equal(recipients.ou_a.sentAt, undefined)
+
+    lateReceipt.resolve(receipt)
+    await new Promise(setImmediate)
+    assert.deepEqual(attempts, ['ou_a'])
+    assert.equal(await readFile(statePath, 'utf8'), pending)
+  } finally {
+    notify.stop()
+    lateReceipt.resolve(receipt)
+    await work
+  }
+})
+
+test('[STARTUP-10] sends and persists a card even when desktop process metadata is unavailable', async t => {
+  const { make, calls, logs, statePath } = await setup(t)
+  mockProcess(t, (_file, _args, _options, callback) => callback(failure('ENOENT')))
+  const runtime = { platform: 'win32', execPath: 'C:\\DSH.exe', pid: 42 }
+  await make({ facts: (now, options) => startupFacts(now, { ...options, runtime }) }).ready(once, client)
+  assert.deepEqual(logs, ['STARTUP_DESKTOP_QUERY_UNAVAILABLE attempt=1'])
+  assert.deepEqual(calls.map(call => call.id), ['ou_a'])
+  const values = rows(calls[0].card)
+  assert.equal(values['APP 版本'], '未确认')
+  assert.equal(values['APP 入口命令'], '未确认')
+  assert.equal(values['DSH 进程编号'], '42')
+  assert.equal(values['插件进程编号'], '42')
+  assert.equal(JSON.parse(await readFile(statePath, 'utf8')).recipients.ou_a.sentAt, currentTime)
 })
