@@ -69,7 +69,7 @@ function needsStartupFooter(config: unknown): boolean {
 }
 
 type HostEvents = {
-  'agent/created': [agent: unknown]
+  'agent/created': [input: { agent: { session: unknown } }]
   'agent/inbox/claimed': [input: { agent: unknown; message: unknown; turn: unknown }]
   'agent/assistant-stream': [payload: unknown]
   'session/event': [session: unknown, event: unknown]
@@ -148,8 +148,14 @@ export function activateHost(
   const disposers = [
     ctx.on('approval/request', (request, next) => bridge.onApproval(request, next), { global: true, prepend: true }),
     ctx.on('user-questions/request', (request, next) => bridge.onQuestion(request, next), { global: true, prepend: true }),
-    ctx.on('agent/created', agent => bridge.onQuestionProjection(record(agent)?.session), { global: true }),
-    ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => bridge.onClaimed(agent, message, turn), { global: true }),
+    ctx.on('agent/created', ({ agent }) => bridge.onQuestionProjection(agent.session), { global: true }),
+    ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
+      try {
+        bridge.onClaimed(agent, message, turn)
+      } catch {
+        console.warn('[feishu-bridge] AGENT_CLAIM_LISTENER_FAILED')
+      }
+    }, { global: true }),
     ctx.on('agent/assistant-stream', payload => {
       try {
         bridge.onStream(payload)
@@ -177,7 +183,9 @@ export function activateHost(
       if (namespace !== name || disposed) return
       void started.then(() => {
         if (!disposed) return bridge.reconfigure()
-      }).catch(() => {})
+      }).catch(() => {
+        console.warn('[feishu-bridge] SETTINGS_RECONFIGURE_FAILED')
+      })
     }, { global: true }),
     ctx.on('credentials/reference-updated', reference => {
       if (reference !== SECRET_REF || disposed) return

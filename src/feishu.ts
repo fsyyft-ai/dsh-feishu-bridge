@@ -799,6 +799,13 @@ export function closeCard(client: FeishuClient, card: ProgressCard, payload?: Pr
   })
 }
 
+export class MissingCardReceipt extends Error {}
+
+export function navigationMessageId(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) throw new MissingCardReceipt('飞书没有返回导航消息 ID')
+  return value.trim()
+}
+
 export function replyNavigation(client: FeishuClient, messageId: string, card: unknown, uuid: string = randomUUID()) {
   return sendCardReply(client, messageId, () => serializeDisplayCard(card), uuid)
 }
@@ -839,9 +846,7 @@ export async function replyWorkspaceNavigation(client: FeishuClient, messageId: 
     path: { message_id: messageId },
     data: { msg_type: 'interactive', content: JSON.stringify({ type: 'card', data: { card_id: cardId } }), uuid: delivery.uuid },
   }), '回复工作区导航卡片')
-  const replyId = sent.data?.message_id
-  if (!replyId) throw new Error('飞书没有返回导航消息 ID')
-  return { cardId, messageId: replyId }
+  return { cardId, messageId: navigationMessageId(sent.data?.message_id) }
 }
 
 /** The caller advances the sequence per card before each attempt, including after a timeout. */

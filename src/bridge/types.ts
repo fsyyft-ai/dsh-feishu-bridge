@@ -112,6 +112,8 @@ export interface PendingRow extends MessageRoute {
   config: PendingConfig
 }
 
+export type ToolKind = 'command' | 'interaction' | 'ordinary' | 'unknown'
+
 export interface PendingItem extends PendingRow {
   generation: number
   text: string
@@ -119,7 +121,7 @@ export interface PendingItem extends PendingRow {
   progress: Progress
   card?: BridgeCard
   cardTask?: Promise<void>
-  toolIds?: Set<string>
+  toolKinds?: Map<string, ToolKind>
   latestTurn?: number
   latestReplyUsage?: LatestReplyUsage
   goalId?: string
@@ -167,6 +169,9 @@ export interface Activity {
   type?: string
   error?: unknown
   requestId?: string
+  deliveryId?: string
+  sentParts?: number
+  totalParts?: number
   cardId?: string
   toolCallId?: string
   messageId?: string
