@@ -1,0 +1,2 @@
+# Development only. The retrospective CLI uses the Python standard library.
+coverage==7.18.0

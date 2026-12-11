@@ -19,11 +19,30 @@ run_engineering_retrospective() {
     'sys.path.insert(0, base)' \
     'if sys.argv[1:] == ["--test"]:' \
     '    unittest.main(module=None, argv=["tests", "discover", "-v", "-s", base])' \
+    'elif sys.argv[1:] == ["--coverage"]:' \
+    '    import coverage, glob' \
+    '    files = sorted(glob.glob(base + "/*.py"))' \
+    '    cov = coverage.Coverage(config_file=False, branch=True, data_file=None, include=files)' \
+    '    cov.clear_exclude()' \
+    '    with cov.collect():' \
+    '        suite = unittest.defaultTestLoader.discover(base)' \
+    '        result = unittest.TextTestRunner(verbosity=2).run(suite)' \
+    '    score = cov.report(morfs=files, show_missing=True, precision=2)' \
+    '    sys.exit(int(not result.wasSuccessful() or not result.testsRun or bool(result.skipped) or score < 100))' \
     'else:' \
     '    runpy.run_path(base + "/retrospective.py", run_name="__main__")' > "$entry/run.py" || return 1
   .venv/bin/python -B "$entry/run.py" "$@"
 }
 run_engineering_retrospective --test
+```
+
+## 复查测试覆盖率
+
+在同一终端加载上面的函数。仅测覆盖率时需要安装[测试依赖](../../../requirements.txt)。工具本身及 `--test` 保持标准库运行。覆盖率从测试发现前开始采集，逐一检查脚本目录下所有 Python 文件，包含测试模块、独立入口和异常处理。未运行用例、有失败或跳过、语句或分支未全覆盖时命令返回非零。根据 `Missing` 列定位未执行的行和分支，保留结果供评估。
+
+```bash
+.venv/bin/python -m pip install -r requirements.txt
+run_engineering_retrospective --coverage
 ```
 
 ## 先预览，再核查

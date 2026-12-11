@@ -1,6 +1,11 @@
 # Copyright (c) 2027 fsyyft-ai
 # SPDX-License-Identifier: MIT
-"""从正式复盘、教训与本地验收记录重算统计，不写入缓存或进度。"""
+"""从正式复盘、教训与本地验收记录重算三类统计。
+
+按每条教训分别汇总有依据的事件、实质引用它的复盘和实际核查它的工作单。
+正式记录异常会中止统计。本地验收来源不全时保留警告和可核查部分，避免
+把缺证误报成零次。所有入口均只读，调用方负责确认事件独立性与出处真实性。
+"""
 
 import json
 import re
@@ -9,6 +14,7 @@ from pathlib import Path
 
 
 def _unique(pairs):
+    """将 JSON 解码器提供的键值对还原为字典，遇重复键抛出 ValueError。"""
     obj = {}
     for key, value in pairs:
         if key in obj:
@@ -18,10 +24,15 @@ def _unique(pairs):
 
 
 def _invalid_constant(value):
+    """遇到 NaN 或正负 Infinity 时抛出 ValueError，禁止写入非标准 JSON 值。"""
     raise ValueError(f"非标准 JSON 常量 {value}")
 
 
 def _object(text):
+    """解析 JSON 文本并返回顶层字典。
+
+    语法错误、任一层重复字段、非标准数值常量或顶层非对象均抛出 ValueError。
+    """
     obj = json.loads(text, object_pairs_hook=_unique, parse_constant=_invalid_constant)
     if not isinstance(obj, dict):
         raise ValueError("需要 JSON 对象")
@@ -29,11 +40,17 @@ def _object(text):
 
 
 def _string(value):
+    """判断值是否为无首尾空白的非空字符串，排除整个字段仍为尖括号占位符的情况。"""
     return (isinstance(value, str) and bool(value) and value.strip() == value
             and not re.fullmatch(r"<[^>]*>", value))
 
 
 def _strings(record, key):
+    """校验并返回记录中 key 对应的原始字符串列表。
+
+    仅 lessonIds 可为空，表示没有实质引用。字段缺失、成员重复、字符串
+    无效或教训编号不符合六位非零编号约定时抛出 ValueError。
+    """
     values = record.get(key)
     if (not isinstance(values, list) or not all(map(_string, values))
             or len(set(values)) != len(values) or (not values and key != "lessonIds")):
@@ -44,12 +61,18 @@ def _strings(record, key):
 
 
 def _filename(name):
+    """检查验收文件名，遇路径分隔符、空字符或非 .json 后缀时抛出 ValueError。"""
     if not _string(name) or not re.fullmatch(r"[^/\\\x00]+\.json", name):
         raise ValueError("file 必须是验收目录直属 JSON 文件名")
 
 
 def validate_record(text: str, kind: str) -> dict:
-    """校验首个一级标题后的 JSON 元数据，原样返回扩展字段。"""
+    """读取 Markdown 正文 text 中首个一级标题后的 JSON 元数据。
+
+    kind 为 R 时校验复盘类型及实质引用，为 L 时校验事件、分类、状态与
+    证据关联。返回保留扩展字段的字典。标题、围栏、类型、字段或关联格式
+    无效时抛出 ValueError。此处仅校验结构，证据文件由 check_source 核对。
+    """
     text = text.replace("\r\n", "\n")
     title = re.search(r"^# +(.+)$", text, re.M)
     if not title or not _string(title[1].strip()):
@@ -91,6 +114,12 @@ def validate_record(text: str, kind: str) -> dict:
 
 
 def _acceptance(directory, name):
+    """从验收目录 directory 读取直属文件 name，返回工作单标识与证据行索引。
+
+    索引键为文件内唯一的 evidence.id。旧记录可缺少工作单标识，此时返回
+    None 作为首项。符号链接、文件读取失败、JSON 无效、证据数组缺失或
+    证据编号有歧义时抛出 ValueError，避免同名证据覆盖先前结果。
+    """
     _filename(name)
     path = directory / name
     if directory.is_symlink() or path.is_symlink() or not path.is_file():
@@ -113,11 +142,16 @@ def _acceptance(directory, name):
 
 
 def _verified(row):
+    """判断证据行是否具备有效出处和明确的执行结果，失败与通过均表示实际核查。"""
     return row.get("result") in ("通过", "失败") and _string(row.get("reference"))
 
 
 def check_source(acceptance: Path, file: str, id: str) -> dict:
-    """核对一条实际执行的验收证据。旧记录可没有 5.6 的核查字段。"""
+    """按验收目录 acceptance、直属文件名 file 和证据编号 id 返回实际执行的原始行。
+
+    文件不可用、证据缺失、结果未确定或缺少出处时抛出 ValueError。旧记录
+    不要求有工作单标识或 lessonIds，仍可支持事件判断，但不能据此增加核查次数。
+    """
     _, rows = _acceptance(acceptance, file)
     if not _string(id) or id not in rows or not _verified(rows[id]):
         raise ValueError(f"{file} evidence.id={id} 缺失、未实际执行或缺少出处")
@@ -125,6 +159,12 @@ def check_source(acceptance: Path, file: str, id: str) -> dict:
 
 
 def _records(directory, kind, width):
+    """按文件名顺序生成正式记录的编号与元数据字典。
+
+    directory 为记录目录，kind 指定前缀，width 指定数字位数。跳过模板和
+    其他非匹配文件。符号链接目录、无效记录或全零编号抛出 ValueError，
+    正式文件读取失败时向调用方传递 OSError。
+    """
     if directory.is_symlink():
         raise ValueError(f"{directory} 不能是符号链接")
     for path in sorted(directory.glob(f"{kind}*.md")):
@@ -139,7 +179,15 @@ def _records(directory, kind, width):
 
 
 def statistics(docs: Path, acceptance: Path) -> dict:
-    """按独立事件、实质引用和工作单分别去重。保留可复查的脱敏出处。"""
+    """按独立事件、实质引用和工作单重算每条教训的统计。
+
+    docs 指向开发文档目录，acceptance 指向公共 Git 目录下的验收记录目录。
+    返回含 lessons 和 warnings 的字典。每条教训附事件依据、待确认事件、
+    复盘编号与核查来源。无已确认事件或无核查输入时对应次数为 None。
+
+    正式记录无效或引用悬空时抛出 ValueError。无法读取正式文件时传递
+    OSError。单个验收文件或核查关联异常时保留警告，继续处理其余来源。
+    """
     lessons = dict(_records(docs / "lessons", "L", 6))
     refs = defaultdict(list)
     for review, meta in _records(docs / "retrospectives", "R", 5):
@@ -160,6 +208,7 @@ def statistics(docs: Path, acceptance: Path) -> dict:
         for key, row in rows.items():
             source = dict(file=path.name, id=key, result=row.get("result"), reference=row.get("reference"))
             if _verified(row):
+                # 事件依据按文件和证据编号定位，旧记录不必具备核查扩展字段。
                 sources[path.name, key] = source
             if "lessonIds" not in row:
                 continue
@@ -189,6 +238,7 @@ def statistics(docs: Path, acceptance: Path) -> dict:
                 continue
             events.append(dict(sources[key], eventId=next(iter(ids))))
         confirmed = {item["eventId"] for item in events}
+        # 保留各阶段的原始核查结果，仅在计算次数时合并同一工作单。
         orders = {item["workOrderId"] for item in checks[lesson] if item["counted"]}
         result[lesson] = dict(
             occurrences=len(confirmed) or None, references=len(refs[lesson]),

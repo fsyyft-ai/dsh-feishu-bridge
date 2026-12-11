@@ -1,8 +1,16 @@
 # Copyright (c) 2027 fsyyft-ai
 # SPDX-License-Identifier: MIT
+"""在独立 Git 仓库验证复盘计划、登记、故障恢复和命令行边界。
+
+每个用例都建立真实提交图和独立的公共目录。故障注入仅替换目标操作，
+通过正式文件、运行登记和实际命令输出检查失败后仍能观察到的状态。
+"""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -12,11 +20,15 @@ import retrospective as app
 
 
 def record(meta):
+    """生成最小 Markdown 标题和 JSON 围栏，正文由具体场景补全。"""
     return '# 模拟\n\n```json\n' + json.dumps(meta) + '\n```\n'
 
 
 class Progress(unittest.TestCase):
+    """用位置 0 至 150 表示测试历史，传入被测工具的均为完整 SHA。"""
+
     def setUp(self):
+        """隔离进程环境、工作目录和登记文件，并逆序恢复现场。"""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -38,9 +50,22 @@ class Progress(unittest.TestCase):
         (self.common/'acceptance').mkdir()
 
     def call(self, req, write=False):
+        """在单用例私有仓库直接调用登记逻辑，锁竞争由命令行测试覆盖。"""
         return app.execute(self.root, self.common, req, write)
 
     def draft(self, run='first', mode='incremental', start=0, end=100, count=0):
+        """根据只读预览生成与该版本对应的合成证据和待登记请求。
+
+        Args:
+            run: 当前测试内唯一的运行标识。
+            mode: 复盘模式，默认执行增量。
+            start: 起点在提交序列中的下标。None 表示从已登记的进度续查。
+            end: 截止点下标，包含该提交。
+            count: 新建教训数，所有新教训共享同一模拟事件。
+
+        Returns:
+            带有草稿文件映射和完整 SHA 清单的请求。此时尚未写入正式记录。
+        """
         req = dict(run=run, mode=mode, branch='refs/heads/main', end=self.sha[end], newLessons=count)
         if start is not None:
             req['start'] = self.sha[start]
@@ -63,6 +88,7 @@ class Progress(unittest.TestCase):
         return dict(req, ids=ids, files=files, complete=True, commits=info['commits'])
 
     def test_incremental_after_overlapping_runs(self):
+        """重叠的专项、区间和回放不能改变增量起点或使旧重试回退进度。"""
         first = self.draft()
         self.assertFalse(self.ledger.exists())
         self.assertEqual(first['commits'], self.sha[1:101])
@@ -80,9 +106,11 @@ class Progress(unittest.TestCase):
             self.call(dict(last,run='changed',branch='refs/heads/new'))
 
     def test_interrupt_after_lesson_then_resume(self):
+        """教训已落盘但复盘未发布时，仅原运行能沿用预留编号恢复。"""
         req = self.draft(count=1)
         real = app.publish
         def fail(path, *args, **kwargs):
+            """只中断复盘文件的发布，保留此前真实写入的登记和教训。"""
             if path.name == 'R00001.md':
                 raise OSError('interrupt')
             real(path,*args,**kwargs)
@@ -96,9 +124,11 @@ class Progress(unittest.TestCase):
         self.assertEqual(app.load(self.ledger)['cursor']['end'],self.sha[100])
 
     def test_failure_before_final_save(self):
+        """最后一次保存失败时，已发布文档不能使旧截止点提前改变。"""
         req = self.draft()
         save = app.save
         def stop(path,state):
+            """允许 pending 写盘，在首次尝试持久化截止点时模拟故障。"""
             if state['cursor']:
                 raise OSError('write failed')
             save(path,state)
@@ -108,6 +138,7 @@ class Progress(unittest.TestCase):
         self.assertEqual(self.call(req, True)['status'],'done')
 
     def test_block_invalid_or_stale_inputs(self):
+        """拒绝未完成声明、缺项清单、未知起点和预览后被抢占的编号。"""
         req = self.draft()
         for invalid in [dict(req,complete=False),dict(req,commits=req['commits'][1:]),dict(req,start=None)]:
             with self.assertRaises(ValueError):
@@ -120,6 +151,7 @@ class Progress(unittest.TestCase):
         self.assertFalse(self.ledger.exists())
 
     def test_missing_source_and_dangling_reference(self):
+        """缺失教训或证据时应在创建登记之前失败。"""
         req = self.draft()
         path = Path(req['files']['R00001'])
         text = path.read_text()
@@ -132,6 +164,7 @@ class Progress(unittest.TestCase):
         self.assertFalse(self.ledger.exists())
 
     def test_cli_and_exclusive_lock(self):
+        """预览不建锁，写入遇锁立即失败，释放后能登记并读取统计。"""
         import fcntl
         req = self.draft()
         Path('input.json').write_text(json.dumps(req))
@@ -153,6 +186,7 @@ class Progress(unittest.TestCase):
             self.assertEqual(json.loads(output.call_args.args[0])['lessons'],{})
 
     def test_abandoned_numbers_are_not_reused(self):
+        """当前目录已删除的历史编号仍参与最大值计算。"""
         path = Path('docs/development/retrospectives/R00017.md')
         path.write_text('retired')
         app.git('add', str(path))
@@ -163,6 +197,7 @@ class Progress(unittest.TestCase):
         self.assertEqual(self.draft()['ids'], ['R00018'])
 
     def test_cursor_requires_previous_record(self):
+        """缺失上次复盘文件时停下，避免只凭截止 SHA 跳过未核实的范围。"""
         req = self.draft()
         self.call(req, True)
         path = Path('docs/development/retrospectives/R00001.md')
@@ -171,6 +206,7 @@ class Progress(unittest.TestCase):
             self.call(dict(run='next',mode='incremental',branch=req['branch'],end=self.sha[150]))
 
     def test_incomplete_body_and_mismatched_build(self):
+        """草稿含占位符或证据构建与评审构建不符时不得登记。"""
         req = self.draft()
         path = Path(req['files']['R00001'])
         text = path.read_text()
@@ -187,6 +223,7 @@ class Progress(unittest.TestCase):
         self.assertFalse(self.ledger.exists())
 
     def test_replay_same_interval_as_new_run(self):
+        """另一次主动回放可再次引用旧教训，同时保留原增量进度。"""
         req = self.draft(count=1)
         self.call(req,True)
         second = self.draft('second','replay',0,100)
@@ -196,3 +233,60 @@ class Progress(unittest.TestCase):
         self.assertEqual(app.load(self.ledger)['cursor']['run'],'first')
         report = app.statistics(self.root/'docs/development',self.common/'acceptance')
         self.assertEqual(report['lessons']['L000001']['references'],2)
+
+    def test_sync_failure_preserves_previous_ledger(self):
+        """临时文件同步失败时清理残留，保留旧登记并向上抛出原异常。"""
+        previous = b'{"cursor": null, "runs": {}}'
+        self.ledger.write_bytes(previous)
+        before = set(self.common.iterdir())
+        with patch.object(app.os, 'fsync', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                app.publish(self.ledger, b'new', replace=True)
+        self.assertEqual(set(self.common.iterdir()), before)
+        self.assertEqual(self.ledger.read_bytes(), previous)
+
+    def test_publish_rejects_existing_target(self):
+        """模拟预检后的抢占，直接验证硬链接发布不会替换已存在的内容。"""
+        target = self.root / 'R00001.md'
+        target.write_bytes(b'original')
+        before = set(self.root.iterdir())
+        with self.assertRaises(FileExistsError):
+            app.publish(target, b'other')
+        self.assertEqual(target.read_bytes(), b'original')
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_completed_retry_without_drafts(self):
+        """同一运行仅凭标识和固定范围重试时，复核已登记文件且不重写。"""
+        req = self.draft(count=1)
+        self.call(req, True)
+        before = self.ledger.read_bytes()
+        retry = {key: req[key] for key in ('run', 'mode', 'branch', 'end', 'newLessons')}
+        self.assertEqual(self.call(retry, True)['status'], 'done')
+        self.assertEqual(self.ledger.read_bytes(), before)
+        with self.assertRaisesRegex(ValueError, '同一运行'):
+            self.call(dict(retry, end=self.sha[110]), True)
+
+    def test_cli_statistics_before_registration_and_during_pending(self):
+        """首次统计返回空集合，遇到未完成登记时命令行给出可操作的错误。"""
+        output = StringIO()
+        with patch('sys.argv', [app.__file__, 'stats']), redirect_stdout(output):
+            runpy.run_path(app.__file__, run_name='__main__')
+        self.assertEqual(json.loads(output.getvalue()), {'lessons': {}, 'warnings': []})
+        self.assertFalse(self.ledger.exists())
+        app.save(self.ledger, {'cursor': None, 'runs': {'a': {'status': 'pending'}}})
+        with patch('sys.argv', [app.__file__, 'stats']), self.assertRaisesRegex(SystemExit, '请先续跑'):
+            runpy.run_path(app.__file__, run_name='__main__')
+
+    def test_standalone_unittest_entry_points(self):
+        """两个独立测试脚本都应能从命令行选择并实际执行单个用例。"""
+        cases = [('test_range.py', 'GitRangeTests.test_branch_and_sha_validation'),
+                 ('test_stats.py', 'LessonStatistics.test_three_independent_counts_and_replay')]
+        for name, case in cases:
+            script = Path(app.__file__).with_name(name)
+            output = StringIO()
+            with self.subTest(script=name), patch('sys.argv', [name, '-v', case]), redirect_stderr(output):
+                with self.assertRaises(SystemExit) as exit_status:
+                    runpy.run_path(str(script), run_name='__main__')
+                self.assertEqual(exit_status.exception.code, 0, output.getvalue())
+                self.assertIn(case.split('.')[-1], output.getvalue())
+                self.assertIn('Ran 1 test', output.getvalue())
