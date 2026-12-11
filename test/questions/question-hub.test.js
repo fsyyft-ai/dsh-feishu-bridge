@@ -617,3 +617,200 @@ test('unwatching after enqueue preserves the claim and prevents later review del
   await f.hub.idle()
   assert.deepEqual(f.state.patched.map(([id]) => id), [first.messageId, second.messageId])
 })
+
+const planQuestion = {
+  id: 'plan-review', question: 'Approve this plan and leave plan mode?', detail: '# Rollout plan\n\n1. Verify staging.',
+  options: [{ label: 'Approve' }, { label: 'Keep planning' }], intent: { kind: 'plan-review', approve: 'Approve', callId: 'plan-call' },
+}
+const planRequest = { agent, questions: [planQuestion] }
+const planAction = (record, command, formValue, extra = {}) => interaction(record, {
+  value: { action: `question-plan-${command}`, token: record.token }, formValue, ...extra,
+})
+const dismissal = { name: 'UserQuestionError', code: 'ASK_CANCELLED', message: /dismissed/ }
+
+test('resuming refreshes a private plan card whose terminal patch previously failed', async () => {
+  const first = fixture({ patch: async () => false })
+  first.hub.watch(privateRoute)
+  const native = Promise.withResolvers()
+  const result = first.hub.onQuestion({ ...planRequest }, () => native.promise)
+  await first.hub.idle()
+  const card = first.current()
+  native.resolve({ answers: [{ id: 'plan-review', selected: ['Approve'] }] })
+  await result
+  await first.hub.idle()
+
+  const restarted = fixture()
+  restarted.hub.restore(first.hub.snapshot())
+  await restarted.hub.resume()
+  assert.equal(restarted.state.patched.length, 1)
+  const [[messageId, patched]] = restarted.state.patched
+  assert.equal(messageId, card.messageId)
+  assert.match(JSON.stringify(patched), /已批准并执行/)
+  assert.doesNotMatch(JSON.stringify(patched), /question-plan-/)
+})
+
+test('a transient native plan settlement update is retried on the same private card', async () => {
+  const patches = []
+  const f = fixture({ patch: async (...args) => {
+    patches.push(args)
+    return patches.length === 1 ? { code: 230020 } : true
+  } })
+  f.hub.watch(privateRoute)
+  const native = Promise.withResolvers()
+  const result = f.hub.onQuestion({ ...planRequest }, () => native.promise)
+  await f.hub.idle()
+  const card = f.current()
+  native.resolve({ answers: [{ id: 'plan-review', selected: ['Approve'] }] })
+  await result
+  assert.equal((await f.hub.action(planAction(card, 'close'))).toast.type, 'error')
+  await f.hub.idle()
+  assert.equal(patches.length, 2)
+  assert.deepEqual(patches[0], patches[1])
+  assert.equal(patches[1][0], card.messageId)
+  assert.match(JSON.stringify(patches[1][1]), /已批准并执行/)
+})
+
+for (const [command, form, expected] of [
+  ['approve', { plan_feedback: 'ignored' }, { id: 'plan-review', selected: ['Approve'] }],
+  ['continue', { plan_feedback: '  check the tests  ' }, { id: 'plan-review', selected: ['Keep planning'], custom: 'check the tests' }],
+  ['continue', undefined, { id: 'plan-review', selected: ['Keep planning'] }],
+  ['close', undefined, undefined],
+]) {
+  test(`plan review ${command} settles the blocking ask from Feishu and patches both cards after the toast`, async () => {
+    const f = fixture()
+    f.hub.watch(privateRoute)
+    f.hub.watch(otherRoute)
+    const downstream = Promise.withResolvers()
+    const waiting = { ...planRequest }
+    const result = f.hub.onQuestion(waiting, () => downstream.promise)
+    const dismissed = expected === undefined ? assert.rejects(result, dismissal) : undefined
+    await f.hub.idle()
+    const [first, second] = f.hub.snapshot().records
+    const signal = waiting.signal
+    assert.equal(first.callId, 'plan-call')
+    assert.equal((await f.hub.action(planAction(first, command, form, { openId: 'other' }))).toast.type, 'error')
+    assert.equal((await f.hub.action(interaction(first))).toast.type, 'error')
+    if (command === 'continue') {
+      assert.equal((await f.hub.action(planAction(first, command, { plan_feedback: ['forged'] }))).toast.type, 'error')
+      assert.equal(f.current().state, 'pending')
+    }
+    const [selected, late] = await Promise.all([
+      f.hub.action(planAction(first, command, form)), f.hub.action(planAction(second, 'close')),
+    ])
+    assert.equal(selected.toast.type, 'success')
+    assert.equal(late.toast.type, 'error')
+    assert.equal(f.state.patched.length, 0)
+    assert.equal(signal.aborted, true)
+    if (expected) assert.deepEqual(await result, { answers: [expected] })
+    else await dismissed
+    downstream.resolve(answer)
+    await f.hub.idle()
+    assert.deepEqual(f.hub.snapshot().records.map(record => record.state), Array(2).fill(expected ? 'answered' : 'cancelled'))
+    assert.deepEqual(f.state.patched.map(([id]) => id), [first.messageId, second.messageId])
+    for (const [, card] of f.state.patched) assert.doesNotMatch(JSON.stringify(card), /question-plan-/)
+    assert.equal(f.state.answers.length, 0)
+  })
+}
+
+for (const command of ['approve', 'close', 'abort', 'no-answer']) {
+  test(`native plan ${command} wins the race against a later Feishu click and closes the card`, async () => {
+    const f = fixture()
+    f.hub.watch(privateRoute)
+    const native = Promise.withResolvers()
+    const waiting = { ...planRequest }
+    const result = f.hub.onQuestion(waiting, () => native.promise)
+    await f.hub.idle()
+    const signal = waiting.signal
+    const click = Promise.withResolvers()
+    signal.addEventListener('abort', () => click.resolve(f.hub.action(planAction(f.current(), 'close'))), { once: true })
+    if (command === 'approve' || command === 'no-answer') {
+      const approved = command === 'approve' ? { answers: [{ id: 'plan-review', selected: ['Approve'] }] } : undefined
+      native.resolve(approved)
+      assert.equal(await result, approved)
+    } else {
+      const error = Object.assign(Error('native review ended'), { code: command === 'close' ? 'ASK_CANCELLED' : 'ASK_ABORTED' })
+      native.reject(error)
+      await assert.rejects(result, error)
+    }
+    assert.equal((await click.promise).toast.type, 'error')
+    await f.hub.idle()
+    assert.equal(f.state.patched.length, 1)
+    assert.doesNotMatch(JSON.stringify(f.state.patched[0][1]), /question-plan-/)
+    assert.match(f.current().resultText, command === 'approve' ? /已批准/ : command === 'close' ? /本轮结束/ : /已结束/)
+  })
+}
+
+for (const condition of ['failed send', 'unloaded']) {
+  test(`the native plan review remains available when Feishu is ${condition}`, async () => {
+    const f = fixture(condition === 'failed send' ? { send: () => { throw Error('offline') } } : {})
+    f.hub.watch(privateRoute)
+    const native = Promise.withResolvers()
+    const waiting = { ...planRequest }
+    const result = f.hub.onQuestion(waiting, () => native.promise)
+    await f.hub.idle()
+    if (condition === 'unloaded') f.hub.stop()
+    assert.equal(waiting.signal.aborted, false)
+    assert.equal((await f.hub.action(planAction(f.current(), 'approve'))).toast.type, 'error')
+    const approved = { answers: [{ id: 'plan-review', selected: ['Approve'] }] }
+    native.resolve(approved)
+    assert.equal(await result, approved)
+    await f.hub.idle()
+    assert.equal(f.state.patched.length, 0)
+  })
+}
+
+test('plans share ordinary watch authorization and cannot be resumed from the continued-question projection', async () => {
+  const f = fixture()
+  assert.equal(await f.hub.onQuestion({ ...planRequest }, () => answer), answer)
+  f.hub.watch(privateRoute)
+  f.state.group = true
+  f.hub.watch(groupRoute)
+  const native = Promise.withResolvers()
+  const result = f.hub.onQuestion({ ...planRequest }, () => native.promise)
+  await f.hub.idle()
+  const group = f.current()
+  f.state.group = false
+  assert.equal((await f.hub.action(planAction(group, 'close'))).toast.type, 'error')
+  assert.match(await f.hub.pending(message(privateRoute)), /待回答：1 个/)
+  assert.match(JSON.stringify(f.state.replied[0][1]), /Rollout plan/)
+  const snapshot = JSON.parse(JSON.stringify(f.hub.snapshot()))
+  const restored = fixture()
+  restored.hub.restore(snapshot)
+  restored.state.view = { active: [{ ...continued('plan-call'), questions: planRequest.questions }] }
+  await restored.hub.resume()
+  assert.equal(restored.state.sent.length, 0)
+  assert.equal(restored.current().state, 'expired')
+  assert.match((await restored.hub.action(planAction(restored.hub.snapshot().records[0], 'close'))).toast.content, /已结束/)
+  assert.equal(restored.state.answers.length, 0)
+  native.resolve(answer)
+  await result
+  await f.hub.idle()
+})
+
+test('unsupported plan-shaped requests and other intents delegate without creating Feishu records', async () => {
+  const f = fixture()
+  f.hub.watch(privateRoute)
+  for (const review of [
+    { ...planRequest, wait: { callId: 'unexpected' } },
+    { ...planRequest, questions: [planQuestion, questions[0]] },
+    { ...planRequest, questions: [{ ...planQuestion, intent: { kind: 'approval', approve: 'Approve' } }] },
+    { ...planRequest, questions: [{ ...planQuestion, intent: null }] },
+    { ...planRequest, questions: [{ ...planQuestion, multiSelect: true }] },
+  ]) assert.equal(await f.hub.onQuestion(review, () => answer), answer)
+  assert.equal(f.hub.snapshot().records.length, 0)
+})
+
+test('forged Feishu approval of a truncated plan is rejected and desktop can still approve', async () => {
+  const f = fixture()
+  f.hub.watch(privateRoute)
+  const native = Promise.withResolvers()
+  const result = f.hub.onQuestion({ ...planRequest, questions: [{ ...planQuestion, detail: '# Plan\n' + '长'.repeat(20_000) }] }, () => native.promise)
+  await f.hub.idle()
+  assert.doesNotMatch(JSON.stringify(f.state.sent[0][1]), /question-plan-approve/)
+  assert.match((await f.hub.action(planAction(f.current(), 'approve'))).toast.content, /原会话查看完整计划/)
+  assert.equal(f.current().state, 'pending')
+  const approved = { answers: [{ id: 'plan-review', selected: ['Approve'] }] }
+  native.resolve(approved)
+  assert.equal(await result, approved)
+  await f.hub.idle()
+})

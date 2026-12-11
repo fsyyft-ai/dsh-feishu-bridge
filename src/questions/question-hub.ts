@@ -5,8 +5,11 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { setImmediate } from 'node:timers/promises'
+import { retryApprovalCardUpdate } from '../approval-notification.js'
+import { planReview, planReviewAnswer, planReviewDismissed } from './plan-review.js'
 import { questionErrorCode, raceQuestionAnswer } from './question-answerer.js'
-import { buildPendingCard, buildQuestionCard, parseQuestionForm, pendingCardRows } from './question-cards.js'
+import { buildPendingCard, buildQuestionCard, canApprovePlanInFeishu, parseQuestionForm, pendingCardRows } from './question-cards.js'
 import { createQuestionStore } from './question-store.js'
 import type {
   ClosedQuestionState, Question, QuestionAgent, QuestionAnswer, QuestionAnswerItem, QuestionEvent,
@@ -19,7 +22,8 @@ function callKey(sessionId: string, callId: string): string {
 }
 
 function eligible(questions: readonly Question[]): boolean {
-  return Array.isArray(questions) && questions.length > 0 && questions.length <= 10 && questions.every(question => question && !question.intent)
+  return Array.isArray(questions) && questions.length > 0 && questions.length <= 10 &&
+    questions.every(question => question && question.intent === undefined)
 }
 
 function receiptId(result: QuestionReceipt | undefined, failure: string): string {
@@ -38,7 +42,7 @@ const noPending = '没有待回答的问题。'
 export function createQuestionHub<Agent extends QuestionAgent>(dependencies: QuestionHubDependencies<Agent>) {
   const store = createQuestionStore()
   const lifecycle = new AbortController()
-  const waits = new Map<string, { sessionId: string; finish(answer: QuestionAnswer): boolean; disable(): void }>()
+  const waits = new Map<string, { sessionId: string; finish(answer: QuestionAnswer): boolean; dismiss(): boolean; disable(): void }>()
   const updates = new Map<string, Promise<void>>()
   const jobs = new Set<Promise<unknown>>()
   const listTokens = new Map<string, QuestionMessage & { recordToken: string }>()
@@ -78,13 +82,22 @@ export function createQuestionHub<Agent extends QuestionAgent>(dependencies: Que
   function update(record: QuestionRecord): Promise<void> {
     const before = updates.get(record.token) ?? Promise.resolve()
     async function deliver() {
-      if (!allowed(record) || (record.state !== 'cancelled' && !watched(record))) return
+      // Let the interaction return its toast before patching the original review card.
+      const closedPlan = record.state !== 'pending' && planReview(record.questions)
+      if (closedPlan) await setImmediate()
+      const canDeliver = () => allowed(record) && (record.state === 'cancelled' || watched(record))
       if (record.messageId) {
-        const patched = await dependencies.patch(record.messageId, buildQuestionCard(record))
-        if (patched === false || (patched && typeof patched === 'object' && patched.code !== undefined && patched.code !== 0)) {
-          throw new Error('QUESTION_PATCH_FAILED')
+        const messageId = record.messageId
+        const patch = async () => {
+          if (!canDeliver()) return
+          const patched = await dependencies.patch(messageId, buildQuestionCard(record))
+          if (patched === false || (patched && typeof patched === 'object' && patched.code !== undefined && patched.code !== 0)) {
+            throw Object.assign(new Error('QUESTION_PATCH_FAILED'), { code: patched && patched.code })
+          }
         }
-      } else if (record.state === 'pending') {
+        if (closedPlan) await retryApprovalCardUpdate(patch)
+        else await patch()
+      } else if (record.state === 'pending' && canDeliver()) {
         const { chatId, openId, chatType, sessionId, sessionTitle } = record
         const result = await dependencies.send({ chatId, openId, chatType, sessionId, sessionTitle }, buildQuestionCard(record), record.token.replaceAll('-', ''))
         record.messageId = receiptId(result, 'QUESTION_CARD_NOT_DELIVERED')
@@ -162,16 +175,18 @@ export function createQuestionHub<Agent extends QuestionAgent>(dependencies: Que
 
   async function onQuestion(request: QuestionRequest<Agent>, next: () => QuestionAnswer | undefined | PromiseLike<QuestionAnswer | undefined>) {
     const agent = request.agent
-    if (!agent?.session.id || agent.session.header?.origin === 'subagent' ||
-      !eligible(request.questions) || !subscriptions(agent.session.id).length) return next()
+    if (!agent?.session.id || agent.session.header?.origin === 'subagent' || !subscriptions(agent.session.id).length) return next()
+    // The host's plan reviews are live blocking asks, outside the continued-question projection.
+    const plan = request.wait === undefined && Array.isArray(request.questions) ? planReview(request.questions) : undefined
+    if (!plan && !eligible(request.questions)) return next()
     const sessionId = agent.session.id
-    const callId = request.wait?.callId ?? randomUUID()
+    const callId = plan?.callId ?? request.wait?.callId ?? randomUUID()
     const key = callKey(sessionId, callId)
     if (waits.has(key)) return next()
     let cleanup: (() => void) | undefined
     let result: QuestionAnswer | undefined
     try {
-      result = await raceQuestionAnswer(request, next, ({ signal, tryAnswer }) => new Promise((resolve, reject) => {
+      result = await raceQuestionAnswer(request, next, ({ signal, tryAnswer, tryReject }) => new Promise((resolve, reject) => {
         if (signal.aborted) {
           reject(signal.reason)
           return
@@ -189,6 +204,7 @@ export function createQuestionHub<Agent extends QuestionAgent>(dependencies: Que
             if (accepted) resolve(answer)
             return accepted
           },
+          dismiss: () => tryReject(planReviewDismissed()),
           disable: () => reject(new Error('QUESTION_NO_SUBSCRIPTION')),
         })
         try {
@@ -201,12 +217,27 @@ export function createQuestionHub<Agent extends QuestionAgent>(dependencies: Que
       }), lifecycle.signal)
     } catch (error) {
       cleanup?.()
-      if (!lifecycle.signal.aborted) close(sessionId, callId, 'cancelled', '本次等待已结束；若问题转为后台待答，将重新显示。')
+      if (!lifecycle.signal.aborted) {
+        const text = plan
+          ? (questionErrorCode(error) === 'ASK_CANCELLED' ? '评审已关闭。本轮结束，计划模式仍开启。' : '计划评审已结束，请在原会话查看。')
+          : '本次等待已结束；若问题转为后台待答，将重新显示。'
+        close(sessionId, callId, 'cancelled', text)
+      }
       if (questionErrorCode(error) === 'ASK_TIMED_OUT') sync(agent)
       throw error
     }
     cleanup?.()
-    if (!lifecycle.signal.aborted) close(sessionId, callId, 'answered', '问题已回答，会话可继续执行。', result?.answers)
+    if (!lifecycle.signal.aborted) {
+      let text = '问题已回答，会话可继续执行。'
+      if (plan) {
+        const item = result?.answers.find(item => item.id === plan.questionId)
+        text = !item ? '计划评审已结束，请在原会话查看。'
+          : item.selected.length === 1 && item.selected[0] === plan.approve && item.custom === undefined
+            ? '已批准并执行。'
+            : '已选择继续规划。'
+      }
+      close(sessionId, callId, 'answered', text, result?.answers)
+    }
     return result
   }
 
@@ -225,6 +256,32 @@ export function createQuestionHub<Agent extends QuestionAgent>(dependencies: Que
     if (command === 'question-switch') {
       await dependencies.switchSession(event.chatId, record.sessionId)
       return toast('success', '已切换到此会话；请在问题卡片提交答案。')
+    }
+    const plan = planReview(record.questions)
+    if (plan) {
+      if (command !== 'question-plan-approve' && command !== 'question-plan-continue' && command !== 'question-plan-close') {
+        return toast('error', '操作不可用。')
+      }
+      const wait = waits.get(callKey(record.sessionId, record.callId))
+      if (!wait || record.state !== 'pending') return toast('error', '计划评审已结束或正在处理。')
+      if (command === 'question-plan-approve' && !canApprovePlanInFeishu(plan.detail)) {
+        return toast('error', '请在原会话查看完整计划并批准。')
+      }
+      let answer: QuestionAnswer | undefined
+      if (command !== 'question-plan-close') {
+        try {
+          answer = planReviewAnswer(plan, command === 'question-plan-approve', event.formValue)
+        } catch {
+          return toast('error', '意见格式不正确，请检查文字长度。')
+        }
+      }
+      if (!store.claim(record)) return toast('error', '计划评审正在处理。')
+      const accepted = answer ? wait.finish(answer) : wait.dismiss()
+      if (!accepted) {
+        store.release(record)
+        return toast('error', '计划评审已结束。')
+      }
+      return toast('success', answer ? '计划评审决定已提交。' : '已关闭计划评审。')
     }
     if (command !== 'question-answer') return toast('error', '操作不可用。')
     if (record.state !== 'pending') return toast('error', '问题已处理或正在提交。')
@@ -337,7 +394,8 @@ export function createQuestionHub<Agent extends QuestionAgent>(dependencies: Que
       disableUnavailableWaits()
       for (const record of store.exportState().records) {
         const closed = record.state === 'answered' || record.state === 'cancelled'
-        if (record.messageId && (record.state === 'expired' || (record.chatType === 'group' && closed))) update(record)
+        const refreshClosed = closed && (record.chatType === 'group' || planReview(record.questions))
+        if (record.messageId && (record.state === 'expired' || refreshClosed)) update(record)
       }
       for (const sessionId of new Set(subscriptions().map(route => route.sessionId))) sync(dependencies.getAgent(sessionId))
       await idle()

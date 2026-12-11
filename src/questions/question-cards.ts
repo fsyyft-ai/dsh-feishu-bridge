@@ -5,12 +5,15 @@
  */
 
 import { displayPathText } from '../display-path.js'
+import { planFeedbackLimit, planReview } from './plan-review.js'
 import type { Question, QuestionAnswer, QuestionCard, QuestionRecord, QuestionState } from './types.js'
 
 const maxQuestions = 20
 const maxOptions = 50
 const maxCustom = 1000
 const maxCardBytes = 28_000
+// Leave room for context, controls, and a terminal review's feedback.
+const maxPlanBytes = 18_000
 const listLimit = 20
 const states: Record<QuestionState, [label: string, color: string]> = {
   pending: ['等待回答', 'blue'], submitting: ['提交中', 'blue'], answered: ['已回答', 'green'],
@@ -110,6 +113,47 @@ function answerForm(record: QuestionRecord): Element {
   return { tag: 'form', name: 'question_form', elements: fields }
 }
 
+function planDetail(detail: string) {
+  const elements: Element[] = []
+  let bytes = 0
+  for (const [chunk] of displayPathText(detail).matchAll(/[\s\S]{1,2000}/gu)) {
+    const paragraph = text(chunk)
+    bytes += Buffer.byteLength(JSON.stringify(paragraph), 'utf8') + 1
+    if (bytes > maxPlanBytes) return { elements, complete: false }
+    elements.push(paragraph)
+  }
+  return { elements, complete: true }
+}
+
+export function canApprovePlanInFeishu(detail: string): boolean {
+  return planDetail(detail).complete
+}
+
+function planElements(record: QuestionRecord, detail: string): Element[] {
+  const { elements, complete } = planDetail(detail)
+  if (!complete) elements.push(text(record.state === 'pending'
+    ? '计划超出卡片容量。请在原会话查看完整计划并批准。'
+    : '计划超出卡片容量。请在原会话查看完整计划。'))
+  if (record.state === 'pending') {
+    elements.push({
+      tag: 'form', name: 'plan_review_form', elements: [
+        {
+          tag: 'input', name: 'plan_feedback', required: false, width: 'fill', input_type: 'multiline_text',
+          rows: 2, max_length: planFeedbackLimit, placeholder: plain('继续规划的意见（可留空）'),
+        },
+        { ...button('继续规划', 'question-plan-continue', record.token), name: 'plan_continue', form_action_type: 'submit' },
+      ],
+    })
+    if (complete) elements.push({ ...button('批准并执行', 'question-plan-approve', record.token), type: 'primary' })
+    elements.push(button('关闭评审', 'question-plan-close', record.token))
+  } else {
+    const feedback = record.answers?.[0]?.custom
+    if (record.resultText) elements.push(text(clipDisplay(record.resultText, 300)))
+    if (feedback) elements.push(text(`意见：${clipDisplay(feedback, 500)}`))
+  }
+  return elements
+}
+
 function review(record: QuestionRecord, label: string): Element[] {
   const elements = [text(`此问题请求${label}，不能再次提交。`)]
   if (record.resultText) elements.push(text(clipDisplay(record.resultText, 300)))
@@ -143,7 +187,10 @@ function review(record: QuestionRecord, label: string): Element[] {
 export function buildQuestionCard(record: QuestionRecord): QuestionCard {
   const [label, color] = states[record.state]
   const elements = [text(context(record))]
-  if (record.state === 'pending') {
+  const plan = planReview(record.questions)
+  if (plan) {
+    elements.push(...planElements(record, plan.detail))
+  } else if (record.state === 'pending') {
     elements.push(text('可选择选项，也可填写自定义回答。留空表示跳过该问题。至少回答一个问题后提交。'))
     elements.push(answerForm(record))
   } else {
@@ -151,7 +198,8 @@ export function buildQuestionCard(record: QuestionRecord): QuestionCard {
   }
   elements.push(button('切换到此会话', 'question-switch', record.token))
   elements.push(text('切换后可发送 /back 返回原会话。'))
-  return card(`DSH · ${label}`, color, elements)
+  const title = plan ? (record.state === 'pending' ? '计划评审' : '计划评审已结束') : label
+  return card(`DSH · ${title}`, color, elements)
 }
 
 export function pendingCardRows(records: readonly QuestionRecord[]): QuestionRecord[] {
@@ -163,7 +211,9 @@ export function buildPendingCard(records: readonly QuestionRecord[]): QuestionCa
   const elements = [text(pending.length ? `共有 ${pending.length} 个待回答请求。点击切换会话查看问题。` : '当前没有待回答的问题。')]
   for (const record of pending.slice(0, listLimit)) {
     elements.push(text(context(record, true)))
-    if (record.questions[0]) elements.push(text(clipDisplay(record.questions[0].question, 70)))
+    const plan = planReview(record.questions)
+    if (plan) elements.push(text(`计划评审：${clipDisplay(plan.detail.trim().split('\n', 1)[0].replace(/^#+\s+/, ''), 65)}`))
+    else if (record.questions[0]) elements.push(text(clipDisplay(record.questions[0].question, 70)))
     elements.push(button('切换到此会话', 'question-switch', record.token))
   }
   if (pending.length > listLimit) elements.push(text(`仅显示前 ${listLimit} 个请求。处理后请重新查看列表。`))

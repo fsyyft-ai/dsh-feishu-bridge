@@ -198,6 +198,7 @@ function restoreCard(value: unknown): BridgeCard | undefined {
 
 function retainedResult(value: unknown): RetainedResult {
   const row = requiredRecord(value)
+  const footerText = stringValue(row.footerText)
   return {
     ...route(row), requestId: requiredString(row.requestId), sessionId: requiredString(row.sessionId),
     originRequestId: stringValue(row.originRequestId), turn: numberValue(row.turn),
@@ -209,7 +210,10 @@ function retainedResult(value: unknown): RetainedResult {
     sentAttachments: arrayValues(row.sentAttachments).map(requiredString), resultSent: row.resultSent === true,
     displayPathVersion: row.displayPathVersion === 1 ? 1 : undefined,
     delivered: typeof row.delivered === 'boolean' ? row.delivered : undefined, failed: row.failed === true,
-    config: reactionConfig(record(row.config)), summary: progress(row.summary), card: restoreCard(row.card), footerData: normalizeFooterData(row.footerData),
+    ...(row.singleTurn === true && { singleTurn: true }),
+    config: reactionConfig(record(row.config)), summary: progress(row.summary), card: restoreCard(row.card),
+    footerData: footerText === undefined ? normalizeFooterData(row.footerData) : undefined,
+    footerText,
   }
 }
 

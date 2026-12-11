@@ -16,7 +16,7 @@ export interface BridgeContext {
 export type BridgeConfig = Partial<Record<
   'appId' | 'appSecret' | 'allowOpenIds' | 'domain' | 'logLevel' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji' |
   'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'progressStyle' | 'progressVisibleLimit' | 'compactTimeoutSeconds' |
-  'startupNotification' | 'groupQuestionNotifications',
+  'startupNotification' | 'startupFooterMarkdown' | 'replyFooterTemplate' | 'groupQuestionNotifications',
   unknown
 >>
 
@@ -46,8 +46,23 @@ interface WorkspaceListItem {
 export interface Agent {
   id?: string
   status?: string
-  session?: { id?: string; cwd?: string; header?: { origin?: string; title?: string } }
+  session?: {
+    id?: string
+    cwd?: string
+    header?: { origin?: string; title?: string }
+    seq?: number
+    snapshotEvents?(fromSeq: number, toSeqExclusive: number): readonly unknown[]
+  }
   model?: { current(): ModelSelection | undefined; select(selection: ModelSelection): void }
+  send?(message: SteeringMessage, target: 'next-step', wakeup: false): void
+  inbox?: { remove(messageId: string): boolean }
+}
+
+export interface SteeringMessage {
+  readonly id: string
+  readonly role: 'user'
+  readonly content: readonly [{ readonly type: 'text'; readonly text: string }]
+  readonly source: { readonly kind: 'user'; readonly rpcId: string }
 }
 
 export interface ModelSelection {
@@ -64,9 +79,13 @@ type QuestionAnswer = import('../questions/types.js').QuestionAnswer
 type QuestionProjection = import('../questions/types.js').QuestionProjection
 
 interface HostServiceMethods {
+  configEditor: {
+    edit(entry: object, change: (current: Record<string, unknown>) => Record<string, unknown>): Promise<void>
+  }
   userQuestions: { answer(agent: QuestionAgent, callId: string, answer: QuestionAnswer): boolean }
   sessionProjections: {
     snapshot(session: QuestionAgent['session'], keys: ['userQuestions']): { values?: { userQuestions?: QuestionProjection } } | undefined
+    snapshot(session: unknown, keys: ['title']): { values?: { title?: unknown } } | undefined
     onChanged(listener: (session: unknown, key: string) => void): () => void
   }
   workspaceRegistry: { list(): Iterable<WorkspaceListItem> }
@@ -76,6 +95,7 @@ interface HostServiceMethods {
   }
   sessionController: {
     create(request: { workspaceId?: string; cwd?: string }): Promise<{ sessionId?: string; agent?: Agent }>
+    rename(request: { sessionId: string; title: string }): Promise<{ title: string; seq: number }>
     modelCatalog(): Promise<ModelCatalog>
     list(request: Record<string, never>, signal: AbortSignal): Promise<{ items: SessionListItem[] } | SessionListItem[] | undefined>
     prompt(request: { sessionId: string; requestId: string; content: PromptPart[]; mode: 'queue'; clientTimeZone: string }, signal: AbortSignal): Promise<unknown>

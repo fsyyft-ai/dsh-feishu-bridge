@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { createBridge, reasoningOf, safeSummary, textOf } from '../../dist/bridge.js';
+import { normalizeAction } from '../../dist/feishu.js';
 
 const ok = (data = {}) => ({ code: 0, data });
 const message = (messageId, text = 'hello', overrides = {}) => ({
@@ -151,6 +152,144 @@ function manualGate() {
   };
 }
 
+test('renames the bound DSH session and stores the canonical title across chat bindings', async t => {
+  const f = await setup(t, { state: { chats: {
+    chat: { sessionId: 's', sessionTitle: '原名称', sessions: [{ id: 's', title: '原名称' }] },
+    another: { sessionId: 's', sessionTitle: '原名称' },
+    question: { sessionId: 'other', sessionTitle: '待答会话', questionPrevious: { sessionId: 's', sessionTitle: '原名称' } },
+  } } });
+  f.services.sessionController.rename = async request => {
+    assert.deepEqual(request, { sessionId: 's', title: '新会话 名称' });
+    assert.equal(f.agent.status, 'running');
+    f.sessions[0].title = 'DSH 保存的名称';
+    return { title: f.sessions[0].title, seq: 42 };
+  };
+  f.agent.status = 'running';
+  await f.bridge.receive(message('rename', '/rename   新会话 名称  '));
+  assert.deepEqual(f.texts('rename'), ['已将会话改名为「DSH 保存的名称」。']);
+  assert.deepEqual(f.prompts, []);
+  const { chats } = await f.readState();
+  assert.equal(chats.chat.sessionId, 's');
+  assert.equal(chats.chat.sessionTitle, 'DSH 保存的名称');
+  assert.equal(chats.chat.sessions[0].title, 'DSH 保存的名称');
+  assert.equal(chats.another.sessionTitle, 'DSH 保存的名称');
+  assert.equal(chats.question.sessionTitle, '待答会话');
+  assert.equal(chats.question.questionPrevious.sessionTitle, 'DSH 保存的名称');
+  await f.bridge.receive(message('rename-status', '/status'));
+  await f.bridge.receive(message('rename-sessions', '/sessions'));
+  assert.match(f.texts('rename-status')[0], /会话：DSH 保存的名称/);
+  assert.match(f.texts('rename-sessions')[0], /1\. DSH 保存的名称/);
+});
+
+test('rejects invalid or unauthorized renames and keeps the title on Host failure', async t => {
+  const f = await setup(t, { state: { chats: { chat: { sessionId: 's', sessionTitle: '原名称' } } } });
+  await f.bridge.receive(message('rename-no-argument', '/rename   '));
+  await f.bridge.receive(message('rename-no-binding', '/rename 名称', { chatId: 'unbound' }));
+  await f.bridge.receive(message('rename-unsupported', '/rename 名称'));
+  assert.deepEqual(f.texts('rename-no-argument'), ['请发送 /rename <新名称>。']);
+  assert.deepEqual(f.texts('rename-no-binding'), ['当前聊天还没有绑定会话。']);
+  assert.deepEqual(f.texts('rename-unsupported'), ['当前 DSH 版本不支持会话改名。']);
+
+  const attempted = [];
+  f.services.sessionController.rename = async ({ title }) => {
+    attempted.push(title);
+    if (title === '\u200B') throw Object.assign(new Error('Invalid title'), { code: 'session/title-invalid' });
+    throw new Error('会话暂不可用。');
+  };
+  await f.bridge.receive(message('rename-unauthorized', '/rename 拒绝', { openId: 'outsider' }));
+  await f.bridge.receive(message('rename-invalid', '/rename \u200B'));
+  await f.bridge.receive(message('rename-failed', '/rename 失败'));
+  assert.deepEqual(attempted, ['\u200B', '失败']);
+  assert.deepEqual(f.texts('rename-invalid'), ['处理失败：会话名称必须包含可见字符。']);
+  assert.deepEqual(f.texts('rename-failed'), ['处理失败：会话暂不可用。']);
+  assert.equal((await f.readState()).chats.chat.sessionTitle, '原名称');
+});
+
+test('freezes a reply signature at turn completion and uses it after reload and template edits', async t => {
+  const projection = { title: '原会话《{MODEL}》' };
+  const f = await setup(t, {
+    config: { replyFooterTemplate: '{SESSION} · {SESSIONID} · {WORKSPACENAME} · {TIME} · {DURATION} · {INPUTTOKENS}' },
+    services: {
+      sessionProjections: { snapshot(session, keys) {
+        assert.equal(session.id, 's');
+        assert.deepEqual(keys, ['title']);
+        return { values: projection };
+      } },
+    },
+  });
+  await f.bridge.receive(message('signature-origin'));
+  const { requestId } = f.prompts[0];
+  const session = { id: 's' };
+  const at = new Date(2026, 11, 12, 18, 7).getTime();
+  f.bridge.onEvent(session, { type: 'turn/start', time: at - 83000, data: { turn: 1 } });
+  f.bridge.onClaimed({ session }, { source: { rpcId: requestId } }, 1);
+  f.emit('assistant/message', {
+    turn: 1, usage: { inputTokens: 1000, cacheReadTokens: 20 },
+    message: { channel: 'final', source: { model: 'used-model', provider: 'used-provider' }, content: [{ type: 'text', text: 'answer' }] },
+  });
+  f.bridge.onEvent(session, { type: 'turn/end', time: at, data: { turn: 1, reason: { kind: 'completed' } } });
+  await f.bridge.idle();
+  const frozen = '原会话《{MODEL}》 · s · Workspace · 12121807 · 1分23秒 · 1,020';
+  assert.equal((await f.readState()).outbox[0].footerText, frozen);
+  assert.deepEqual(f.texts('signature-origin'), [`answer\n\n────────\n${frozen}`]);
+
+  await f.bridge.stop();
+  f.config.replyFooterTemplate = '';
+  projection.title = '改名后';
+  await f.startBridge().start();
+  await f.bridge.receive(message('replay-signature', '/resend'));
+  await f.bridge.idle();
+  assert.equal(f.texts('signature-origin').at(-1), `answer\n\n────────\n${frozen}`);
+
+  f.hooks.reply = request => request.path.message_id === 'signature-origin' ? { code: 42 } : ok();
+  await f.bridge.receive(message('replay-fails', '/resend'));
+  await f.bridge.idle();
+  const failedReplay = (await f.readState()).outbox[0];
+  assert.equal(failedReplay.resultSent, false);
+  delete f.hooks.reply;
+  await f.bridge.receive(message('retry-signature', `/resend ${failedReplay.requestId}`));
+  await f.bridge.idle();
+  assert.equal((await f.readState()).outbox[0].delivered, true);
+  assert.equal(f.texts('signature-origin').at(-1), `answer\n\n────────\n${frozen}`);
+
+  await f.bridge.receive(message('signature-disabled'));
+  f.claim(1, 2);
+  f.answer(2, 'without signature');
+  await f.end(2);
+  assert.deepEqual(f.texts('signature-disabled'), ['without signature']);
+  assert.equal((await f.readState()).outbox.at(-1).footerText, '');
+});
+
+test('falls back from invalid profile templates and missing live title projections', async t => {
+  const f = await setup(t, {
+    config: { replyFooterTemplate: '${MODEL}' },
+    services: { sessionProjections: { snapshot() { throw Error('Projection unavailable'); } } },
+  });
+  await f.bridge.receive(message('invalid-signature'));
+  f.claim(0, 1);
+  f.answer(1, 'answer');
+  f.bridge.onEvent({ id: 's', header: { title: '会话备选标题' } }, {
+    type: 'turn/end', time: new Date(2026, 11, 12, 18, 7).getTime(), data: { turn: 1, reason: { kind: 'completed' } },
+  });
+  await f.bridge.idle();
+  assert.match((await f.readState()).outbox[0].footerText, /^X · X  · X · 《会话备选标题》  · s · X · 12121807 · X  · /);
+});
+
+test('uses the observed working directory and last registry snapshot for a workspace name', async t => {
+  const f = await setup(t, {
+    config: { replyFooterTemplate: '{WORKSPACENAME} · {WORKSPACE}' },
+    services: { workingDirectory: { get: () => 'c:/repo/Project' } },
+  });
+  f.workspaces[0].sessionIds = [];
+  f.workspaces[0].path = 'C:/Repo/Project/';
+  await f.bridge.receive(message('signature-workspace'));
+  f.claim(0, 1);
+  f.answer(1, 'answer');
+  f.services.workspaceRegistry.list = () => { throw Error('Registry temporarily unavailable'); };
+  await f.end(1);
+  assert.deepEqual(f.texts('signature-workspace'), ['answer\n\n────────\nWorkspace · c:/repo/Project']);
+});
+
 function questionAction(record, action = 'question-answer', value = {}) {
   return {
     chatId: record.chatId, openId: record.openId, messageId: record.messageId,
@@ -172,6 +311,182 @@ async function startApprovalTurn(f) {
   f.claim(0, 1);
   f.emit('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'edit', arguments: { file_path: '/private/secret' } });
 }
+
+test('live approval card privately binds the original message and closes the native wait when Feishu wins', async t => {
+  const f = await setup(t, { config: { allowOpenIds: `${approverOpenId},ou_other`, enableFeishuCard: true } });
+  await startApprovalTurn(f);
+  f.emit('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'edit', arguments: {
+    command: 'printf first; printf second', description: '显示第一项', workdir: '/workspace',
+  } });
+  f.emit('approval/asked', approvalAsk);
+  const request = { ...approvalAsk, agent: { id: 's' }, reason: '写入工作区外的文件 token=approval-secret' };
+  const downstream = Promise.withResolvers();
+  let downstreamSignal;
+  const result = f.bridge.onApproval(request, () => {
+    downstreamSignal = request.signal;
+    downstreamSignal.addEventListener('abort', () => downstream.resolve('cancelled'), { once: true });
+    return downstream.promise;
+  });
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 0);
+  const [created] = f.calls.filter(({ kind, request }) => kind === 'createMessage' && request.data.msg_type === 'interactive');
+  assert.equal(created.request.params.receive_id_type, 'open_id');
+  assert.equal(created.request.data.receive_id, approverOpenId);
+  assert.doesNotMatch(created.request.data.content, /approval-secret/);
+  assert.match(created.request.data.content, /printf first; printf second/);
+  assert.match(created.request.data.content, /执行目录：\/workspace/);
+  assert.doesNotMatch(created.request.data.content, /显示第一项/);
+  const card = JSON.parse(created.request.data.content);
+  const [allow, reject] = cardButtons(card).filter(action => action.action === 'approval-decide');
+  assert.equal(allow.decision, 'allow');
+  assert.equal(reject.decision, 'reject');
+  const event = { openId: approverOpenId, chatId: 'private', chatType: 'p2p', messageId: `created-${f.calls.indexOf(created) + 1}`, value: allow };
+  for (const forged of [{ openId: 'ou_other' }, { chatType: 'group' }, { messageId: 'different' }, { value: { ...allow, decision: 'always' } }]) {
+    assert.equal((await f.bridge.onAction({ ...event, ...forged })).toast.type, 'error');
+  }
+  assert.equal((await f.bridge.onAction(event)).toast.type, 'success');
+  assert.equal(await result, 'allowed-once');
+  assert.equal(downstreamSignal.aborted, true);
+  assert.equal((await f.bridge.onAction({ ...event, value: reject })).toast.type, 'error');
+  await f.bridge.idle();
+  const [updated] = f.calls.filter(({ kind, request }) => kind === 'patch' && request.path.message_id === event.messageId);
+  assert.match(updated.request.data.content, /已允许本次 · 飞书/);
+  assert.equal(cardButtons(JSON.parse(updated.request.data.content)).length, 0);
+});
+
+test('live approval does not send an interactive card on unowned turns or with cards disabled', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  const request = { ...approvalAsk, agent: { id: 's' } };
+  f.config.enableFeishuCard = true;
+  assert.equal(await f.bridge.onApproval(request, async () => 'rejected'), 'rejected');
+  f.config.enableFeishuCard = false;
+  await startApprovalTurn(f);
+  f.emit('approval/asked', approvalAsk);
+  assert.equal(await f.bridge.onApproval(request, async () => 'allowed-once'), 'allowed-once');
+  await f.bridge.idle();
+  assert.equal(approvalNotices(f).length, 1);
+  assert.equal(f.calls.filter(({ kind, request }) => kind === 'createMessage' && request.data.msg_type === 'interactive').length, 0);
+});
+
+test('native approval outcomes close the Feishu card and preserve the localized request description', async t => {
+  const f = await setup(t, { start: false, config: { allowOpenIds: approverOpenId, enableFeishuCard: true } });
+  f.sessions.length = 0;
+  await f.bridge.start();
+  await startApprovalTurn(f);
+  const examples = [
+    [{ en: 'English', zh: '中文', 'zh-CN': '简体中文' }, '简体中文', 'rejected', /已拒绝 · DSH/],
+    [{ en: 'English', zh: '中文' }, '中文', 'allowed-once', /已允许本次 · DSH/],
+    [{ en: 'English' }, 'English', 'cancelled', /请求已失效/],
+  ];
+  f.hooks.createMessage = () => ok({ message_id: `private-card-${f.calls.length}`, chat_id: 'private' });
+  for (const [displayReason, text, outcome, status] of examples) {
+    const native = Promise.withResolvers();
+    const result = f.bridge.onApproval({ agent: { id: 's' }, toolName: 'edit', displayReason }, () => native.promise);
+    await f.bridge.idle();
+    const created = f.calls.findLast(({ kind }) => kind === 'createMessage');
+    assert.ok(created.request.data.content.includes(`原因：${text}`));
+    assert.ok(created.request.data.content.includes('会话：s'));
+    const event = { openId: approverOpenId, chatId: 'private', chatType: 'p2p', messageId: `private-card-${f.calls.indexOf(created) + 1}`, value: cardButtons(JSON.parse(created.request.data.content))[0] };
+    assert.equal((await f.bridge.onAction({ ...event, chatId: 'other' })).toast.type, 'error');
+    native.resolve(outcome);
+    assert.equal(await result, outcome);
+    assert.equal((await f.bridge.onAction(event)).toast.type, 'error');
+    await f.bridge.idle();
+    const updated = f.calls.findLast(({ kind, request }) => kind === 'patch' && request.path.message_id === event.messageId);
+    assert.match(updated.request.data.content, status);
+    assert.equal(cardButtons(JSON.parse(updated.request.data.content)).length, 0);
+  }
+});
+
+test('bridge reports missing approval receipts and failed patches without changing native decisions', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId, enableFeishuCard: true } });
+  await startApprovalTurn(f);
+  const request = { agent: { id: 's' }, toolName: 'edit' };
+  const native = Promise.withResolvers();
+  f.hooks.createMessage = () => ok();
+  const missing = f.bridge.onApproval(request, () => native.promise);
+  await f.bridge.idle();
+  native.resolve('allowed-once');
+  assert.equal(await missing, 'allowed-once');
+  assert.ok(f.log.some(({ text }) => text.includes('APPROVAL_CARD_DELIVERY_FAILED')));
+
+  delete f.hooks.createMessage;
+  f.hooks.patch = () => ({ code: 10, msg: 'private failure details' });
+  const desktop = Promise.withResolvers();
+  const presented = f.bridge.onApproval(request, () => desktop.promise);
+  await f.bridge.idle();
+  desktop.resolve('rejected');
+  assert.equal(await presented, 'rejected');
+  await f.bridge.idle();
+  assert.ok(f.log.some(({ text }) => text.includes('APPROVAL_CARD_UPDATE_FAILED')));
+  assert.doesNotMatch(JSON.stringify(f.log), /private failure details/);
+});
+
+test('a transient update failure retries the same original card after DSH decides', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId, enableFeishuCard: true } });
+  await startApprovalTurn(f);
+  const native = Promise.withResolvers();
+  const result = f.bridge.onApproval({ agent: { id: 's' }, toolName: 'edit' }, () => native.promise);
+  await f.bridge.idle();
+  let attempts = 0;
+  f.hooks.patch = () => ++attempts === 1 ? { code: 230020 } : ok();
+  native.resolve('rejected');
+  assert.equal(await result, 'rejected');
+  await f.bridge.idle();
+  const updates = f.calls.filter(({ kind }) => kind === 'patch').map(({ request }) => request);
+  assert.equal(updates.length, 2);
+  assert.deepEqual(updates[0], updates[1]);
+  assert.match(updates[1].data.content, /已拒绝 · DSH/);
+});
+
+test('stopping the bridge expires the delivered approval card and leaves the native approval live', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId, enableFeishuCard: true } });
+  await startApprovalTurn(f);
+  const native = Promise.withResolvers();
+  const request = { agent: { id: 's' }, toolName: 'edit' };
+  let delegatedSignal;
+  const result = f.bridge.onApproval(request, () => {
+    delegatedSignal = request.signal;
+    return native.promise;
+  });
+  await f.bridge.idle();
+  const created = f.calls.findLast(({ kind }) => kind === 'createMessage');
+  const messageId = `created-${f.calls.indexOf(created) + 1}`;
+  const [value] = cardButtons(JSON.parse(created.request.data.content));
+  await f.bridge.stop();
+  const patched = f.calls.find(({ kind, request }) => kind === 'patch' && request.path.message_id === messageId);
+  assert.match(patched.request.data.content, /请求已失效/);
+  assert.equal(cardButtons(JSON.parse(patched.request.data.content)).length, 0);
+  assert.equal((await f.bridge.onAction({ messageId, openId: approverOpenId, chatId: 'private', value })).toast.type, 'error');
+  assert.equal(delegatedSignal.aborted, false);
+  native.resolve('allowed-once');
+  assert.equal(await result, 'allowed-once');
+});
+
+test('Feishu plan review routes callback form feedback from the actual private card', async t => {
+  const f = await setup(t, { config: { allowOpenIds: approverOpenId } });
+  await f.bridge.receive(message('watch-plan', '/watch', { chatType: 'p2p', openId: approverOpenId }));
+  const native = Promise.withResolvers();
+  const review = f.bridge.onQuestion({ agent: f.agent, questions: [{
+    id: 'review', question: 'Approve?', detail: '# 第一个计划',
+    options: [{ label: 'Keep planning' }, { label: 'Approve' }], intent: { kind: 'plan-review', approve: 'Approve' },
+  }] }, () => native.promise);
+  await f.bridge.idle();
+  const delivery = f.calls.findLast(({ kind }) => kind === 'createMessage');
+  const card = JSON.parse(delivery.request.data.content);
+  const buttons = cardButtons(card);
+  assert.deepEqual(buttons.filter(button => button.action.startsWith('question-plan-')).map(button => button.action).sort(),
+    ['question-plan-approve', 'question-plan-close', 'question-plan-continue']);
+  const value = buttons.find(button => button.action === 'question-plan-continue');
+  const event = normalizeAction({ operator: { open_id: approverOpenId }, context: {
+    open_chat_id: 'chat', open_message_id: `created-${f.calls.indexOf(delivery) + 1}`, chat_type: 'p2p',
+  }, action: { value, form_value: { plan_feedback: '补上回滚步骤' } } });
+  assert.equal((await f.bridge.onAction(event)).toast.type, 'success');
+  assert.deepEqual(await review, { answers: [{ id: 'review', selected: ['Keep planning'], custom: '补上回滚步骤' }] });
+  native.resolve(undefined);
+  await f.bridge.idle();
+  assert.equal((await f.bridge.onAction(event)).toast.type, 'error');
+});
 
 test('approval notice privately alerts the live Feishu origin once without sending audit details', async t => {
   const f = await setup(t, { config: { allowOpenIds: `${approverOpenId},ou_other` } });
@@ -1214,7 +1529,7 @@ test('help tabs and read-only shortcuts keep navigation tied to the original cal
     .filter(element => element.tag === 'markdown').map(element => element.content);
   assert.ok(markdown.includes('`/use <序号>`'));
   assert.ok(markdown.includes('`/switch <序号>`'));
-  assert.ok(markdown.includes('<font color="grey">进入工作区</font>'));
+  assert.ok(markdown.includes('<font color="grey">进入工作区。</font>'));
   assert.equal(body.at(-1).text_size, 'notation');
   assert.equal(markdown.at(-1), '<font color="grey">欢迎使用 @fsyyft-ai/dsh-feishu-bridge 飞书桥接插件，有需求或问题可到</font> [https://github.com/fsyyft-ai/dsh-feishu-bridge/issues](https://github.com/fsyyft-ai/dsh-feishu-bridge/issues) <font color="grey">反馈。</font>');
   assert.equal((await click(select(buttons, 'workspaces'))).toast.type, 'success');
@@ -2165,13 +2480,16 @@ test('background delivery persistence failure leaves earlier state intact and pe
 test('revokes an owned request while reply metadata is outstanding', async t => {
   const f = await setup(t);
   const metadata = f.gate();
-  f.services.workingDirectory = { ensure: async () => {
+  f.services.llm = { resolveModelInfo: async () => {
     await metadata.wait();
-    return '/late';
+    return { context: { contextWindow: 100 } };
   } };
   await f.bridge.receive(message('owned'));
   f.claim(0, 1);
-  f.answer(1, 'visible only while owned');
+  f.emit('assistant/message', { turn: 1, message: {
+    channel: 'final', source: { provider: 'example', model: 'model' },
+    content: [{ type: 'text', text: 'visible only while owned' }],
+  } });
   f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
   await metadata.entered;
   f.emit('user/message', { source: { kind: 'user', rpcId: 'desktop' } });
@@ -3422,4 +3740,389 @@ test('a message already waiting in the same chat proceeds when the preceding rec
   } finally {
     restore();
   }
+});
+
+function attachSupplementInbox(t, agent) {
+  const pending = new Map();
+  const send = t.mock.fn(input => {
+    pending.set(input.id, input);
+  });
+  const remove = t.mock.fn(id => pending.delete(id));
+  Object.assign(agent, { send, inbox: { remove } });
+  return { pending, send, remove };
+}
+
+test('/ps injects text into the live turn and keeps the original reply and approval route', async t => {
+  const f = await setup(t, { config: { allowOpenIds: `${approverOpenId},ou_other` } });
+  await startApprovalTurn(f);
+  f.agent.status = 'running';
+  const { pending, send } = attachSupplementInbox(t, f.agent);
+
+  await f.bridge.receive(message('ordinary', '下一轮处理这条', { openId: 'ou_other' }));
+  assert.equal(f.prompts.length, 1);
+  assert.deepEqual(f.emojis('ordinary'), ['Get']);
+  assert.equal(send.mock.callCount(), 0);
+
+  const supplement = message('supplement', '/ps 补充条件：只看日志\n请保留原报告', { openId: 'ou_other' });
+  await Promise.all([f.bridge.receive(supplement), f.bridge.receive(supplement)]);
+  assert.equal(send.mock.callCount(), 1);
+  const [input, timing, carriesTurn] = send.mock.calls[0].arguments;
+  assert.equal(timing, 'next-step');
+  assert.equal(carriesTurn, false);
+  assert.equal(input.role, 'user');
+  assert.deepEqual(input.content, [{ type: 'text', text: '补充条件：只看日志\n请保留原报告' }]);
+  assert.equal(typeof input.source.rpcId, 'string');
+  assert.ok(input.source.rpcId.length > 0);
+  assert.notEqual(input.source.rpcId, f.prompts[0].requestId);
+  const receipt = '已提交补充指令，等待当前轮处理。';
+  assert.deepEqual(f.texts('supplement'), [receipt]);
+  assert.equal(f.prompts.length, 1);
+
+  assert.equal(pending.delete(input.id), true);
+  f.emit('agent/inbox/spliced', { inserted: [input] });
+  f.bridge.onClaimed(f.agent, input, 1);
+  f.emit('user/message', input);
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  assert.deepEqual(approvalNotices(f).map(({ request }) => request.data.receive_id), [approverOpenId]);
+  f.emit('approval/decided', { id: approvalAsk.id, outcome: 'allowed-once' });
+  f.answer(1, '带补充条件的原轮回复');
+  f.agent.status = 'idle';
+  await f.end(1);
+  assert.match(f.texts('origin')[0], /^带补充条件的原轮回复/);
+  assert.deepEqual(f.texts('supplement'), [receipt]);
+
+  assert.deepEqual(f.prompts.map(({ content }) => content[0].text), ['修改文件', '下一轮处理这条']);
+  f.claim(1, 2);
+  await f.end(2);
+  assert.equal(f.prompts.length, 2);
+  assert.equal(send.mock.callCount(), 1);
+});
+
+test('/ps can reach the live turn while a same-chat prompt still awaits its host receipt', async t => {
+  const f = await setup(t);
+  const prompting = f.gate();
+  const { send } = attachSupplementInbox(t, f.agent);
+  f.hooks.prompt = () => prompting.wait();
+
+  const ordinary = f.bridge.receive(message('pending-host-receipt', '正在启动的请求'));
+  await prompting.entered;
+  f.agent.status = 'running';
+  f.claim(0, 1);
+
+  let timeout;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error('/ps waited for the host prompt receipt')), 5000);
+    });
+    await Promise.race([f.bridge.receive(message('immediate-supplement', '/ps 立即补充')), deadline]);
+    assert.equal(send.mock.callCount(), 1);
+    assert.deepEqual(f.texts('immediate-supplement'), ['已提交补充指令，等待当前轮处理。']);
+    assert.equal(f.prompts.length, 1);
+  } finally {
+    clearTimeout(timeout);
+    prompting.release();
+    await ordinary;
+  }
+});
+
+test('/ps with no text replies with usage even while a turn is running', async t => {
+  const f = await setup(t);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+  const { send } = attachSupplementInbox(t, f.agent);
+
+  await f.bridge.receive(message('empty-supplement', '/ps \n  '));
+  assert.deepEqual(f.texts('empty-supplement'), ['用法：/ps <补充指令>']);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps reports that an idle session has no running turn and never starts one', async t => {
+  const f = await setup(t);
+  const { send } = attachSupplementInbox(t, f.agent);
+
+  await f.bridge.receive(message('idle-supplement', '/ps 安静地等下一轮'));
+  await f.bridge.idle();
+  assert.deepEqual(f.texts('idle-supplement'), ['当前会话没有正在运行的轮次。']);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps tells an unbound chat to bind a session', async t => {
+  const f = await setup(t, { state: { chats: {} } });
+  const { send } = attachSupplementInbox(t, f.agent);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+
+  await f.bridge.receive(message('unbound-supplement', '/ps 这条来自未绑定的聊天'));
+  assert.match(f.texts('unbound-supplement')[0], /还没有绑定会话/);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps requires the host to support both insertion and removal', async t => {
+  const f = await setup(t);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+
+  await f.bridge.receive(message('no-inbox-supplement', '/ps 宿主缺少补充能力'));
+  assert.deepEqual(f.texts('no-inbox-supplement'), ['当前 DSH 不支持补充指令。']);
+
+  f.agent.send = t.mock.fn();
+  await f.bridge.receive(message('no-removal-supplement', '/ps 宿主缺少清理能力'));
+  assert.deepEqual(f.texts('no-removal-supplement'), ['当前 DSH 不支持补充指令。']);
+  assert.equal(f.agent.send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps does not reach the host for an unauthorized sender', async t => {
+  const f = await setup(t);
+  const { send } = attachSupplementInbox(t, f.agent);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+
+  await f.bridge.receive(message('unauthorized-supplement', '/ps 未授权的补充', { openId: 'unauthorized' }));
+  const [reply] = f.replies('unauthorized-supplement', 'interactive');
+  assert.match(JSON.parse(reply.request.data.content).body.elements[0].content, /用户未授权/);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps rejects a change to the chat binding while it is pending', async t => {
+  const f = await setup(t);
+  const creating = f.gate();
+  const { send } = attachSupplementInbox(t, f.agent);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+  f.services.sessionController.create = async () => {
+    await creating.wait();
+    return { sessionId: 'replacement-session' };
+  };
+
+  const replacing = f.bridge.receive(message('replacement', '/new'));
+  await creating.entered;
+  const receiving = f.bridge.receive(message('rebound-supplement', '/ps 只补给原会话'));
+  creating.release();
+  await Promise.all([replacing, receiving]);
+
+  assert.match(f.texts('replacement')[0], /已新建并绑定会话 replacement-session/);
+  assert.deepEqual(f.texts('rebound-supplement'), ['当前绑定会话已变化，请重新发送 /ps。']);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps rejects an unbind and rebind to the same live session', async t => {
+  const f = await setup(t, { config: { logLevel: 'INFO' } });
+  const logging = f.gate();
+  const { send } = attachSupplementInbox(t, f.agent);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+  const appendFile = fs.appendFile;
+  const restore = mockBuiltin(t, fs, 'appendFile', async (file, data, options) => {
+    if (file === join(f.dir, 'activity.log') && JSON.parse(data).messageId === 'before-rebind') await logging.wait();
+    return appendFile(file, data, options);
+  });
+
+  const receiving = f.bridge.receive(message('before-rebind', '/ps 只补给保持原绑定的轮次'));
+  try {
+    await Promise.race([
+      logging.entered,
+      receiving.then(() => assert.fail('/ps finished before the inbound audit write')),
+    ]);
+    f.config.logLevel = 'WARN';
+    await f.bridge.receive(message('unbind', '/unbind'));
+    assert.equal((await f.readState()).chats.chat.sessionId, undefined);
+    await f.bridge.receive(message('rebind', '/switch 1'));
+    assert.equal((await f.readState()).chats.chat.sessionId, 's');
+  } finally {
+    logging.release();
+    restore();
+  }
+  await receiving;
+
+  assert.deepEqual(f.texts('before-rebind'), ['当前绑定会话已变化，请重新发送 /ps。']);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps rejects a replacement of the same turn number during receipt persistence', async t => {
+  const f = await setup(t);
+  const persisting = f.gate();
+  let openTurnStartSeq = 10;
+  f.agent.status = 'running';
+  f.services.agents.turnBoundaryOf = () => ({ lastTurn: 1, openTurnStartSeq });
+  f.emit('turn/start', { turn: 1 });
+  const { send } = attachSupplementInbox(t, f.agent);
+  const rename = fs.rename;
+  const restore = mockBuiltin(t, fs, 'rename', async (from, to) => {
+    if (to === f.statePath) await persisting.wait();
+    return rename(from, to);
+  });
+
+  const receiving = f.bridge.receive(message('stale-supplement', '/ps 只补给收到时的轮次'));
+  try {
+    await Promise.race([
+      persisting.entered,
+      receiving.then(() => assert.fail('/ps must finish persisting the receipt before sending')),
+    ]);
+    openTurnStartSeq = 20;
+  } finally {
+    persisting.release();
+    restore();
+  }
+  await receiving;
+
+  assert.deepEqual(f.texts('stale-supplement'), ['收到 /ps 时的轮次已结束或变化，请重新发送 /ps。']);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps removes an unclaimed supplement when the live turn is aborted', async t => {
+  const f = await setup(t);
+  const { pending, send, remove } = attachSupplementInbox(t, f.agent);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+
+  await f.bridge.receive(message('unclaimed-supplement', '/ps 只补给本轮'));
+  assert.equal(send.mock.callCount(), 1);
+  const [input] = send.mock.calls[0].arguments;
+  assert.ok(input.id);
+  assert.equal(pending.get(input.id), input);
+
+  f.agent.status = 'idle';
+  f.bridge.onEvent(f.agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+  await f.bridge.idle();
+  assert.deepEqual(remove.mock.calls.map(call => call.arguments), [[input.id]]);
+  assert.equal(pending.size, 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+function attachFollowSession(f) {
+  f.agent.status = 'running';
+  f.agent.session.seq = 1;
+  f.agent.session.snapshotEvents = () => [{ type: 'turn/start', seq: 0, data: { turn: 1 } }];
+  f.services.agents.turnBoundaryOf = () => ({ lastTurn: 1, openTurnStartSeq: 0 });
+  f.emit('turn/start', { turn: 1 });
+  return (type, data) => f.bridge.onEvent(f.agent.session, { type, seq: f.agent.session.seq++, data });
+}
+
+for (const action of ['stop', 'reconnect']) {
+  test(`${action} invalidates an active follow and its pending card updates`, async t => {
+    const f = await setup(t, {
+      config: { appId: 'app', appSecret: 'initial', enableFeishuCard: true },
+      makeExtras: ({ connection, ...extras }) => ({ ...extras, connectFeishu: async () => connection }),
+    });
+    const emit = attachFollowSession(f);
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+    await f.bridge.receive(message('active-follow', '/follow', { chatType: 'p2p' }));
+    await f.bridge.idle();
+    assert.equal(f.replies('active-follow', 'interactive').length, 1);
+    emit('assistant/message', { turn: 1, message: { channel: 'commentary', content: [{ type: 'text', text: 'pending update' }] } });
+    if (action === 'stop') await f.bridge.stop();
+    else {
+      f.config.appSecret = 'rotated';
+      await f.bridge.reconfigure();
+    }
+    const count = f.calls.length;
+    t.mock.timers.tick(1500);
+    emit('assistant/message', { turn: 1, message: { channel: 'final', content: [{ type: 'text', text: 'retired follow result' }] } });
+    emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    await f.bridge.idle();
+    assert.equal(f.calls.length, count);
+  });
+}
+
+test('/follow refuses a mixed turn after external steering revokes its Feishu route', async t => {
+  const f = await setup(t);
+  attachFollowSession(f);
+  await f.bridge.receive(message('original'));
+  f.claim(0, 1);
+  f.emit('agent/inbox/spliced', { target: 'next-step', inserted: [{ source: { kind: 'user', rpcId: 'desktop-steering' } }] });
+  await f.bridge.receive(message('mixed-follow', '/follow', { chatType: 'p2p' }));
+  assert.match(f.texts('mixed-follow')[0], /其他入口.*DSH/);
+});
+
+test('a desktop claim blocks progress from inheriting the previous Feishu route before admission', async t => {
+  const f = await setup(t);
+  await f.bridge.receive(message('previous'));
+  f.claim(0, 1);
+  f.answer(1, 'previous result');
+  await f.end(1);
+  f.emit('turn/start', { turn: 2 });
+  const input = { source: { kind: 'user', rpcId: 'desktop-claimed' } };
+  f.bridge.onClaimed(f.agent, input, 2);
+  f.bridge.onStream({ agent: f.agent, frame: { type: 'start', turn: 2 } });
+  f.emit('user/message', input);
+  f.answer(2, 'desktop result');
+  await f.end(2);
+  assert.equal(f.texts('previous').length, 1);
+  assert.doesNotMatch(JSON.stringify(f.calls), /desktop result/);
+});
+
+test('/follow does not create a standing watch for later questions', async t => {
+  const f = await setup(t);
+  const emit = attachFollowSession(f);
+  await f.bridge.receive(message('temporary-follow', '/follow', { chatType: 'p2p' }));
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await f.bridge.idle();
+  assert.match(f.texts('temporary-follow').at(-1), /本轮已结束/);
+  await f.bridge.receive(message('watch-list', '/watching', { chatType: 'p2p' }));
+  assert.deepEqual(f.texts('watch-list'), ['关注的会话：']);
+});
+
+test('stopping the bridge during follow admission suppresses the initial card', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  attachFollowSession(f);
+  const receiving = f.bridge.receive(message('pending-follow', '/follow', { chatType: 'p2p' }));
+  await Promise.all([receiving, f.bridge.stop()]);
+  assert.equal(f.calls.filter(({ kind }) => kind === 'card').length, 0);
+});
+
+test('a failed text follow receipt does not prevent delivery when the turn ends', async t => {
+  const f = await setup(t);
+  const emit = attachFollowSession(f);
+  f.hooks.reply = request => request.data.content.includes('正在跟进') ? { code: 42 } : ok();
+  await f.bridge.receive(message('follow-without-receipt', '/follow', { chatType: 'p2p' }));
+  await f.bridge.idle();
+  emit('step/end', undefined);
+  emit('assistant/message', { turn: 1, message: { content: [
+    { type: 'text', text: '工具调用前的公开进展' },
+    { type: 'text' },
+    { type: 'tool-call', id: 'call' },
+  ] } });
+  emit('assistant/message', { turn: 1, message: { channel: 'final', content: [{ type: 'text', text: '回执失败后的最终结果' }] } });
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await f.bridge.idle();
+  assert.match(f.texts('follow-without-receipt').at(-1), /回执失败后的最终结果/);
+  assert.equal((await f.readState()).outbox[0].delivered, true);
+});
+
+test('a stopped follow closes its progress card with the stop state', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const emit = attachFollowSession(f);
+  await f.bridge.receive(message('stopped-follow', '/follow', { chatType: 'p2p' }));
+  await f.bridge.idle();
+  emit('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } });
+  await f.bridge.idle();
+  const [result] = (await f.readState()).outbox;
+  assert.equal(result.summary.status, '已停止');
+  assert.equal(result.card.closed, true);
+});
+
+test('unbinding a follow drops its throttled progress update before closing the card', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const emit = attachFollowSession(f);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  await f.bridge.receive(message('throttled-follow', '/follow', { chatType: 'p2p' }));
+  await f.bridge.idle();
+  t.mock.timers.tick(0);
+  await f.bridge.idle();
+  emit('assistant/message', { turn: 1, message: { channel: 'commentary', content: [{ type: 'text', text: '等待发送的进展' }] } });
+  await f.bridge.receive(message('unbind-throttled-follow', '/unbind'));
+  await f.bridge.idle();
+  t.mock.timers.tick(1500);
+  await f.bridge.idle();
+  assert.match(JSON.stringify(f.calls), /已结束跟进/);
+  assert.doesNotMatch(JSON.stringify(f.calls), /等待发送的进展/);
 });

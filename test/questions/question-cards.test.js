@@ -140,3 +140,48 @@ const badForms = [
 for (const [input, expected] of badForms) {
   test(`invalid form is rejected (${expected})`, () => assert.throws(() => parseQuestionForm(questions, input), expected))
 }
+
+test('plan cards display the proposal and provide three distinct decisions with optional feedback', () => {
+  const detail = '# 部署计划\n\n先验证 /System/Volumes/Data/data/document/development/example。'
+  const questions = [{ ...open, detail, options: [{ label: '继续' }, { label: '允许' }], intent: { kind: 'plan-review', approve: '允许' } }]
+  const review = { ...record, questions }
+  const card = buildQuestionCard(review)
+  assert.equal(card.header.title.content, 'DSH · 计划评审')
+  assert.match(JSON.stringify(card), /先验证 \/development\/example/)
+  const form = card.body.elements.find(element => element.tag === 'form')
+  const [feedback, proceed] = form.elements
+  assert.equal(feedback.name, 'plan_feedback')
+  assert.equal(feedback.required, false)
+  assert.equal(feedback.max_length, 1000)
+  assert.equal(proceed.form_action_type, 'submit')
+  const [approve, close, navigation] = card.body.elements.filter(element => element.tag === 'button')
+  assert.deepEqual([approve, proceed, close, navigation].map(element => [element.text.content, callback(element).action]), [
+    ['批准并执行', 'question-plan-approve'], ['继续规划', 'question-plan-continue'], ['关闭评审', 'question-plan-close'], ['切换到此会话', 'question-switch'],
+  ])
+  const closed = buildQuestionCard({ ...review, state: 'answered', resultText: '已选择继续规划。', answers: [
+    { id: open.id, selected: ['继续'], custom: '请补充验收步骤' },
+  ] })
+  assert.match(JSON.stringify(closed), /请补充验收步骤/)
+  assert.doesNotMatch(JSON.stringify(closed), /question-plan-/)
+})
+
+test('plans that fit the card are fully displayed across multiple text elements', () => {
+  const detail = '# Plan\n' + '🧪'.repeat(3300) + '\nLast step'
+  const questions = [{ ...open, detail, options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    intent: { kind: 'plan-review', approve: 'Approve' } }]
+  const card = buildQuestionCard({ ...record, questions })
+  const chunks = card.body.elements.slice(1, card.body.elements.findIndex(element => element.tag === 'form'))
+  assert.ok(chunks.length > 1)
+  assert.equal(chunks.map(element => element.text.content).join(''), detail)
+  assert.match(JSON.stringify(card), /question-plan-approve/)
+})
+
+test('oversized plans show a visible excerpt notice and direct approval to the original session', () => {
+  const questions = [{ ...open, detail: '# ' + '\u0001'.repeat(40_000), options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    intent: { kind: 'plan-review', approve: 'Approve' } }]
+  const wire = JSON.stringify(buildQuestionCard({ ...record, questions }))
+  assert.match(wire, /请在原会话查看完整计划并批准/)
+  assert.doesNotMatch(wire, /question-plan-approve/)
+  assert.match(wire, /question-plan-close/)
+  assert.ok(Buffer.byteLength(wire) < 28_000)
+})

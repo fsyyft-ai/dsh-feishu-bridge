@@ -18,6 +18,12 @@ export interface Question {
   options?: readonly { label: string; description?: string }[]
 }
 
+export interface PlanReviewIntent {
+  kind: 'plan-review'
+  approve: string
+  callId?: string
+}
+
 export interface QuestionAnswerItem {
   id: string
   selected: readonly string[]

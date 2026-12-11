@@ -1,8 +1,17 @@
 /*
+ * @license
  * Copyright (c) 2027 fsyyft-ai
  * Licensed under the MIT License. See the LICENSE file in the project root.
  * SPDX-License-Identifier: MIT
  */
+
+import {
+  DEFAULT_REPLY_FOOTER_TEMPLATE,
+  REPLY_FOOTER_TEMPLATE_MAX_LENGTH,
+  REPLY_FOOTER_VARIABLES,
+  isReplyFooterTemplate,
+} from './reply-footer-template.js'
+import { FEISHU_ONLY_REACTION_EMOJI_KEYS, REACTION_EMOJIS } from './reaction-emoji.js'
 
 // DSH loads this entry as a classic script and owns the React singleton.
 (() => {
@@ -14,7 +23,7 @@
   type Disposer = () => void
   type Element = object
   type Child = Element | string | null
-  type Translate = (key: MessageKey) => string
+  type Translate = (key: MessageKey | EmojiMessageKey) => string
 
   interface ReactApi {
     createElement(type: string, props: object | null, ...children: Child[]): Element
@@ -33,6 +42,7 @@
     reactionEmoji: string
     doneEmoji: string
     enableFeishuCard: boolean
+    replyFooterTemplate: string
     groupReplyAll: boolean
     injectSender: boolean
     startupNotification: boolean
@@ -94,29 +104,34 @@
   }
 
   type Draft = { revision?: number; changes: Partial<Settings> & { appSecret?: string } }
-  type StringField = 'appId' | 'allowOpenIds' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji'
+  type StringField = 'appId' | 'allowOpenIds'
+  type EmojiField = 'ackEmoji' | 'reactionEmoji' | 'doneEmoji'
+  type EmojiMessageKey = `emoji_${string}`
   type NumberField = 'progressVisibleLimit' | 'compactTimeoutSeconds'
   type ToggleField = 'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'startupNotification' | 'groupQuestionNotifications'
-  type SelectField = 'domain' | 'progressStyle' | 'logLevel'
+  type SelectField = 'progressStyle' | 'logLevel'
   type ValueEvent = { target: { value: string } }
   type CheckEvent = { target: { checked: boolean } }
   type SubmitEvent = { preventDefault(): void }
   type Feedback = '' | 'saving' | 'loading' | 'unavailable' | 'readOnly' | 'conflict' | 'invalidProgressLimit'
-    | 'invalidCompactTimeout' | 'noChanges' | 'credentialsUnavailable' | 'secretSaveFailed' | 'saveFailed'
-    | 'saved' | 'reloaded'
+    | 'invalidCompactTimeout' | 'invalidReplyFooterTemplate' | 'noChanges' | 'credentialsUnavailable'
+    | 'secretSaveFailed' | 'saveFailed' | 'saved' | 'reloaded'
   type DiagnosticFeedback = '' | 'diagnosticLoading' | 'diagnosticUpdated' | 'diagnosticFailed'
 
   const defaults: Settings = {
     appId: '', allowOpenIds: '', domain: 'feishu', ackEmoji: 'Get', reactionEmoji: 'OnIt', doneEmoji: 'Done',
-    enableFeishuCard: true, groupReplyAll: true, injectSender: false, progressStyle: 'card',
+    enableFeishuCard: true, replyFooterTemplate: DEFAULT_REPLY_FOOTER_TEMPLATE,
+    groupReplyAll: true, injectSender: false, progressStyle: 'card',
     startupNotification: true, groupQuestionNotifications: false, progressVisibleLimit: 10, compactTimeoutSeconds: 300,
     logLevel: 'INFO',
   }
+  const replyFooterVariables = REPLY_FOOTER_VARIABLES.map(name => `{${name}}`).join(' · ')
 
   const formStyle = { display: 'grid', gap: '16px', width: '100%', maxWidth: '48rem', minWidth: 0, overflowWrap: 'anywhere' }
   const sectionStyle = { display: 'grid', gap: '12px', minWidth: 0, margin: 0, padding: '12px', border: '1px solid currentColor', borderRadius: '8px' }
   const gridStyle = { display: 'grid', gap: '12px', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))', margin: 0 }
   const labelStyle = { display: 'grid', gap: '6px', minWidth: 0 }
+  const radioGroupStyle = { display: 'flex', flexWrap: 'wrap', gap: '6px 16px' }
   const inputStyle = { boxSizing: 'border-box', width: '100%', minWidth: 0, font: 'inherit', color: 'inherit', background: 'transparent', border: '1px solid currentColor', borderRadius: '8px', padding: '8px 10px' }
   const buttonStyle = { justifySelf: 'start', font: 'inherit', color: 'inherit', background: 'transparent', border: '1px solid currentColor', borderRadius: '8px', padding: '8px 14px' }
 
@@ -148,19 +163,24 @@
     "appSecret": "App Secret",
     "secretHint": "The secret is never displayed. Leave blank to keep the saved secret.",
     "allowOpenIds": "Allowed open_id values",
-    "allowHint": "Separate values with commas. If empty, the bot replies with your open_id.",
+    "allowHint": "Separate values with spaces, commas, or semicolons. If empty, the bot replies with your open_id when you message it.",
     "domain": "Feishu domain",
     "feishu": "Feishu",
     "lark": "Lark",
     "experience": "Message experience",
     "ackEmoji": "Accepted emoji",
-    "ackHint": "Default: Get. Shown on acceptance and removed when execution starts. Leave blank to disable.",
+    "ackHint": "Default: Get. Shown on acceptance and removed when execution starts.",
     "reactionEmoji": "Processing emoji",
-    "reactionHint": "Default: OnIt. Shown during execution and removed at the end. Leave blank to disable.",
+    "reactionHint": "Default: OnIt. Shown during execution and removed at the end.",
     "doneEmoji": "Delivered emoji",
-    "doneHint": "Default: Done. Added after the final reply and required attachments arrive. Leave blank to disable.",
+    "doneHint": "Default: Done. Added after the final reply and required attachments arrive.",
+    "emojiOff": "Off",
+    "emojiGuide": "View the official emoji list",
+    "emojiOutsideCatalog": "Current or saved key outside this domain's catalog",
     "enableFeishuCard": "Enable Feishu cards",
     "cardHint": "Use cards for menus and messages. Final replies are sent separately from progress.",
+    "replyFooterTemplate": "Final reply footer template",
+    "replyFooterTemplateHint": "Leave blank to disable the footer. You can use these variables.",
     "progressVisibleLimit": "Entries per progress section",
     "progressLimitHint": "Show the latest 1–64 entries (default 10). Actual totals remain unchanged.",
     "compactTimeoutSeconds": "Maximum compact wait (seconds)",
@@ -185,6 +205,7 @@
     "noChanges": "No changes to save. Edit the configuration before saving.",
     "invalidProgressLimit": "Not saved: progress entries must be an integer from 1 to 64 and cannot be empty. Correct the value and retry.",
     "invalidCompactTimeout": "Not saved: maximum compact wait must be an integer from 0 to 2147483 and cannot be empty. Correct the value and retry.",
+    "invalidReplyFooterTemplate": `Enter up to ${REPLY_FOOTER_TEMPLATE_MAX_LENGTH} characters on one line. Use plain text with ordinary spaces, supported separators such as ·, and the listed variables in braces. Clear the field to disable the footer.`,
     "saveFailed": "Save failed. Your draft is preserved. Retry, or reload the latest configuration before editing if it changed elsewhere.",
     "conflict": "Configuration changed elsewhere. Your draft is preserved. Reload the latest configuration before editing and saving again.",
     "reloadHint": "Reloading discards all unsaved edits and clears the secret entered here. Saved credentials will not be deleted.",
@@ -231,19 +252,24 @@
     "appSecret": "App Secret",
     "secretHint": "密钥不回显；留空保留已保存密钥。",
     "allowOpenIds": "允许发言的 open_id",
-    "allowHint": "多个用逗号分隔。留空时机器人会回复你的 open_id。",
+    "allowHint": "多个 open_id 可用空格、逗号或分号分隔。留空后，给机器人发消息即可收到你的 open_id。",
     "domain": "飞书域名",
     "feishu": "飞书",
     "lark": "Lark",
     "experience": "消息体验",
     "ackEmoji": "已接收表情",
-    "ackHint": "默认 Get，接纳时显示，开始执行后移除；留空关闭。",
+    "ackHint": "默认 Get，接纳时显示，开始执行后移除。",
     "reactionEmoji": "处理中表情",
-    "reactionHint": "默认 OnIt，实际处理时显示，结束时移除；留空关闭。",
+    "reactionHint": "默认 OnIt，实际处理时显示，结束时移除。",
     "doneEmoji": "完成表情",
-    "doneHint": "默认 Done，正式结果与必要附件送达后显示；留空关闭。",
+    "doneHint": "默认 Done，正式结果与必要附件送达后显示。",
+    "emojiOff": "关闭",
+    "emojiGuide": "查看飞书官方表情清单",
+    "emojiOutsideCatalog": "当前或已保存的 Key，此域名的官方清单未收录",
     "enableFeishuCard": "启用飞书卡片",
     "cardHint": "用于菜单与消息卡片。正式答复与进度分开发送。",
+    "replyFooterTemplate": "正式答复页脚模板",
+    "replyFooterTemplateHint": "留空关闭页脚。可使用下列变量。",
     "progressVisibleLimit": "每个进度区展示条数",
     "progressLimitHint": "显示最近 1–64 条，默认 10 条；真实总次数不变。",
     "compactTimeoutSeconds": "压缩最大时长（秒）",
@@ -268,6 +294,7 @@
     "noChanges": "没有需要保存的修改。请先修改配置后再保存。",
     "invalidProgressLimit": "未保存：进度展示条数必须为 1–64 的整数，不能为空。请修改后重试。",
     "invalidCompactTimeout": "未保存：压缩最大时长必须为 0–2147483 的整数，不能为空。请修改后重试。",
+    "invalidReplyFooterTemplate": `请输入最多 ${REPLY_FOOTER_TEMPLATE_MAX_LENGTH} 个字符的单行模板。请使用纯文本、普通空格、· 等支持的分隔符和下列带大括号的变量。清空输入框可关闭页脚。`,
     "saveFailed": "保存失败，草稿已保留。请重试；如配置已变更，请重新加载最新配置后编辑。",
     "conflict": "配置已在其他位置更新。草稿仍保留，请重新加载最新配置后再编辑保存。",
     "reloadHint": "重新加载会丢弃所有未保存修改，并清空本次输入的密钥；不会删除已保存的凭据。",
@@ -305,7 +332,13 @@
     "verifyOutbound": "确认正式回复及必要附件引用该测试消息并送达；完成表情不能替代收发记录。"
   }
 
-  const messages = { zh, en }
+  const emojiMessage = (key: string): EmojiMessageKey => `emoji_${key}`
+  const emojiKeys: readonly string[] = REACTION_EMOJIS.map(([key]) => key)
+  const larkEmojiKeys = emojiKeys.filter(key => !FEISHU_ONLY_REACTION_EMOJI_KEYS.has(key))
+  const messages = {
+    zh: { ...zh, ...Object.fromEntries(REACTION_EMOJIS.map(([key, description]) => [emojiMessage(key), `${key}（${description}）`])) },
+    en: { ...en, ...Object.fromEntries(REACTION_EMOJIS.map(([key, , description]) => [emojiMessage(key), `${key} (${description})`])) },
+  }
 
   const browser = window as typeof window & { __ModuleLoader__: ModuleLoader }
   browser.__ModuleLoader__.load({
@@ -387,10 +420,12 @@
           if (!inRange(current('progressVisibleLimit'), 1, 64)) { setStatus('invalidProgressLimit'); return }
           if (!inRange(current('compactTimeoutSeconds'), 0, 2147483)) { setStatus('invalidCompactTimeout'); return }
           if (draft === null) { setStatus('noChanges'); return }
+          const template = draft.changes.replyFooterTemplate
+          if (template !== undefined && !isReplyFooterTemplate(template)) { setStatus('invalidReplyFooterTemplate'); return }
 
           const { appSecret = '', ...changes } = draft.changes
           const ops = Object.entries(changes).map(([key, value]): SetOperation => ({
-            op: 'set', path: [key], value: typeof value === 'string' ? value.trim() : value,
+            op: 'set', path: [key], value: typeof value === 'string' && key !== 'replyFooterTemplate' ? value.trim() : value,
           }))
           const hasSecret = appSecret.trim().length > 0
           if (ops.length === 0 && !hasSecret) { setStatus('noChanges'); return }
@@ -455,6 +490,29 @@
             onChange: (event: ValueEvent) => change(key, event.target.value),
           }, ...options.map(option => h('option', { key: option, value: option }, t(option)))),
           hint ? h('small', null, t(hint)) : null)
+        const selectedDomain = current('domain')
+        const domain = h('fieldset', { style: { ...labelStyle, border: 0, padding: 0, margin: 0 } },
+          h('legend', null, t('domain')),
+          h('div', { style: radioGroupStyle }, ...(['feishu', 'lark'] as const).map(value =>
+            h('label', { key: value }, h('input', {
+              name: 'domain', type: 'radio', value, checked: selectedDomain === value, disabled,
+              onChange: (event: ValueEvent) => change('domain', event.target.value),
+            }), ' ', t(value)))))
+        const availableEmojiKeys = selectedDomain === 'lark' ? larkEmojiKeys : emojiKeys
+        const emoji = (key: EmojiField, hint: MessageKey) => {
+          const value = current(key)
+          const saved = snapshot.value?.[key] ?? defaults[key]
+          const retainedKeys = [...new Set([value, saved])].filter(key => key && !availableEmojiKeys.includes(key))
+          return h('label', { style: labelStyle }, t(key),
+            h('select', {
+              name: key, value, disabled, style: inputStyle,
+              onChange: (event: ValueEvent) => change(key, event.target.value),
+            },
+            h('option', { value: '' }, t('emojiOff')),
+            ...retainedKeys.map(key => h('option', { key, value: key }, `${key}（${t('emojiOutsideCatalog')}）`)),
+            ...availableEmojiKeys.map(key => h('option', { key, value: key }, t(emojiMessage(key))))),
+            h('small', null, t(hint)))
+        }
         const toggle = (key: ToggleField, hint: MessageKey) => h('label', { style: labelStyle },
           h('span', null, h('input', {
             name: key, type: 'checkbox', checked: current(key), disabled,
@@ -469,11 +527,22 @@
         return h('form', { onSubmit: save, noValidate: true, style: formStyle, 'aria-busy': busy },
           h('p', { style: { margin: 0 } }, t('intro')),
           feedback(),
-          section('account', text('appId'), text('appSecret', 'secretHint'), text('allowOpenIds', 'allowHint'),
-            select('domain', ['feishu', 'lark'])),
+          section('account', text('appId'), text('appSecret', 'secretHint'), text('allowOpenIds', 'allowHint'), domain),
           section('experience',
-            h('div', { style: gridStyle }, text('ackEmoji', 'ackHint'), text('reactionEmoji', 'reactionHint'), text('doneEmoji', 'doneHint')),
-            toggle('enableFeishuCard', 'cardHint'), select('progressStyle', ['card', 'none']),
+            h('div', { style: gridStyle }, emoji('ackEmoji', 'ackHint'), emoji('reactionEmoji', 'reactionHint'), emoji('doneEmoji', 'doneHint')),
+            h('a', {
+              href: 'https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce',
+              target: '_blank', rel: 'noopener noreferrer',
+              style: { color: 'inherit', textDecoration: 'underline', justifySelf: 'start' },
+            }, t('emojiGuide')),
+            toggle('enableFeishuCard', 'cardHint'),
+            h('label', { style: labelStyle }, t('replyFooterTemplate'), h('textarea', {
+              name: 'replyFooterTemplate', rows: 3, disabled, style: inputStyle,
+              value: current('replyFooterTemplate'),
+              'aria-invalid': status === 'invalidReplyFooterTemplate',
+              onChange: (event: ValueEvent) => change('replyFooterTemplate', event.target.value),
+            }), h('small', null, t('replyFooterTemplateHint'), ' ', replyFooterVariables)),
+            select('progressStyle', ['card', 'none']),
             number('progressVisibleLimit', 1, 64, 'progressLimitHint'),
             number('compactTimeoutSeconds', 0, 2147483, 'compactTimeoutHint'),
             toggle('groupReplyAll', 'groupHint'), toggle('injectSender', 'injectSenderHint'),

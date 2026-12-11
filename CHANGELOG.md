@@ -8,6 +8,31 @@ SPDX-License-Identifier: MIT
 
 本文件记录项目的主要变更，格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.7]
+
+### 新增
+
+- **在飞书处理工具权限审批。** 由飞书发起的任务需要审批时，机器人私聊原发起人，可选择「允许本次」或「拒绝」。飞书与 DSH 原会话都可处理，先处理的决定生效。关闭卡片后沿用文字提醒。 [启动通知与会话待答](README.md#启动通知与会话待答)
+- **在飞书评审计划。** 已关注会话的计划评审通过待答通道投递，可批准并执行、附意见继续规划，或关闭评审。也可用 `/pending` 找到计划，或在 DSH 打开原会话处理。 [启动通知与会话待答](README.md#启动通知与会话待答)
+- **给正在运行的任务补充指令。** 发送 `/ps <补充指令>`，使当前绑定会话在本轮后续步骤收到这段文字。本轮结果沿用原有回传方式。 [飞书导航与帮助](README.md#飞书导航与帮助)
+- **在飞书跟进 DSH 当前轮。** 在机器人私聊中发送 `/follow`，可查看绑定会话的近期公开进展，继续收取本轮更新和结果。下一轮可以重新跟进。 [飞书导航与帮助](README.md#飞书导航与帮助)
+- **在飞书重命名会话。** 发送 `/rename <新名称>` 修改当前绑定会话在 DSH 中的名称，机器人回执显示实际保存的标题。 [飞书导航与帮助](README.md#飞书导航与帮助)
+- **自定义启动通知页脚和正式回复签名。** `startupFooterMarkdown` 支持 Markdown 链接。Web 设置中的 `replyFooterTemplate` 支持模型、会话、工作区和耗时等变量，清空可隐藏签名。按原回复重发时沿用原签名。 [启动通知与会话待答](README.md#启动通知与会话待答) · [正式回复签名](README.md#正式回复签名)
+
+### 变更
+
+- **启动通知展示更多运行信息。** 显示桌面 App、DSH 和插件版本，以及可核实的进程编号和入口命令。无法核实的字段显示「未确认」。
+- **按飞书或 Lark 提供表情下拉。** 「已接收表情」「处理中表情」「完成表情」均可从对应平台的清单中选择，或选择「关闭」。配置继续保存表情 Key，保留已有的值（包括 `Done`），并提供飞书官方表情清单入口。 [飞书机器人配置](README.md#飞书机器人配置)
+- **更新帮助卡。** 卡片和文字帮助收录新命令。
+
+### 修复
+
+- **保留正在回传的飞书结果。** 桌面普通指令排队时，本轮仍会把结果发回原飞书聊天。
+
+### 开发与发布
+
+- Web 客户端改用 esbuild 打包为 `dist/client.js`。
+
 ## [0.1.6]
 
 ### 新增
@@ -102,7 +127,7 @@ SPDX-License-Identifier: MIT
 
 - 首次发布可安装的 DSH Host 插件基础结构，提供图标和中英文元数据。
 
-[未发布]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.6...develop
+[0.1.7]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.3...v0.1.4

@@ -5,7 +5,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { hostname } from 'node:os'
-import { captureReplyFooter, formatReplyFooter, latestReplyUsage, normalizeFooterData } from '../../dist/reply-footer.js'
+import { captureReplyFooter, formatReplyFooter, formatTemplatedReplyFooter, latestReplyUsage, normalizeFooterData } from '../../dist/reply-footer.js'
+import { DEFAULT_REPLY_FOOTER_TEMPLATE } from '../../dist/reply-footer-template.js'
 
 const latest = { model: 'actual-model', provider: 'actual-provider', inputTokens: 40 }
 const session = { id: 's' }
@@ -123,4 +124,51 @@ test('missing metadata and service failures degrade to safe snapshots', async ()
   for (const partial of [{ ...latest, model: null }, { ...latest, provider: null }]) {
     assert.equal((await captureReplyFooter({ llm: { resolveModelInfo: () => assert.fail() } }, { latest: partial })).contextWindow, null)
   }
+})
+
+test('renders actual fields in the approved order and leaves substitutions as plain text', () => {
+  const data = normalizeFooterData({
+    model: 'codex/gpt-6.2-sol', inputTokens: 36864, contextWindow: 204800,
+    cwd: '/System/Volumes/Data/data/document/development/repo', hostname: 'host',
+  })
+  const metadata = { sessionId: 'full-session-id', sessionTitle: '{MODEL}\n$文本', completedAt: new Date(2026, 11, 12, 18, 7).getTime(), durationMs: 83315 }
+  assert.equal(formatTemplatedReplyFooter(DEFAULT_REPLY_FOOTER_TEMPLATE, data, metadata),
+    'codex/gpt-6.2-sol · 18%  · 204,800 · 《{MODEL} $文本》  · full-session-id · /development/repo · 12121807 · 1分23秒  · host')
+  const custom = '{WORKSPACENAME} · {INPUTTOKENS} · {DURATION}'
+  assert.equal(formatTemplatedReplyFooter(custom, data, { ...metadata, durationMs: 3600000, workspaceName: '正式名称' }), '正式名称 · 36,864 · 1小时0分0秒')
+  assert.equal(formatTemplatedReplyFooter(custom, data, { ...metadata, durationMs: 0 }), 'repo · 36,864 · 0秒')
+  assert.equal(formatTemplatedReplyFooter(custom, normalizeFooterData({ cwd: '/' }), { ...metadata, durationMs: -5 }), 'X · X · X')
+  assert.equal(formatTemplatedReplyFooter(custom, normalizeFooterData(), { ...metadata, durationMs: undefined }), 'X · X · X')
+})
+
+test('reads the finishing session directory and model window without changing the working directory', async () => {
+  const source = {
+    header: { cwd: '/initial' },
+    requestContext() { return { provider: latest.provider, model: latest.model, contextWindow: 200 } },
+  }
+  let cwd = '/at-end'
+  const services = {
+    agents: { get: () => assert.fail('must not look up another session') },
+    workingDirectory: { get: s => { assert.equal(s, source); return cwd }, ensure: () => assert.fail('must not change cwd') },
+    llm: { resolveModelInfo: () => assert.fail('the matching request context is authoritative') },
+  }
+  const capture = captureReplyFooter(services, { session: source, latest })
+  cwd = '/next-turn'
+  const footer = await capture
+  assert.equal(footer.cwd, '/at-end')
+  assert.equal(footer.contextWindow, 200)
+  assert.equal(footer.contextPercent, 20)
+
+  const fallback = { workingDirectory: { get() { throw Error('Directory lookup unavailable') } }, llm: { resolveModelInfo: () => ({ context: { contextWindow: 100 } }) } }
+  for (const requestContext of [
+    () => ({ provider: 'other-provider', model: latest.model, contextWindow: 200 }),
+    () => ({ provider: latest.provider, model: 'other-model', contextWindow: 200 }),
+    () => ({ provider: latest.provider, model: latest.model, contextWindow: 0 }),
+    () => { throw Error('Request context unavailable') },
+  ]) {
+    const metadata = await captureReplyFooter(fallback, { session: { ...source, requestContext }, latest })
+    assert.equal(metadata.cwd, '/initial')
+    assert.equal(metadata.contextWindow, 100)
+  }
+  assert.equal((await captureReplyFooter({}, { session: source })).cwd, '/initial')
 })

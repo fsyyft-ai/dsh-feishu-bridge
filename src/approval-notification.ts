@@ -72,6 +72,17 @@ function isTransient(error: unknown): boolean {
   return transientCodes.has(status) || (status >= 500 && status < 600) || transientNetworkErrors.has(String(failure?.code))
 }
 
+/** 对幂等的原卡更新重试一次，以恢复短暂的传输失败。 */
+export async function retryApprovalCardUpdate<T>(update: () => Promise<T>): Promise<T> {
+  try {
+    return await update()
+  } catch (error) {
+    if (!isTransient(error)) throw error
+    await delay(250)
+    return update()
+  }
+}
+
 /** Send an eligible approval notice, with one bounded retry for a transient failure. */
 export async function runApprovalNotification({ signal, uuid, isEligible, send, timeoutMs = 8000, retryDelayMs = 250 }: ApprovalNotificationTask): Promise<void> {
   try {

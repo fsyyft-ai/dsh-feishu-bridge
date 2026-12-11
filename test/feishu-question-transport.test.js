@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Client } from '@larksuiteoapi/node-sdk'
 
-import { normalizeAction, sendApprovalNotice, sendQuestionCard, sendQuestionPrivate, sendStartupPrivate, stopSending } from '../dist/feishu.js'
+import { closeApprovalCard, normalizeAction, sendApprovalNotice, sendQuestionCard, sendQuestionPrivate, sendStartupPrivate, stopSending } from '../dist/feishu.js'
 
 const card = { schema: '2.0', body: { elements: [{ tag: 'markdown', element_id: 'status', content: '待答' }] } }
 const receipt = { code: 0, data: { message_id: 'om_question' } }
@@ -130,6 +130,18 @@ test('approval notices retain the generated UUID for legacy calls and skip stopp
   stopSending(client)
   await assert.rejects(sendApprovalNotice(client, 'ou_person', '审批通知'), /连接已停止/)
   assert.equal(requests.length, 2)
+})
+
+test('terminal approval updates keep the original message and may finish after the socket stops', async () => {
+  const requests = []
+  const client = { request: async request => { requests.push(request); return receipt } }
+  stopSending(client)
+  assert.equal(await closeApprovalCard(client, 'om_approval', card), receipt)
+  const [{ signal, ...request }] = requests
+  assert.ok(signal instanceof AbortSignal)
+  assert.deepEqual(request, {
+    method: 'PATCH', url: 'open-apis/im/v1/messages/om_approval', data: { content: JSON.stringify(card) },
+  })
 })
 
 test('normalizes form values separately from button payload, identity, and routing', () => {

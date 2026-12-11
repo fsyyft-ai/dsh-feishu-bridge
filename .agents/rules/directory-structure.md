@@ -40,12 +40,15 @@ dsh-feishu-bridge/
 ├── assets/
 │   └── icon.svg                              # DSH 插件图标，由 Git LFS 管理
 ├── docs/
-│   └── feishu-bot-setup.md                   # 面向用户的机器人创建与权限说明
+│   ├── feishu-bot-setup.md                   # 面向用户的机器人创建与权限说明
+│   └── feishu-send.md                        # 发送消息和附件的使用指南
 ├── locale/
 │   ├── en.json                               # 英文插件元数据
 │   └── zh.json                               # 中文插件元数据
 ├── src/
-│   └── index.ts                              # DSH Host 插件入口
+│   ├── index.ts                              # DSH Host 插件入口
+│   ├── client.ts                             # DSH Web 配置页入口
+│   └── questions/                            # 会话提问和计划评审
 ├── test/
 │   ├── npm-version.test.js                   # 发布版本与标签规则测试
 │   └── package.test.js                       # npm 归档及离线安装测试
@@ -56,6 +59,8 @@ dsh-feishu-bridge/
 ├── package.json                              # npm 清单、DSH bundle 和资源导出
 ├── package-lock.json                         # npm 依赖锁文件
 ├── tsconfig.json                             # TypeScript 编译配置
+├── tsconfig.client.json                      # Web TypeScript 类型检查配置
+├── CHANGELOG.md                              # 版本变更记录
 ├── README.md                                 # 面向插件使用者的安装说明
 └── LICENSE                                   # MIT 许可证
 ```
@@ -68,7 +73,7 @@ dsh-feishu-bridge/
 | `.claude`、`.dsh` | 初始化脚本创建的目录软链接，指向 `.agents/` |
 | `.venv/` | 初始化脚本创建或复用的 Python 虚拟环境 |
 | `node_modules/` | npm 安装的本地依赖 |
-| `dist/` | TypeScript 构建输出的 ESM 文件和类型声明 |
+| `dist/` | Host ESM 文件和类型声明，以及 esbuild 生成的 Web 入口 `client.js` |
 | `*.tgz` | `npm pack` 生成的发布归档 |
 
 上表路径均受 Git 忽略规则约束。软链接映射、按需创建的目录和 Git LFS 约定见[目录规则详情](directory-structure-detail.md)。

@@ -10,33 +10,36 @@ const groups = {
   sessions: {
     title: '工作区与会话',
     entries: [
-      ['/workspaces', '查看工作区', 'workspaces'],
-      ['/use <序号>', '进入工作区'],
-      ['/sessions', '查看会话', 'sessions'],
-      ['/switch <序号>', '切换会话'],
-      ['/new', '新建会话', 'new'],
-      ['/unbind', '解除绑定', 'unbind'],
-      ['/models', '查看可用模型并点选切换', 'model'],
-      ['/model <模型名称或序号>', '直接切换当前会话的模型'],
+      ['/workspaces', '查看工作区。', 'workspaces'],
+      ['/use <序号>', '进入工作区。'],
+      ['/sessions', '查看会话。', 'sessions'],
+      ['/switch <序号>', '切换会话。'],
+      ['/new', '新建会话。', 'new'],
+      ['/rename <新名称>', '给当前绑定的会话改名。'],
+      ['/unbind', '解除绑定。', 'unbind'],
+      ['/models', '查看可用模型并点选切换。', 'model'],
+      ['/model <模型名称或序号>', '直接切换当前会话的模型。'],
     ],
   },
   questions: {
     title: '关注与待答',
     entries: [
-      ['/watch [序号]', '关注会话'],
-      ['/unwatch [序号]', '取关'],
-      ['/watching', '查看关注', 'watching'],
-      ['/pending', '查看待答', 'pending'],
-      ['/back', '从题卡切换的会话返回', 'back'],
+      ['/watch [序号]', '关注会话。'],
+      ['/unwatch [序号]', '取关。'],
+      ['/watching', '查看关注。', 'watching'],
+      ['/pending', '查看待答。', 'pending'],
+      ['/back', '从题卡切换的会话返回。', 'back'],
     ],
   },
   maintenance: {
     title: '维护与恢复',
     entries: [
-      ['/status', '查看当前绑定与队列', 'status'],
-      ['/stop', '停止当前会话的本轮运行', 'stop'],
-      ['/compact', '压缩会话历史', 'compact'],
-      ['/resend [消息ID]', '重发未送达结果'],
+      ['/status', '查看当前绑定与队列。', 'status'],
+      ['/stop', '停止当前会话的本轮运行。', 'stop'],
+      ['/ps <补充指令>', '给当前运行中的任务补充指令。'],
+      ['/follow', '在私聊同步当前轮进展和结果。'],
+      ['/compact', '压缩会话历史。', 'compact'],
+      ['/resend [消息ID]', '重发未送达结果。'],
     ],
   },
 } as const
@@ -76,7 +79,7 @@ export interface HelpContext {
 }
 
 export function helpText() {
-  return ['/help  查看命令', ...Object.values(groups).flatMap(group => [
+  return ['/help  查看命令。', ...Object.values(groups).flatMap(group => [
     '', group.title, ...group.entries.map(([command, description]) => `${command}  ${description}`),
   ]), '', '普通文字、图片和文件会排队，不打断正在跑的回合。', '', welcomeText].join('\n')
 }

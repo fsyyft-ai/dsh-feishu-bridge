@@ -4,6 +4,7 @@
 
 import { hostname } from 'node:os'
 import { displayPath, displayPathText } from './display-path.js'
+import { renderReplyFooterTemplate } from './reply-footer-template.js'
 
 export interface LatestReplyUsage {
   readonly model: string | null
@@ -20,6 +21,10 @@ export interface ReplyFooterData extends LatestReplyUsage {
 }
 
 interface FooterAgent { session?: unknown }
+interface FooterSession {
+  header?: { cwd?: string }
+  requestContext?(): { provider?: string; model?: string; contextWindow?: number } | undefined
+}
 interface FooterServices {
   agents: { get(sessionId?: string): FooterAgent | undefined }
   workingDirectory: {
@@ -84,20 +89,32 @@ export function normalizeFooterData(data: unknown = {}): ReplyFooterData {
   })
 }
 
-export async function captureReplyFooter(ctx: unknown, { sessionId, latest, signal, timeoutMs = 300 }: {
+export async function captureReplyFooter(ctx: unknown, { sessionId, session, latest, signal, timeoutMs = 300 }: {
   sessionId?: string
+  /** 结束事件所属的会话。读取其当前目录，避免后续轮次改变快照。 */
+  session?: unknown
   latest?: LatestReplyUsage
   signal?: AbortSignal
   timeoutMs?: number
 } = {}): Promise<ReplyFooterData> {
   const base: { cwd?: unknown; contextWindow?: unknown } & Partial<LatestReplyUsage> & { hostname: string } = { ...latest, hostname: hostname() }
-  const agents = service(ctx, 'agents')
   let agent: FooterAgent | undefined
-  try { agent = agents?.get(sessionId) } catch { /* The session may already have closed. */ }
+  if (session === undefined) {
+    const agents = service(ctx, 'agents')
+    try { agent = agents?.get(sessionId) } catch { /* The session may already have closed. */ }
+  }
+  const source = (session ?? agent?.session) as FooterSession | undefined
   const directory = service(ctx, 'workingDirectory')
   try {
-    if (agent?.session) base.cwd = directory?.get?.(agent.session)
-  } catch { /* The working directory can still be resolved by ensure below. */ }
+    if (source) base.cwd = directory?.get?.(source)
+  } catch { /* Fall back to the session's original working directory. */ }
+  base.cwd = text(base.cwd) ?? source?.header?.cwd
+  try {
+    const context = source?.requestContext?.()
+    if (context && latest && context.provider === latest.provider && context.model === latest.model) {
+      base.contextWindow = number(context.contextWindow) || undefined
+    }
+  } catch { /* Model information is still available through the provider lookup. */ }
   const control = new AbortController()
   const stopped = Promise.withResolvers<void>()
   const onAbort = () => {
@@ -111,7 +128,7 @@ export async function captureReplyFooter(ctx: unknown, { sessionId, latest, sign
   // Bound the wait even for adapters that ignore AbortSignal.
   const work: Promise<void>[] = []
   const llm = service(ctx, 'llm')
-  if (!control.signal.aborted && latest?.provider && latest.model && llm?.resolveModelInfo) {
+  if (base.contextWindow === undefined && !control.signal.aborted && latest?.provider && latest.model && llm?.resolveModelInfo) {
     const { provider, model } = latest
     const resolveModelInfo = llm.resolveModelInfo
     work.push(Promise.resolve().then(() => resolveModelInfo.call(llm, provider, model, control.signal)).then(info => {
@@ -142,4 +159,41 @@ export function formatReplyFooter(data: unknown, format: 'display' | 'legacy' = 
   const cwd = value.cwd === null ? 'X' : displayPath(value.cwd)
   const footer = [value.model ?? 'X', percent, cwd, value.hostname ?? 'X'].join(' · ')
   return format === 'legacy' ? footer : displayPathText(footer)
+}
+
+const tokenCount = new Intl.NumberFormat('en-US')
+
+function formatDuration(durationMs: number | undefined): string {
+  if (durationMs === undefined || durationMs < 0) return 'X'
+  const seconds = Math.floor(durationMs / 1000)
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor(seconds / 60) % 60
+  return `${hours ? `${hours}小时` : ''}${hours || minutes ? `${minutes}分` : ''}${seconds % 60}秒`
+}
+
+/** 渲染本轮签名，使用签名纯文本、宿主本地时间和现有路径替换规则。 */
+export function formatTemplatedReplyFooter(template: string, data: ReplyFooterData, metadata: {
+  sessionId: string
+  sessionTitle?: string
+  workspaceName?: string
+  completedAt: number
+  durationMs?: number
+}): string {
+  const at = new Date(metadata.completedAt)
+  const time = [at.getMonth() + 1, at.getDate(), at.getHours(), at.getMinutes()]
+    .map(part => String(part).padStart(2, '0')).join('')
+  const directoryName = data.cwd?.split(/[\\/]/).filter(Boolean).at(-1)
+  return displayPathText(renderReplyFooterTemplate(template, {
+    MODEL: data.model ?? 'X',
+    USAGE: data.contextPercent === null ? 'X' : `${data.contextPercent}%`,
+    CONTEXTWINDOW: data.contextWindow === null ? 'X' : tokenCount.format(data.contextWindow),
+    SESSION: text(metadata.sessionTitle) ?? 'X',
+    SESSIONID: metadata.sessionId,
+    WORKSPACE: data.cwd === null ? 'X' : displayPath(data.cwd),
+    TIME: time,
+    DURATION: formatDuration(metadata.durationMs),
+    HOSTNAME: data.hostname ?? 'X',
+    WORKSPACENAME: text(metadata.workspaceName) ?? directoryName ?? 'X',
+    INPUTTOKENS: data.inputTokens === null ? 'X' : tokenCount.format(data.inputTokens),
+  }))
 }
