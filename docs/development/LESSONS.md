@@ -10,11 +10,11 @@ SPDX-License-Identifier: MIT
 
 <!-- BEGIN GENERATED LESSONS -->
 
-<!-- sha256 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945 -->
+<!-- sha256 27d1225efbbeb35613b383ac2b1bce2fcc73d90ccc34bca2cfdd454f3d9e6566 -->
 
 ## 教训摘要
 
-暂无教训。
+- [L000001](lessons/L000001.md) 多参数负例只改变目标条件，并断言错误来源 · 验证缺口 · P3 · 接受 · 进行中 · 开发、测试、评审 · 当接口会校验多个参数或前置条件，且测试要证明某一项非法输入会被拒绝时适用。需要验证多个错误的报告顺序时，另列组合用例，写清预期先报哪个错。
 
 ## 子系统导航
 
@@ -22,7 +22,7 @@ SPDX-License-Identifier: MIT
 
 ### engineering
 
-通用工程 · 暂无专属教训
+通用工程 · [L000001](lessons/L000001.md)
 
 ### bridge-configuration
 
