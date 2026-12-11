@@ -68,4 +68,4 @@ SPDX-License-Identifier: MIT
 | [renames the bound DSH session and stores the canonical title across chat bindings](../../../test/bridge/bridge.test.js#L155) 与 [rejects invalid or unauthorized renames and keeps the title on Host failure](../../../test/bridge/bridge.test.js#L184) | 运行中改名，或发送缺参、未授权及宿主拒绝的改名请求。 | 成功后各处使用宿主返回的名称，失败时旧名称保留。 |
 | [/unbind closes the visible follow card without sending a later result](../../../test/bridge/follow-command.test.js#L699) | 跟进卡已显示时解除绑定，再让原轮次结束。 | 跟进卡结束，原跟进入口未收到后续结果。 |
 
-**真实 DSH／飞书联调（未验证）**。在目标 DSH 版本连接测试私聊，分别开关卡片发送 `/help` 和 `/sessions`，对比实际消息类型与编号。切换工作区和会话，观察列表原位变为确认、确认按钮发出新列表后禁用、后续普通消息进入所选会话。用帮助卡新建和解绑，观察回复位置、帮助上下文及解绑后的普通消息提示。运行中改名后从 DSH 与同会话的另一已绑定聊天确认名称。群聊关注按钮的显示及自动关注还需切换群待答开关实测。
+**真实 DSH／飞书联调（未验证）**。在目标 DSH 版本连接测试私聊，分别开关卡片发送 `/help` 和 `/sessions`，对比实际消息类型与编号。关闭卡片时，原 `/help` 消息应收到含 `/resend` 的文字回复。启用卡片时，原 `/help` 消息应收到可操作的帮助卡。切换工作区和会话，观察列表原位变为确认、确认按钮发出新列表后禁用、后续普通消息进入所选会话。用帮助卡新建和解绑，观察回复位置、帮助上下文及解绑后的普通消息提示。运行中改名后从 DSH 与同会话的另一已绑定聊天确认名称。群聊关注按钮的显示及自动关注还需切换群待答开关实测。
