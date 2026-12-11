@@ -8,11 +8,29 @@ SPDX-License-Identifier: MIT
 
 本文件记录项目的主要变更，格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## 未发布（0.1.9）
+## [0.1.9]
 
 ### 变更
 
-- **移除 DSH 版本上限。** 安装和启用时只检查最低版本 `0.2.2-rc.5`。
+- **移除 DSH 版本上限。** 安装和启用插件时，DSH 最低版本仍为 `0.2.2-rc.5`。 [安装说明](README.md#安装)
+- **明确发送者标识。** 设置页的中英文说明现已注明，开启 `inject_sender` 后，写入模型上下文的是发送者的飞书 Open ID（`open_id`，以 `ou_` 开头）、聊天 ID 和消息 ID。授权仍由插件单独检查。
+
+### 修复
+
+- **修复多表格答复发送和重发失败的问题。** 每张结果卡最多放 4 个 Markdown 表格。长表按完整数据行拆分，后续卡片重复表头，避免末尾换行把表头与数据分开。若飞书明确提示表格数量超限，插件只将被拒收的部分拆成单表卡片，必要时改发纯文本。 [#2](https://github.com/fsyyft-ai/dsh-feishu-bridge/issues/2)
+- **多表格答复可从中断处续发。** 插件保存各分段的发送回执。重启后用 `/resend <请求编号>` 补发时，会跳过已确认送达的分段，正文发完后再发送附件。 [结果重发](docs/development/subsystems/session-result-replay.md)
+- **避免重复补发和旧结果覆盖新进度。** 同一张失败卡补发成功后，再次点击会提示「该结果已补发」。用户仍可用 `/resend` 主动重发正文，已送达的附件不会重复发送。上一轮结果延迟送达或补发时会注明轮次，保留当前轮次的进度和消息表情。
+- **撤销授权时立即停止跟进。** 将用户移出授权名单后，插件停止更新该用户的跟进卡，并清除尚未送达的跟进结果。恢复授权后，用户需重新发送 `/follow`。
+- **切换模型前复核会话绑定。** 通过 `/model` 或模型卡切换模型时，若聊天已切换或重新绑定会话，插件会取消原操作并提示重新选择。
+- **修正新建会话和解绑行为。** 从会话卡新建会话时，若没有可用的工作目录，插件会提示先选择工作区。发送 `/unbind` 解绑时保留原有订阅状态。
+- **避免重复压缩同一会话。** 多个聊天同时对同一会话发送 `/compact` 时，插件只执行一次压缩，其他请求会收到会话忙碌提示。
+- **加强旧版运行数据迁移校验。** 迁移后，插件会在加载状态和连接飞书前核对目标目录与已复制文件的元数据。校验失败时停止启动，并提示检查运行目录和旧数据。
+
+### 开发与发布
+
+- 建立[业务测试矩阵](docs/development/subsystems/README.md#业务测试矩阵)，关联自动化用例与真实飞书联调步骤。新增 `npm run test:scenario`，支持按场景编号运行测试。
+- 统一本地合并与 GitHub PR 的[独立评审](docs/development/independent-review.md)和[基线同步与重新验收](docs/development/baseline-sync.md)流程，新增 `npm run merge:check` 执行只读合并预检。
+- 建立[独立工程复盘](docs/development/retrospectives/README.md)和[经验教训核查](docs/development/LESSONS.md)机制。补强 npm 版本测试，分别核对非法基础版本和非法 Git 引用的报错来源。
 
 ## [0.1.8]
 
@@ -153,6 +171,7 @@ SPDX-License-Identifier: MIT
 
 - 首次发布可安装的 DSH Host 插件基础结构，提供图标和中英文元数据。
 
+[0.1.9]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.5...v0.1.6
