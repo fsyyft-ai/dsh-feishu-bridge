@@ -28,7 +28,7 @@ export function createFailureNotifications(deps: {
   feedback(messageId: string, text: string): Promise<unknown>,
 }) {
   const active = new Map<string, Notice>()
-  const results = new WeakMap<object, Notice>()
+  const results = new WeakMap<object, { notice: Notice, partial?: string }>()
   const retrying = new Set<string>()
   const current = (n: Notice) => active.get(n.input.token) === n && deps.client() === n.client
   const matches = (a: Route, b: Route) => a.chatType === b.chatType && (a.chatType === 'group' ? a.chatId === b.chatId : a.openId === b.openId)
@@ -87,19 +87,21 @@ export function createFailureNotifications(deps: {
     }
   }
 
-  function claim(result: { sessionId: string, turn?: number, chatId: string }) {
+  function claim(result: { sessionId: string, turn?: number, chatId: string }, partial?: string) {
     for (const n of active.values()) {
       if (n.route.sessionId !== result.sessionId || n.turn !== result.turn || n.route.chatId !== result.chatId || n.claimed) continue
       n.claimed = true
-      results.set(result, n)
+      // The card renders its own reason. Keep the complete failure text in the outbox for fallback and replay.
+      results.set(result, { notice: n, partial })
       return
     }
   }
 
-  function reply(result: { messageId: string, requestId: string, footerText?: string }, body: string) {
-    const n = results.get(result)
-    if (!n || !eligible(n) || n.messageId || Buffer.byteLength(JSON.stringify(body)) > 7900) return
-    n.input.result = body
+  function reply(result: { messageId: string, requestId: string, footerText?: string, previousTurnLabel?: boolean }, body: string, previous: string) {
+    const match = results.get(result)
+    if (!match || !eligible(match.notice) || match.notice.messageId || Buffer.byteLength(JSON.stringify(body)) > 7900) return
+    const { notice: n, partial } = match
+    n.input.result = [result.previousTurnLabel && previous, partial].filter(Boolean).join('\n\n')
     n.input.footer = result.footerText
     return send(n, result).then(receipt => [receipt])
   }

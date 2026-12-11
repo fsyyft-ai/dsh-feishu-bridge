@@ -1794,7 +1794,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const summary = structuredClone(owned.progress)
     const emptyResult = follow ? '本轮已结束。' : '本轮结束，等待后续进展。'
     const result: RetainedResult = { taskCompleted: owned.taskCompleted === true, originRequestId: owned.originRequestId, turn: owned.turn, requestId: owned.requestId, messageId: owned.messageId, chatId: owned.chatId, openId: owned.openId, sessionId: owned.sessionId, text: failed ? [owned.text, failureMessage].filter(Boolean).join('\n\n') : owned.text || emptyResult, outputs: owned.outputs, sentAttachments: [], resultSent: false, config: owned.config, failed, ...(follow && { singleTurn: true }), summary, card: cardReference(owned.card) }
-    if (kind === 'error') failures.claim(result)
+    if (kind === 'error') failures.claim(result, owned.text)
     result.displayPathVersion = 1
     const { replyFooterTemplate } = liveConfig()
     result.footerText = ''
@@ -1869,7 +1869,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         const body = record.previousTurnLabel ? `${previous}\n\n${record.text}` : record.text
         const tableProgress = record.tableProgress ?? { sent: [], rejected: [] }
         let rejectedCount = tableProgress.rejected.length
-        const notice = record.config.enableFeishuCard && record.failed ? failures.reply(record, body) : undefined
+        const notice = record.config.enableFeishuCard && record.failed ? failures.reply(record, body, previous) : undefined
         const replies = await (notice ?? (record.config.enableFeishuCard ? replyResult : replyText)(conn.client, record.messageId, body, {
           deliveryKey: record.requestId, isActive: () => !stopped && !record.isMuted?.(),
           footerData: record.footerData, footerText: record.footerText, displayPathVersion: record.displayPathVersion,

@@ -208,6 +208,28 @@ test('[FAILURE-10] 飞书任务合并异常卡与失败回传，其他关注者�
   assert.doesNotMatch(replies[0].request.data.content, /synthetic-private-value/);
 });
 
+for (const partial of ['', '前两步已完成，等待第三步。']) {
+  test(`[FAILURE-10] 合并回传只显示一次 HTTP 503，${partial ? '保留部分答复' : '无答复时不显示内部状态'}`, async t => {
+    const f = await watch(t);
+    f.config.replyFooterTemplate = '测试页脚';
+    await f.receive('origin', '执行测试', dm);
+    emit(f, 'turn/start', { turn: 1 });
+    f.bridge.onClaimed(f.agents[binding.sessionId], { source: { rpcId: f.prompts.at(-1).requestId } }, 1);
+    if (partial) emit(f, 'assistant/message', { turn: 1, message: { channel: 'final', content: [{ type: 'text', text: partial }] } });
+    emit(f, 'turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503 } } });
+    await f.bridge.idle();
+    const replies = f.calls.filter(c => c.kind === 'reply' && c.request.path.message_id === 'origin' && c.request.data.content.includes('HTTP 503'));
+    assert.equal(replies.length, 1);
+    const payload = replies[0].request.data.content;
+    assert.equal(payload.split('上游服务异常（SERVER · HTTP 503）').length - 1, 1);
+    assert.doesNotMatch(payload, /处理未完成：error/);
+    assert.match(payload, /测试页脚/);
+    if (partial) assert.equal(payload.split(partial).length - 1, 1);
+    assert.match((await f.state()).outbox.at(-1).text, /HTTP 503/);
+    assert.equal(created(f).length, 0);
+  });
+}
+
 test('[FAILURE-11] 宿主拒绝重试、缺少模型和原会话关闭均给出反馈', async t => {
   const f = await watch(t);
   await fail(f);
@@ -265,6 +287,30 @@ test('[FAILURE-14] 子会话和宿主元数据故障不打断正常收尾', asyn
   Object.defineProperty(session, 'header', { get() { throw Error('missing metadata'); } });
   await fail(f, 2);
   assert.deepEqual(created(f), []);
+});
+
+test('[FAILURE-10] 上一轮失败回传重发仍保留单份轮次标签和答复', async () => {
+  const cards = [];
+  const client = { im: { message: { reply: async request => {
+    cards.push(request.data.content);
+    if (cards.length === 1) throw Error('offline');
+    return { code: 0, data: { message_id: 'ok' } };
+  } } } };
+  const jobs = [];
+  const hub = createFailureNotifications({
+    client: () => client, routes: sessionId => [{ sessionId, chatType: 'p2p', chatId: 'mine', openId: owner }],
+    metadata: () => ({ title: 'test', workspace: 'sample', model: 'model' }), background: task => jobs.push(task),
+  });
+  hub.observe({}, 'session', 1, 1, 1, error('TIMEOUT'));
+  const result = { sessionId: 'session', chatId: 'mine', turn: 1, messageId: 'msg', requestId: 'req', previousTurnLabel: true };
+  hub.claim(result, '部分答复');
+  await assert.rejects(hub.reply(result, '完整回传', '上一轮'));
+  await hub.reply(result, '完整回传', '上一轮');
+  await Promise.all(jobs);
+  assert.equal(cards.length, 2);
+  for (const card of cards) {
+    for (const word of ['上一轮', '部分答复', 'TIMEOUT']) assert.equal(card.split(word).length - 1, 1);
+  }
 });
 
 test('[FAILURE-15] 保留通知有上限，其他聊天不能认领，超长原回复继续走原分段投递', async () => {

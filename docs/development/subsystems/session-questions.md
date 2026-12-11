@@ -75,7 +75,7 @@ SPDX-License-Identifier: MIT
 | FAILURE-07 | 在可恢复卡点击重试 | 在原会话恢复一次 | [重试按宿主原生续执行协议只提交一次空内容，保留原会话](../../../test/failure-notifications.test.js) | [步骤 2](#异常通知联调) |
 | FAILURE-08 | 打开模型选择 | 选择目标为异常会话 | [异常卡模型入口打开原会话的模型选择卡，不提交提示词](../../../test/failure-notifications.test.js) | [步骤 2](#异常通知联调) |
 | FAILURE-09 | 恢复状态已改变 | 拒绝过期操作 | [仅宿主续执行投影过期时也拒绝旧卡重试](../../../test/failure-notifications.test.js) | [步骤 2](#异常通知联调)，投影故障仅模拟 |
-| FAILURE-10 | 飞书任务原聊天和其他关注者同时接收异常 | 原聊天只回传一次 | [飞书任务合并异常卡与失败回传，其他关注者仍收到独立通知](../../../test/failure-notifications.test.js) | [步骤 3](#异常通知联调) |
+| FAILURE-10 | 飞书任务原聊天和其他关注者同时接收异常 | 原聊天只回传一张异常结果卡，错误原因只出现一次，保留部分答复和页脚 | [飞书任务合并异常卡与失败回传、合并回传只显示一次 HTTP 503](../../../test/failure-notifications.test.js) | [步骤 3](#异常通知联调) |
 | FAILURE-11 | 宿主操作失败 | 原聊天收到处理提示 | [宿主拒绝重试、缺少模型和原会话关闭均给出反馈](../../../test/failure-notifications.test.js) | [步骤 2](#异常通知联调)，宿主拒绝仅模拟 |
 | FAILURE-12 | 撤权或发送失败 | 操作被阻止，下一轮仍可送达 | [点击后撤权阻止重试，通知投递失败不妨碍后续轮次](../../../test/failure-notifications.test.js) | 不适用，精确时序由模拟控制 |
 | FAILURE-13 | 晚到回执与旧卡并发 | 不重复执行 | [飞书回执迟到时仍关闭旧卡，更新失败也不能再次操作](../../../test/failure-notifications.test.js) | 不适用，需控制回执时序 |
