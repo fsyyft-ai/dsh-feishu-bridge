@@ -5,7 +5,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import files, { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -27,7 +28,7 @@ const catalog = { groups: [
   { id: 'secondary', name: 'Secondary Provider', models: [{ id: 'seventh', name: 'Seventh Model' }] },
 ] };
 
-async function setup(t, { bound = true, cards = true, models = catalog, initial = currentModel, savedTitle, listedSessions = true } = {}) {
+async function setup(t, { bound = true, cards = true, models = catalog, initial = currentModel, savedTitle, listedSessions = true, openId = 'owner', start = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-bridge-model-'));
   const statePath = join(dir, 'state.json');
   const replies = [];
@@ -35,6 +36,7 @@ async function setup(t, { bound = true, cards = true, models = catalog, initial 
   const selections = [];
   const validations = [];
   const providerLookups = [];
+  const privateCards = [];
   const profileSelections = [];
   const prompts = [];
   const hooks = {};
@@ -82,6 +84,11 @@ async function setup(t, { bound = true, cards = true, models = catalog, initial 
     get: name => services[name],
   };
   const connection = { stop: async () => {}, client: { im: { message: {
+    create: async request => {
+      const messageId = `private-${privateCards.length + 1}`;
+      privateCards.push({ messageId, content: JSON.parse(request.data.content) });
+      return { code: 0, data: { message_id: messageId } };
+    },
     reply: async request => {
       const override = await hooks.reply?.(request);
       if (override) return override;
@@ -100,7 +107,7 @@ async function setup(t, { bound = true, cards = true, models = catalog, initial 
       'other-chat': { workspaceId: 'workspace', sessionId },
     } : {},
   }));
-  const config = { enableFeishuCard: cards, allowOpenIds: 'owner, other' };
+  const config = { enableFeishuCard: cards, allowOpenIds: `${openId}, other` };
   const bridge = createBridge(host, config, { statePath, connection });
   t.after(async () => {
     await bridge.stop();
@@ -109,14 +116,16 @@ async function setup(t, { bound = true, cards = true, models = catalog, initial 
     assert.deepEqual(profileSelections, [], 'model commands never change the profile default');
     assert.deepEqual(prompts, [], 'model commands never become session prompts');
   });
-  await bridge.start();
+  if (start) await bridge.start();
   return {
-    agent, bridge, config, hooks, host, services, patches, replies, selections, validations, providerLookups,
+    agent, bridge, config, hooks, host, services, patches, replies, selections, validations, providerLookups, privateCards,
+    statePath,
+    readState: async () => JSON.parse(await readFile(statePath, 'utf8')),
     receive: (messageId, text = '/models', chatId = 'chat') => bridge.receive({
-      messageId, chatId, chatType: 'p2p', openId: 'owner', senderType: 'user', messageType: 'text', content: { text },
+      messageId, chatId, chatType: 'p2p', openId, senderType: 'user', messageType: 'text', content: { text },
     }),
     click: (messageId, value, overrides = {}) => {
-      const event = { messageId, chatId: 'chat', openId: 'owner', value };
+      const event = { messageId, chatId: 'chat', openId, value };
       if (value?.action === 'model-select') {
         const { id, ...callbackValue } = value;
         event.value = callbackValue;
@@ -875,3 +884,340 @@ test('host validation failure leaves the model unchanged and gives a safe explan
   assert.deepEqual(f.selections, []);
   assert.deepEqual(f.patches, []);
 });
+
+test('[MODEL-02] a truncated option still selects the complete provider and model IDs', async t => {
+  const longModel = 'model-with-long-id-'.repeat(8);
+  const f = await setup(t, { models: { groups: [{ ...catalog.groups[0], models: [
+    catalog.groups[0].models[0], { id: longModel, name: longModel },
+  ] }] } });
+  const { messageId, content } = await openModel(f);
+  const choice = buttons(content).find(button => button.value?.id === '1');
+  assert.match(choice.text.content, /…$/u);
+  assert.ok(choice.text.content.length <= 100);
+  assert.equal((await f.click(messageId, choice.value)).toast.type, 'info');
+  await f.bridge.idle();
+  const expected = { provider: 'primary', model: longModel };
+  assert.deepEqual(f.validations, [expected]);
+  assert.deepEqual(f.selections, [expected]);
+  assert.equal(f.patches[0].messageId, messageId);
+});
+
+test('[MODEL-03] both entries prefer the modern catalog and only use legacy when it is absent', async t => {
+  const f = await setup(t);
+  const reads = [];
+  let broken = false;
+  f.services.modelController = { async catalog() {
+    reads.push('modern');
+    if (broken) throw new Error('catalog internals');
+    return catalog;
+  } };
+  f.hooks.catalog = () => { reads.push('legacy'); return catalog; };
+  await openModel(f, 'modern-picker');
+  assert.match(await textModel(f, 'modern-name', '/model Second Model'), /已切换到/);
+  broken = true;
+  assert.equal(await textModel(f, 'broken-modern-picker', '/models'), '无法打开模型选择卡，请重试。');
+  assert.equal(await textModel(f, 'broken-modern-name', '/model First Model'), '无法读取可用模型，请重试。');
+  assert.deepEqual(reads, Array(4).fill('modern'));
+  assert.deepEqual(f.selections, [secondModel]);
+
+  delete f.services.modelController;
+  await openModel(f, 'legacy-picker');
+  assert.match(await textModel(f, 'legacy-name', '/model First Model'), /已切换到/);
+  assert.deepEqual(reads.slice(4), ['legacy', 'legacy']);
+  assert.deepEqual(f.selections, [secondModel, currentModel]);
+});
+
+test('[MODEL-04] selection acknowledges before host validation and updates only the bound Agent', { timeout: 5_000 }, async t => {
+  const f = await setup(t);
+  const otherInitial = { provider: 'secondary', model: 'seventh' };
+  let otherCurrent = otherInitial;
+  const otherSelect = t.mock.fn(selection => { otherCurrent = selection; });
+  const otherAgent = { model: { current: () => otherCurrent, select: otherSelect } };
+  const getAgent = f.services.agents.get;
+  f.services.agents.get = id => id === 'unrelated-session' ? otherAgent : getAgent(id);
+  const { messageId, content } = await openModel(f);
+  const [, select, alternate] = actions(content, 'model-select');
+  const validating = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.hooks.validate = () => { validating.resolve(); return release.promise; };
+  try {
+    assert.equal((await f.click(messageId, select)).toast.type, 'info');
+    assert.deepEqual(f.providerLookups, []);
+    assert.deepEqual(f.validations, []);
+    assert.deepEqual(f.selections, []);
+    assert.deepEqual(f.patches, []);
+    await validating.promise;
+    assert.deepEqual(f.validations, [secondModel]);
+    assert.deepEqual(f.selections, []);
+    assert.deepEqual(f.patches, []);
+    const duplicate = f.click(messageId, select);
+    const different = f.click(messageId, alternate);
+    release.resolve();
+    assert.equal((await duplicate).toast.type, 'info');
+    assert.match((await different).toast.content, /模型已选择/);
+    await f.bridge.idle();
+  } finally {
+    release.resolve();
+  }
+  assert.deepEqual(f.validations, [secondModel]);
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.deepEqual(f.agent.model.current(), secondModel);
+  assert.deepEqual(otherAgent.model.current(), otherInitial);
+  assert.equal(otherSelect.mock.callCount(), 0);
+  assert.ok(f.patches.length > 0);
+  for (const patch of f.patches) {
+    assert.equal(patch.messageId, messageId);
+    assert.equal(patch.content.header.title.content, '已切换模型');
+    assert.equal(cardElements(patch.content.body).some(element => element.tag === 'select_static'), false);
+  }
+});
+
+test('[MODEL-05] text normalizes complete labels and prefers a qualified ID over a colliding name', async t => {
+  const f = await setup(t, { cards: false, models: { groups: [catalog.groups[0], {
+    ...catalog.groups[1], models: [{ id: 'seventh', name: 'primary/second' }],
+  }] } });
+  for (const [id, query, expected] of [
+    ['normalized-name', 'sEcOnD   MoDeL', secondModel],
+    ['normalized-title', 'PRIMARY   PROVIDER  /  FIRST MODEL', currentModel],
+    ['qualified', 'PRIMARY/SECOND', secondModel],
+    ['bare-model-id', 'FIRST', currentModel],
+  ]) {
+    assert.match(await textModel(f, id, `/model ${query}`), /^已切换到/);
+    assert.deepEqual(f.agent.model.current(), expected);
+  }
+  assert.match(await textModel(f, 'partial-title', '/model Primary Provider / Second'), /没有找到这个模型/);
+  assert.deepEqual(f.selections, [secondModel, currentModel, secondModel, currentModel]);
+});
+
+test('[MODEL-08] the actual picker token can be used just before expiry but is rejected at ten minutes', async t => {
+  const start = 1_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const f = await setup(t);
+  const { messageId, content } = await openModel(f);
+  const [, select] = actions(content, 'model-select');
+  t.mock.timers.setTime(start + 599_999);
+  assert.equal((await f.click(messageId, select)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.equal(f.patches.length, 1);
+
+  t.mock.timers.setTime(start + 600_000);
+  assert.match((await f.click(messageId, select)).toast.content, /菜单已过期/);
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.equal(f.patches.length, 1);
+});
+
+test('[MODEL-11] a turn starting during pending validation leaves the card available for an idle retry', { timeout: 5_000 }, async t => {
+  const f = await setup(t);
+  const picker = await openModel(f);
+  const [, select] = actions(picker.content, 'model-select');
+  const validating = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.hooks.validate = () => { validating.resolve(); return release.promise; };
+  try {
+    assert.equal((await f.click(picker.messageId, select)).toast.type, 'info');
+    await validating.promise;
+    f.agent.status = 'running';
+    release.resolve();
+    await f.bridge.idle();
+  } finally {
+    release.resolve();
+  }
+  assert.deepEqual(f.texts(picker.messageId), ['会话正在运行，请等本轮结束后再切换模型。']);
+  assert.deepEqual(f.selections, []);
+  assert.deepEqual(f.patches, []);
+  f.agent.status = 'idle';
+  assert.equal((await f.click(picker.messageId, select)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.deepEqual(f.selections, [secondModel]);
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [picker.messageId]);
+});
+
+test('[MODEL-12] text and picker selections on the same Agent share the Host admission order across chats', { timeout: 5_000 }, async t => {
+  const f = await setup(t);
+  const requests = [];
+  const cardQueued = Promise.withResolvers();
+  const bothQueued = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  // Stand in for image admission already holding the Host lock for this Agent.
+  let queue = release.promise;
+  f.host.sessionController.agents = {
+    serializeImageAdmission(agent, select) {
+      requests.push(agent);
+      cardQueued.resolve();
+      if (requests.length === 2) bothQueued.resolve();
+      queue = queue.then(select);
+      return queue;
+    },
+  };
+  const picker = await openModel(f);
+  const [, select] = actions(picker.content, 'model-select');
+  try {
+    assert.equal((await f.click(picker.messageId, select)).toast.type, 'info');
+    // The card ACK precedes entry to the Host lock. Wait for that entry before queuing text.
+    await cardQueued.promise;
+    assert.deepEqual(requests, [f.agent]);
+    const text = f.receive('other-chat-selection', '/model Third Model', 'other-chat');
+    await bothQueued.promise;
+    assert.deepEqual(requests, [f.agent, f.agent]);
+    assert.deepEqual(f.validations, []);
+    assert.deepEqual(f.selections, []);
+    release.resolve();
+    await text;
+    await f.bridge.idle();
+  } finally {
+    release.resolve();
+  }
+  const thirdModel = { provider: 'primary', model: 'third' };
+  assert.deepEqual(f.validations, [secondModel, thirdModel]);
+  assert.deepEqual(f.selections, [secondModel, thirdModel]);
+  assert.match(f.texts('other-chat-selection')[0], /已切换到.*Third Model/);
+});
+
+for (const entry of ['text', 'card']) {
+  test(`[MODEL-15] a pending question switch waits behind ${entry} model validation in the same chat`, { timeout: 5_000 }, async t => {
+    const f = await setup(t, { openId: 'ou_owner' });
+    const questionSessionId = 'question-session';
+    const questionModel = { provider: 'secondary', model: 'seventh' };
+    const questionSelect = t.mock.fn();
+    const questionAgent = {
+      status: 'idle', session: { id: questionSessionId, cwd: '/workspace', header: { title: 'Question Session' } },
+      model: { current: () => questionModel, select: questionSelect },
+    };
+    const operations = [];
+    const selectModel = f.agent.model.select;
+    t.mock.method(f.agent.model, 'select', selection => {
+      operations.push('write original model');
+      selectModel(selection);
+    });
+    const getAgent = f.services.agents.get;
+    f.services.agents.get = id => {
+      if (id !== questionSessionId) return getAgent(id);
+      operations.push('resolve question session for binding');
+      return questionAgent;
+    };
+    f.host.sessionController.list = async () => ({ items: [
+      { sessionId, title: 'Bound Session', cwd: '/workspace' },
+      { sessionId: questionSessionId, title: 'Question Session', cwd: '/workspace' },
+    ] });
+    const desktop = Promise.withResolvers();
+    await f.receive('list-to-watch', '/list');
+    await f.receive('watch-question-session', '/watch 2');
+    const waiting = f.bridge.onQuestion({ agent: questionAgent, wait: { callId: 'question-call' }, questions: [
+      { id: 'q', question: 'Continue?', options: [{ label: 'Yes' }] },
+    ] }, () => desktop.promise);
+    const validating = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    try {
+      await f.bridge.idle();
+      const [pendingCard] = f.privateCards;
+      assert.ok(pendingCard);
+      const [switchQuestion] = actions(pendingCard.content, 'question-switch');
+      assert.ok(switchQuestion);
+      const picker = entry === 'card' ? await openModel(f) : undefined;
+      operations.length = 0;
+      f.hooks.validate = () => { validating.resolve(); return release.promise; };
+      const selection = picker
+        ? f.click(picker.messageId, actions(picker.content, 'model-select')[1])
+        : f.receive('select-by-text', '/model Second Model');
+      await validating.promise;
+      let switched = false;
+      const switching = f.click(pendingCard.messageId, switchQuestion).then(result => { switched = true; return result; });
+      await new Promise(setImmediate);
+      assert.equal(switched, false);
+      assert.deepEqual(operations, [], 'the new binding has not begun');
+      assert.equal((await f.readState()).chats.chat.sessionId, sessionId);
+      assert.deepEqual(f.selections, []);
+
+      release.resolve();
+      await selection;
+      assert.equal((await switching).toast.type, 'success');
+      assert.deepEqual(operations, ['write original model', 'resolve question session for binding']);
+      assert.equal((await f.readState()).chats.chat.sessionId, questionSessionId);
+      assert.deepEqual(f.agent.model.current(), secondModel);
+      assert.deepEqual(questionAgent.model.current(), questionModel);
+      assert.equal(questionSelect.mock.callCount(), 0);
+    } finally {
+      release.resolve();
+      desktop.resolve({ answers: [{ id: 'q', selected: ['Yes'] }] });
+      await waiting;
+    }
+  });
+}
+
+test('[MODEL-01] help and command open the same choices under their respective messages', async t => {
+  const f = await setup(t);
+  const direct = await openModel(f, 'model-direct');
+  await f.receive('help-entry', '/help');
+  const [help] = f.cards('help-entry');
+  const open = actions(help.content, 'help-open').find(value => value.id === 'model');
+  assert.ok(open);
+  assert.notEqual((await f.click(help.messageId, open)).toast.type, 'error');
+  await f.bridge.idle();
+  const [original, fromHelp] = f.cards('help-entry');
+  assert.equal(original, help);
+  assert.notEqual(direct.messageId, fromHelp.messageId);
+  const picker = card => cardElements(card.body).find(element => element.tag === 'select_static');
+  const expected = picker(direct.content);
+  const actual = picker(fromHelp.content);
+  assert.deepEqual(actual.options, expected.options);
+  assert.equal(actual.initial_option, expected.initial_option);
+  assert.deepEqual(f.cards(help.messageId), []);
+  const tab = actions(help.content, 'help-tab').find(value => value.id === 'maintenance');
+  assert.equal((await f.click(help.messageId, tab)).toast.type, 'info');
+  await f.bridge.idle();
+  assert.deepEqual(f.patches.map(patch => patch.messageId), [help.messageId]);
+});
+
+for (const entry of ['text', 'card']) {
+  test(`[MODEL-15] ${entry} selection is rejected when a pending state restore replaces its binding`, { timeout: 5_000 }, async t => {
+    const f = await setup(t, { start: false });
+    const read = files.readFile;
+    const reading = Promise.withResolvers();
+    const restoreState = Promise.withResolvers();
+    const validating = Promise.withResolvers();
+    const releaseValidation = Promise.withResolvers();
+    const replacement = JSON.stringify({ chats: {
+      chat: { workspaceId: 'workspace', sessionId: entry === 'text' ? 'new-binding' : sessionId },
+    } });
+    let stateReads = 0;
+    const mockRead = t.mock.method(files, 'readFile', (path, ...args) => {
+      if (path === f.statePath && ++stateReads === 1) {
+        reading.resolve();
+        return restoreState.promise;
+      }
+      return read(path, ...args);
+    });
+    syncBuiltinESMExports();
+    const slowStart = f.bridge.start();
+    try {
+      await reading.promise;
+      await f.bridge.start();
+      const picker = entry === 'card' ? await openModel(f) : undefined;
+      f.hooks.validate = () => { validating.resolve(); return releaseValidation.promise; };
+      const request = picker
+        ? f.click(picker.messageId, actions(picker.content, 'model-select')[1])
+        : f.receive('stale-selection', '/model Second Model');
+      await validating.promise;
+      restoreState.resolve(replacement);
+      await slowStart;
+      releaseValidation.resolve();
+      await request;
+      await f.bridge.idle();
+
+      const messageId = picker?.messageId ?? 'stale-selection';
+      const command = picker ? '/models' : '/model';
+      assert.deepEqual(f.texts(messageId), [`当前绑定的会话已变更，请重新发送 ${command}。`]);
+      assert.deepEqual(f.validations, [secondModel]);
+      assert.deepEqual(f.selections, []);
+      assert.deepEqual(f.agent.model.current(), currentModel);
+      assert.deepEqual(f.patches, []);
+    } finally {
+      restoreState.resolve(replacement);
+      releaseValidation.resolve();
+      mockRead.mock.restore();
+      syncBuiltinESMExports();
+      await slowStart;
+    }
+  });
+}

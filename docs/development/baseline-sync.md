@@ -6,7 +6,9 @@ SPDX-License-Identifier: MIT
 
 # 基线同步与重新验收指南
 
-发起正式评审前，先核实并按需同步最新目标基线，再验证任务提交，最后交给独立评审者。本指南中的同步发生在任务分支。向目标分支合入属于最终放行环节。
+发起正式评审前，先核实并按需同步最新目标基线，再验证任务提交，最后交给独立评审者。本指南中的同步发生在任务分支。向目标分支合入任务成果属于最终放行环节，只在最终放行时执行。
+
+**统一触发范围。** 只要准备把一个任务分支合入目标分支，无论目标是本地分支、远端跟踪分支，还是通过 PR 合入，都使用本指南同一套基线同步、验证、独立评审、最终预检和授权后合并规则。本地入口读取显式指定的 `refs/heads/...` 和本地验收记录；PR 入口读取对应的 `refs/remotes/...` 远端跟踪引用和评审记录，两者共用同一判定，不因没有 PR 或使用本地分支而跳过任何验收。只有把最新目标 `T` 同步进任务分支时，才属于基线同步，不触发最终合入；把任务成果合入目标分支只在最终放行环节发生。
 
 ## 核实目标与固定版本
 
@@ -26,6 +28,23 @@ SPDX-License-Identifier: MIT
 ```
 
 仅在命令成功且打印 `T` 时记录该值。若抓取后远端目标再次移动，重新抓取并比对。无法取得或确认最新目标时暂停同步和验收，记录原因。
+
+**PR 引用准备只适用于远程交付。** 上面的单次抓取只用于确认目标。每次预检前，核对 PR 当前的目标仓库、分支、源仓库和头分支，以及两端完整 SHA。下面以目标 `origin/feature/dev`、源 `origin/task/stop` 为例，将 `T`、`H` 设为刚核实的提交。跨仓库 PR 要把 `source_remote` 换成已核实的 fork 远端名，并在记录和命令中同步改用该远端的跟踪引用。抓取会更新本地跟踪引用，属于预检前的准备工作。
+
+```sh
+(
+  set -eu
+  source_remote=origin
+  git fetch --no-tags --refmap= origin refs/heads/feature/dev:refs/remotes/origin/feature/dev
+  git fetch --no-tags --refmap= "$source_remote" "refs/heads/task/stop:refs/remotes/$source_remote/task/stop"
+  target=$(git show-ref --verify --hash refs/remotes/origin/feature/dev)
+  task=$(git show-ref --verify --hash "refs/remotes/$source_remote/task/stop")
+  test "$target" = "${T:?请填目标提交}"
+  test "$task" = "${H:?请填头提交}"
+)
+```
+
+任一步失败或 PR 已变化就停止，重新确认版本并按需复验。`--pr` 只读取本机跟踪引用，无法确认线上 PR 是否存在、归属或是否仍为最新版本。
 
 ## 判断提交是否已包含
 
@@ -66,61 +85,147 @@ fi
 
 1. **核对补丁。** 使用 `git diff "$T" "$H"` 审阅实际差异。按原单和共用路径在[业务测试矩阵](subsystems/README.md#业务测试矩阵)里选出变更与需保持的相邻场景，包含基线更新和冲突处理可能影响的行为。
 2. **验证当前版本。** 用[场景测试命令](README.md#按场景运行自动化测试)和[仓库检查命令](README.md#本仓库的检查命令)重跑适用检查。按[真实飞书联调规则](README.md#真实飞书联调)验证受影响的路径，在[联调共用指南](feishu-integration-testing.md#确认被测构建)规定的环境中核实实际加载构建与当前 `H` 对应，记录必需场景的两端证据和缺口。
-3. **独立复审。** 交给未参与实现的 Agent 按[独立评审指南](independent-review.md)复审，复用[评审结论模板](independent-review.md#评审结论模板)填写版本、场景、结果和结论。旧记录保留作为历史证据，当前结论以当前 `T/H` 为准。
+3. **独立复审。** 交给未参与实现的 Agent 按[独立评审指南](independent-review.md)复审，复用[评审结论模板](independent-review.md#评审结论模板)填写版本、场景、结果和结论。没有远端 CI 记录时，在本地执行仓库规定的等效检查。已有证据仅在版本、构建和验证范围匹配且可复核时复用。未运行的必需项记为阻塞，列明场景或检查名称。
 4. **交给最终放行环节。** 提供原单或 PR、目标分支与开工基线、完整 `T/H`、被测构建、场景编号、验证结果与证据、独立评审结论及任何缺口。按[最终合并预检](#最终合并预检)核对目标和任务的提交。如果任一版本已变化，从核实基线重新进入流程，更新对应证据和评审结论。
 
-## 最终合并预检
+## 本地验收记录与证据入口
 
-从仓库根目录运行以下命令。两个命令参数使用实际的完整分支引用。预检独立读取本地分支或本地远端跟踪引用、提交对象和祖先关系。用于远程 PR 时，先按[核实目标与固定版本](#核实目标与固定版本)从 PR 的目标仓库和源仓库确认最新目标与头提交，并准备能对应这两笔提交的最新本地引用。任一引用无法核实时暂停。此命令只读本地数据，运行后仍需在执行合并的一侧防止引用变化。
+本地验收记录保存在仓库公共 Git 目录的 `acceptance/` 下，不放在任务提交 `H` 的工作树中，也不写入任何分支。多个 worktree 共用这个目录，记录可跨会话复查；写入评审结果不会改变已审提交 `H`、目标引用或任务引用。它是本地文件，不会随 clone 或 push 传播；需要异地复用时另行复制并说明来源，旧版本记录保留。先在仓库根目录定位并创建目录：
 
 ```sh
-npm run merge:check -- /path/to/acceptance.json refs/heads/integration refs/heads/task-stop
+record_dir="$(git rev-parse --path-format=absolute --git-common-dir)/acceptance"
+mkdir -p "$record_dir"
+printf '%s\n' "$record_dir"
 ```
 
-从原工作单和[评审结论模板](independent-review.md#评审结论模板)摘录如下 JSON。示例中的 SHA 和证据位置要替换为实际值。`original` 填工作单原文，可附原出处。两个引用填写已核对的本地引用。`requiredEvidence` 列出原单和复审确认的全部必需证据编号，用业务场景编号或检查名称，例如 `全量测试`。纯文档工作可填写适用检查，例如 `文档链接`。同一编号需要多种证据时，可分别列出，如 `STOP-02/自动化` 和 `STOP-02/真实联调`。证据逐项附结果、版本、构建和位置。纯文档验收的构建标识可记为「纯文档检查」并在评审记录中说明。
+**生成。** 独立评审者按[评审结论模板](independent-review.md#评审结论模板)给出结论后，交接人从原始工作单、最新确认意见、独立评审记录和本次执行证据整理一个 JSON 文件，用文本编辑器保存为 `$record_dir/<可辨认名称>.json`。名称可使用工作单号、场景编号和 `H` 短 SHA，例如 `4-7-STOP-02-<H12>.json`。不得为了放入记录而修改或重新提交 `H`；版本变化时新建记录，旧记录保留。记录至少包含：
+
+- `workOrder.original`：原始工作单原文或可核对出处，并记录最新确认意见（可放在本字段或独立评审记录中）。
+- `workOrder.targetRef`、`workOrder.taskRef`：本次实际核对的完整引用。本地模式用 `refs/heads/...`，PR 模式用 `refs/remotes/...`；同一内容要在两种模式复核时，分别填写与模式一致的引用。
+- `review.T`、`review.H` 为目标提交和任务提交的完整 SHA（SHA-1 为 40 位，SHA-256 为 64 位）。`review.build` 为被测构建标识，`review.reference` 指向独立评审核实记录。
+- `review.conclusion`：独立评审结论，只有 `通过` 才能作为放行证据。
+- `workOrder.requiredEvidence`：原单、业务测试矩阵和独立评审确认的全部必需证据编号。场景证据统一写成 `<场景编号>/自动化`、`<场景编号>/真实联调`；需要两类时分别列出。矩阵标明只能真实联调的场景，必须列出真实联调证据，不能用模拟、单测或构建代替；确实不适用时才在独立评审中写明理由且不列该项。非场景检查可使用检查名称，如 `全量测试`、`文档链接`。
+- `evidence`：与必需编号对应（允许多条同类证据，但编号不可重复）的行，包含 `id`、`T`、`H`、`build`、`result`、`reference`。`result` 只写本次实际结果；缺失或未执行的不能写 `通过`，缺少必需证据会被预检阻塞。纯文档验收的构建可写 `纯文档检查` 并在独立评审说明。
+
+示例（所有 SHA 与位置均为占位符）：
 
 ```json
 {
   "workOrder": {
-    "original": "工作单原文（可附原出处）",
-    "targetRef": "refs/heads/integration",
-    "taskRef": "refs/heads/task-stop",
-    "requiredEvidence": ["STOP-02"]
+    "original": "工作单 4.7 原文或出处；最新确认意见……",
+    "targetRef": "refs/heads/feature/dev",
+    "taskRef": "refs/heads/task/stop",
+    "requiredEvidence": ["STOP-02/自动化", "STOP-02/真实联调"]
   },
   "review": {
     "T": "1111111111111111111111111111111111111111",
     "H": "2222222222222222222222222222222222222222",
     "build": "review-build-01",
     "conclusion": "通过",
-    "reference": "4.4 独立评审记录的位置"
+    "reference": "<record_dir>/4-7-STOP-02-review.md"
   },
   "evidence": [
     {
-      "id": "STOP-02",
+      "id": "STOP-02/自动化",
       "T": "1111111111111111111111111111111111111111",
       "H": "2222222222222222222222222222222222222222",
       "build": "review-build-01",
       "result": "通过",
-      "reference": "本次验收的命令输出或两端证据位置"
+      "reference": "本次定向与全量测试输出位置"
+    },
+    {
+      "id": "STOP-02/真实联调",
+      "T": "1111111111111111111111111111111111111111",
+      "H": "2222222222222222222222222222222222222222",
+      "build": "review-build-01",
+      "result": "通过",
+      "reference": "本次真实飞书与 DSH 两端证据位置"
     }
   ]
 }
 ```
 
+**读取。** 预检显式接收记录路径和两个引用，不读取 PR 编号或 GitHub 登录信息，也不联网：
+
+```sh
+record_dir="$(git rev-parse --path-format=absolute --git-common-dir)/acceptance"
+local_record="$record_dir/4-7-STOP-02-local.json"
+pr_record="$record_dir/4-7-STOP-02-pr.json"
+npm run merge:check -- --local "$local_record" refs/heads/feature/dev refs/heads/task/stop
+npm run merge:check -- --pr "$pr_record" refs/remotes/origin/feature/dev refs/remotes/origin/task/stop
+```
+
+两条命令按交付方式任选其一。本地模式只接受 `refs/heads/...`，省略模式沿用本地模式。PR 模式只接受 `refs/remotes/...`。记录里的 `workOrder.targetRef`、`taskRef` 必须与命令引用完全一致。相同 `T/H`、构建、证据和独立评审结论得到相同退出码。必需证据清单是否列全由独立评审者确认。
+
+## 最终合并预检
+
+从仓库根目录运行以下命令，显式指定模式和实际的完整引用。预检独立读取本地分支或已准备好的远端跟踪引用、提交对象和祖先关系。用于远程 PR 时，先按[核实目标与固定版本](#核实目标与固定版本)从 PR 的目标仓库和源仓库确认最新目标与头提交，并在预检前准备能对应这两笔提交的 `refs/remotes/...` 引用；任一引用无法核实时暂停。预检本身只读，不联网、不抓取、不切换分支、不提交、不清理、不合并；运行后仍需在执行合并的一侧防止引用变化。
+
+```sh
+npm run merge:check -- --local /path/to/local-acceptance.json refs/heads/feature/dev refs/heads/task/stop
+npm run merge:check -- --pr /path/to/pr-acceptance.json refs/remotes/origin/feature/dev refs/remotes/origin/task/stop
+```
+
+记录结构、证据编号约定、生成方法、保存位置和读取方式见[本地验收记录与证据入口](#本地验收记录与证据入口)。预检核对 `workOrder` 的两个引用、`review.T/H` 与当前提交对象、独立评审结论，以及 `requiredEvidence` 和实际 `evidence` 的版本、构建、结果、引用；它不会自动推断未声明为必需的证据。
+
 | 退出码 | 结论与处理 |
 | --- | --- |
 | `0` | **可以申请合并**。提交、评审和证据记录匹配。取得明确授权后，方可进入实际合并。 |
 | `1` | **阻塞**。按报告补齐评审或必需证据。目标变化或 `H` 未包含 `T` 时，回到[基线同步和重新验收](#核实目标与固定版本)。任务引用变化时，对新提交重新验证和独立评审。 |
-| `2` | **已合入**。目标已包含已审 `H`，结束本次合并流程。任务引用上后续新增的提交须另行验收。 |
+| `2` | **已合入**。目标已包含当前任务引用的提交，结束本次合并流程。仅包含旧 `H` 且任务已前进时返回 `1`，须重新验证和独立评审。 |
 
-独立评审者确认工作单归属、必需清单是否完整、证据是否充分，以及证据所述构建是否确由 `H` 生成。预检只检查输入声明、版本对应和 Git 事实。CI 通过只是验证记录的一部分。预检测试可用 `node --test test/merge-check.test.js` 复跑。
+独立评审者确认工作单归属、必需清单是否完整、证据是否充分，以及证据所述构建是否确由 `H` 生成。预检只检查输入声明、版本对应和 Git 事实；CI 通过只是验证记录的一部分。`node --test test/merge-check.test.js` 覆盖本地与 PR 同组数据、模式边界、隔离仓库演练、重复合入和预检后目标变化。
 
 ## 获授权后的合并
 
-**本地目标。** 对明确要求生成合并提交的任务，用固定 `H` 和 `T`，并保持父顺序为 `T`、`H`。已确认 `T` 是 `H` 的祖先时，可在有权更新的本地裸仓库中以 `git commit-tree "${H}^{tree}" -p "$T" -p "$H" -m "$merge_message"` 准备候选提交 `M`。若任务引用和目标引用均在该仓库，用同一笔 `git update-ref --stdin` 事务提交 `verify <任务引用> <H>` 与 `update <目标引用> <M> <T>`。Git 在更新时持锁并校验旧值，任一不符则整笔事务失败，回到预检。仅在目标未被任何工作区检出、且该操作符合仓库既有审批及钩子规则时使用此方式。无法使用带旧值校验的更新或同等有效的互斥机制时，暂停操作。事前读两次 SHA 仍可能遇到检查后的变动。
+**授权与执行前核对。** 只有明确获得本次本地合并授权后，才可执行下面的实际合并；该授权不等于推送、发布或清理授权。开始前确认原工作单、目标分支、任务分支和记录归属无歧义，当前工作区没有可能被带入本次合并的未确认变动。存在缺项、疑似带入的改动或无法确认目标时停止并报告，不猜测分支，不清理用户改动。执行合并前重新运行预检；报告 `1` 时补齐缺项或重新验收，报告 `2` 时停止并报告已包含，均不执行新的合并。
+
+**本地目标。** 对明确要求生成合并提交的任务，用固定 `H` 和 `T`，并保持父顺序为 `T`、`H`。已确认 `T` 是 `H` 的祖先时，可在有权更新的本地裸仓库或未检出目标分支的仓库中，以 `git commit-tree "${H}^{tree}" -p "$T" -p "$H" -m "$merge_message"` 准备候选提交 `M`。若任务引用和目标引用均在该仓库，用同一笔 `git update-ref --stdin` 事务提交 `verify <任务引用> <H>` 与 `update <目标引用> <M> <T>`。Git 在更新时持锁并校验旧值，任一不符则整笔事务失败，回到预检。仅在目标未被任何工作区检出、且该操作符合仓库既有审批及钩子规则时使用此方式；可用 `git worktree list --porcelain` 核对目标是否已被检出。无法使用带旧值校验的更新或同等有效的互斥机制时，暂停操作。事前读两次 SHA 仍可能遇到检查后的变动。下面给出可在满足条件时执行的本地步骤；`T`、`H` 必须填记录中的已审完整 SHA，不能用执行前重新 `rev-parse` 的结果替代：
+
+```sh
+(
+  set -eu
+  T='<已审 T 的完整 SHA>'
+  H='<已审 H 的完整 SHA>'
+  target_ref='refs/heads/feature/dev'
+  task_ref='refs/heads/task/stop'
+  record='/path/to/local-acceptance.json'
+
+  check_status=0
+  npm run merge:check -- --local "$record" "$target_ref" "$task_ref" || check_status=$?
+  if [ "$check_status" -eq 2 ]; then
+    exit 0
+  fi
+  [ "$check_status" -eq 0 ] || exit "$check_status"
+
+  worktrees=$(git worktree list --porcelain)
+  while IFS= read -r line; do
+    if [ "$line" = "branch $target_ref" ]; then
+      printf '目标已检出，停止直接更新 %s\n' "$target_ref" >&2
+      exit 1
+    fi
+  done <<EOF
+$worktrees
+EOF
+  test "$(git show-ref --verify --hash "$target_ref")" = "$T"
+  test "$(git show-ref --verify --hash "$task_ref")" = "$H"
+  M="$(git commit-tree "${H}^{tree}" -p "$T" -p "$H" -m "Merge reviewed ${H} into ${target_ref}")" || exit 1
+  printf 'verify %s %s\nupdate %s %s %s\n' "$task_ref" "$H" "$target_ref" "$M" "$T" \
+    | git update-ref --stdin || exit 1
+  printf 'M=%s\nrecord=%s\n' "$M" "$record"
+  test "$(git rev-parse --verify "$target_ref")" = "$M"
+  test "$(git show -s --format=%P "$M")" = "$T $H"
+  test "$(git rev-parse "$M^{tree}")" = "$(git rev-parse "$H^{tree}")"
+  printf '父提交及文件树核对通过，T=%s H=%s\n' "$T" "$H"
+)
+```
+
+事务失败时分支保持不变；`commit-tree` 可能留下未被引用的候选对象，停止并报告即可，不自行清理对象或用户文件。目标分支已被工作区检出时，不要用上述命令绕过索引和工作区；应在确认原单、分支和目标干净且属于本次任务的工作区中，使用同等有效的旧值校验或受控合并流程，并在合并前再次核对版本。存在未确认或可能被带入的改动、无法确认版本或保护不足时停止，不清理用户改动。
 
 **GitHub PR。** 在支持明确合并提交的流程中，`gh pr merge <PR> --merge --match-head-commit "$H"` 的 SHA 条件只约束 PR 头部。若服务端无法保证目标仍是已审 `T`，暂停直接合并，或使用另行配置的受保护流程，例如要求队列对最新合并候选运行必需检查。流程必须核对实际目标、PR 头、候选结果树和评审记录的版本。基线变化时让检查阻塞，重新走同步、验证与独立评审。队列产物若无法满足本单要求的两个父提交及结果树条件，继续暂停。启用或修改分支保护、规则集、合并队列及必需检查属于单独的 GitHub 配置工作。 [GitHub CLI 合并选项](https://cli.github.com/manual/gh_pr_merge)
 
+**入口边界。** 预检检查所声明的必需项、版本、结论和 Git 引用。它只要求 `reference` 非空，不打开证据文件，无法验证文件存在、内容真实或构建确由 `H` 生成。这些由独立评审者核实。执行者还须检查工作区并确保操作期间无人切换目标分支，引用事务只保护提交值。入口不能阻止绕过它手动运行 `git merge`、`git update-ref` 或在其他界面合并，也不能代替分支保护、钩子、权限和审计配置。
+
 ## 合并后核对
 
-从实际合入结果确定合并提交 `M`。用 `git show -s --format=%P "$M"` 核对输出恰为 `T H`，顺序不变。用 `git rev-parse "$M^{tree}" "$H^{tree}"` 核对两行树 SHA 相同，前提是 `H` 已包含 `T`。保存 `T/H/M`、父提交和树核对结果。发现异常时保留现场、停止后续操作并报告实际与预期差异。回滚、推送、发布和清理均需分别按授权执行。只有另获清理授权、确认工作区确属本任务并检查无待保留文件后，才清理对应工作区。
+从实际合入结果确定合并提交 `M`。用 `git show -s --format=%P "$M"` 核对输出恰为 `T H`，顺序不变。用 `git rev-parse "$M^{tree}" "$H^{tree}"` 核对两行树 SHA 相同，前提是 `H` 已包含 `T`。保存并报告 `T/H/M`、父提交和树核对结果、验收记录及证据位置，以及实际执行的检查。发现异常时保留现场、停止后续操作并报告实际与预期差异。回滚、推送、发布和清理均需分别按授权执行。只有另获清理授权、确认工作区确属本任务并检查无待保留文件后，才清理对应工作区。

@@ -185,3 +185,13 @@ test('oversized plans show a visible excerpt notice and direct approval to the o
   assert.match(wire, /question-plan-close/)
   assert.ok(Buffer.byteLength(wire) < 28_000)
 })
+
+test('[QUESTION-15] 超长计划保留继续规划、关闭评审和切换入口', () => {
+  const questions = [{ ...open, detail: '计划首段\n\n' + '长'.repeat(40_000), options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    intent: { kind: 'plan-review', approve: 'Approve' } }]
+  const wire = JSON.stringify(buildQuestionCard({ ...record, questions }))
+  assert.match(wire, /计划首段/)
+  assert.match(wire, /请在原会话查看完整计划并批准/)
+  assert.deepEqual([...wire.matchAll(/"action":"(question-[^\"]+)"/g)].map(([, action]) => action).sort(),
+    ['question-plan-close', 'question-plan-continue', 'question-switch'])
+})

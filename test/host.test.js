@@ -127,6 +127,25 @@ test('host exposes diagnostics, forwards events, reloads changed settings and cl
   for (const [, dispose] of runtime.effects) dispose();
 });
 
+test('[FOLLOW-15] the running host observes revocation and restoration as separate settings updates', async () => {
+  const runtime = harness();
+  const config = { allowOpenIds: 'ou_owner' };
+  const stop = activateHost(runtime.context, config, runtime.makeBridge);
+  try {
+    await setImmediate();
+    const update = runtime.events.get('settings/document-updated');
+    config.allowOpenIds = '';
+    update(name);
+    config.allowOpenIds = 'ou_owner';
+    update(name);
+    await setImmediate();
+    assert.deepEqual(runtime.calls.filter(([event]) => event === 'reconfigure').map(([, snapshot]) => snapshot.allowOpenIds),
+      ['', 'ou_owner']);
+  } finally {
+    await stop();
+  }
+});
+
 test('host routes live approvals into the bridge ahead of downstream answerers', async () => {
   const runtime = harness();
   const stop = activateHost(runtime.context, {}, runtime.makeBridge);

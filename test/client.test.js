@@ -606,6 +606,55 @@ test('a revision change during credential storage still fences the pending setti
   assertFeedback(ui, 'conflict');
 });
 
+test('[CONFIG-05] reload after a partial save keeps the stored credential and discards the stale draft', async () => {
+  const credentials = new Map([[secretRef, 'old-secret']]);
+  const pending = deferred();
+  const writes = [];
+  const ui = setup({ credentials: { async set(ref, value) {
+    await pending.promise;
+    writes.push([ref, value]);
+    credentials.set(ref, value);
+    return { ok: true };
+  } } });
+  const snapshot = { status: 'ready', writable: true, revision: 2, value: { appId: 'other editor', domain: 'lark' } };
+  ui.form.mutator = async (ops, expectedRevision) => {
+    if (expectedRevision !== ui.form.getSnapshot().revision) return false;
+    return ops.every(op => op.path[0] === 'allowOpenIds');
+  };
+  try {
+    update(ui, 'appId', { value: 'stale app' });
+    update(ui, 'appSecret', { value: 'new-secret' });
+    const saving = submit(ui);
+    ui.form.publish(snapshot);
+    assert.equal(credentials.get(secretRef), 'old-secret');
+    assert.deepEqual(ui.form.calls, []);
+    pending.resolve();
+    await saving;
+    const failed = assertFeedback(ui, 'secretSaveFailed');
+    assertFeedback(ui, 'conflict');
+    assert.equal(field(failed, 'appSecret').props.value, 'new-secret');
+    assert.deepEqual(ui.form.calls, [{ revision: 1, ops: [{ op: 'set', path: ['appId'], value: 'stale app' }] }]);
+    assert.equal(credentials.get(secretRef), 'new-secret');
+
+    button(failed, ui.translate('reload')).props.onClick();
+    const reloaded = assertFeedback(ui, 'reloaded');
+    assert.equal(field(reloaded, 'appId').props.value, 'other editor');
+    assert.equal(checkedDomain(reloaded), 'lark');
+    assert.equal(field(reloaded, 'appSecret').props.value, '');
+    assert.equal(credentials.get(secretRef), 'new-secret');
+
+    update(ui, 'allowOpenIds', { value: 'ou_owner' });
+    await submit(ui);
+    assertFeedback(ui, 'saved');
+    assert.deepEqual(ui.form.calls.at(-1), { revision: 2, ops: [{ op: 'set', path: ['allowOpenIds'], value: 'ou_owner' }] });
+    assert.deepEqual(writes, [[secretRef, 'new-secret']]);
+    assert.equal(credentials.get(secretRef), 'new-secret');
+  } finally {
+    pending.resolve();
+    ui.dispose();
+  }
+});
+
 test('Host mutation failures retain drafts and distinguish partial credential saves', async () => {
   for (const withSecret of [false, true]) {
     for (const mutator of [async () => false, async () => { throw new Error('confidential error'); }]) {

@@ -9,6 +9,10 @@ import { readFileSync } from 'node:fs'
 
 const nonempty = value => typeof value === 'string' && value.trim().length > 0
 const gitOptions = ['--no-replace-objects', '--no-lazy-fetch']
+const modePrefixes = {
+  local: 'refs/heads/',
+  pr: 'refs/remotes/',
+}
 
 function git(args, allowed = [0]) {
   const run = spawnSync('git', [...gitOptions, ...args], { encoding: 'utf8' })
@@ -23,8 +27,11 @@ function resolveCommit(ref) {
   return git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]).value
 }
 
-function readBranch(ref) {
-  if (!/^refs\/(heads|remotes)\//.test(ref)) throw new Error(`请使用完整分支引用：${ref}`)
+function readBranch(ref, mode) {
+  const prefix = modePrefixes[mode]
+  if (!ref.startsWith(prefix)) {
+    throw new Error(`${mode === 'local' ? '本地' : 'PR'}模式请使用完整引用，必须以 ${prefix} 开头，收到 ${ref}`)
+  }
   git(['check-ref-format', ref])
   const sha = git(['show-ref', '--verify', '--hash', ref]).value
   if (git(['symbolic-ref', '-q', ref], [0, 1]).status === 0) {
@@ -73,7 +80,7 @@ function evidenceGaps(record, T, H) {
   return gaps
 }
 
-function check(record, targetRef, taskRef) {
+function check(record, targetRef, taskRef, mode) {
   if (!nonempty(record?.workOrder?.original)) throw new Error('缺少原工作单，请填写 workOrder.original。')
   if (targetRef !== record.workOrder.targetRef || taskRef !== record.workOrder.taskRef) {
     throw new Error('命令中的目标或任务引用与原工作单记录不一致，请核对目标和任务归属。')
@@ -85,10 +92,10 @@ function check(record, targetRef, taskRef) {
     throw new Error('缺少有效的已评审 T/H，请填写完整提交 SHA 并确认对象可读。')
   }
 
-  const target = readBranch(targetRef)
-  const task = readBranch(taskRef)
-  if (isAncestor(H, target)) {
-    console.log(`已合入：目标 ${target} 已包含已审任务 ${H}，无需重复合并。`)
+  const target = readBranch(targetRef, mode)
+  const task = readBranch(taskRef, mode)
+  if (isAncestor(task, target)) {
+    console.log(`已合入：目标 ${target} 已包含当前任务 ${task}，无需重复合并。`)
     if (task !== H) console.log(`任务引用另有新提交 ${task}，如需合入须重新验证和独立评审。`)
     return 2
   }
@@ -106,11 +113,20 @@ function check(record, targetRef, taskRef) {
   return 0
 }
 
+function parseArgs(args) {
+  let mode = 'local'
+  if (args[0] === '--local' || args[0] === '--pr') {
+    mode = args.shift().slice(2)
+  }
+  if (args.length !== 3) {
+    throw new Error('用法：npm run merge:check -- [--local|--pr] <验收记录.json> <完整目标引用> <完整任务引用>')
+  }
+  return { mode, file: args[0], targetRef: args[1], taskRef: args[2] }
+}
+
 try {
-  const args = process.argv.slice(2)
-  if (args.length !== 3) throw new Error('用法：npm run merge:check -- <验收记录.json> <完整目标引用> <完整任务引用>')
-  const [file, targetRef, taskRef] = args
-  process.exitCode = check(JSON.parse(readFileSync(file, 'utf8')), targetRef, taskRef)
+  const { mode, file, targetRef, taskRef } = parseArgs(process.argv.slice(2))
+  process.exitCode = check(JSON.parse(readFileSync(file, 'utf8')), targetRef, taskRef, mode)
 } catch (error) {
   console.error(`阻塞：${error.message}`)
   process.exitCode = 1

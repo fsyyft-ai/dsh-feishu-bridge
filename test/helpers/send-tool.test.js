@@ -170,3 +170,15 @@ test('limits receipts and strips secrets, invalid fields, and arbitrary byte pay
   assert.deepEqual(await fixture({ result: { deliveries: [null, 12, { bytes: 8 }], available: 0 } }).run(message), { deliveries: [{}, {}, { bytes: 8 }] })
   assert.deepEqual(await fixture({ result: undefined }).run(message), {})
 })
+
+test('[SEND-03] rejects model-supplied recipients and counts text in UTF-8 bytes at the registered tool entry', async () => {
+  const f = fixture()
+  for (const key of ['chatId', 'sessionId', 'messageId', 'openId', 'originToken']) {
+    await assert.rejects(f.run({ ...message, [key]: 'external-target' }), { message: 'INVALID_ARGUMENT' })
+  }
+  const boundary = '🙂'.repeat(262144)
+  await assert.rejects(f.run({ ...message, text: boundary + '!' }), { message: 'TEXT_TOO_LARGE' })
+  assert.deepEqual(f.calls, [])
+  assert.equal((await f.run({ ...message, text: boundary })).status, 'sent')
+  assert.deepEqual(f.calls, ['send'])
+})

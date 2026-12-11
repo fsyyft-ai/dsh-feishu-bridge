@@ -147,6 +147,7 @@ export interface RetainedResult extends MessageRoute {
   outputs: Output[]
   sentAttachments: string[]
   resultSent: boolean
+  previousTurnLabel?: true
   displayPathVersion?: 1
   delivered?: boolean
   config: ReactionConfig
