@@ -22,6 +22,7 @@ SPDX-License-Identifier: MIT
 dsh-feishu-bridge/
 ├── .agents/                                  # 项目 Agent 指引、规则和辅助脚本
 │   ├── AGENTS.md                             # 按场景索引规则
+│   ├── agents/engineering-retrospective.md   # 独立工程复盘角色
 │   ├── rules/
 │   │   ├── agent-orchestration.md            # 主会话与子 Agent 协作
 │   │   ├── directory-structure.md            # 目录总览与存放规则
@@ -30,7 +31,9 @@ dsh-feishu-bridge/
 │   │   ├── python-environment.md             # Python 脚本与依赖管理
 │   │   ├── user-preferences.md               # 用户沟通偏好
 │   │   └── worktree-workflow.md              # Git worktree 工作流的兼容入口
-│   ├── skills/engineering-retrospective/scripts/  # 复盘范围、登记、统计与隔离测试
+│   ├── skills/engineering-retrospective/
+│   │   ├── SKILL.md                         # 工程复盘操作流程
+│   │   └── scripts/                         # 复盘范围、登记、统计与隔离测试
 │   └── scripts/
 │       ├── check-merge.mjs                   # 本地与 PR 共用的只读合并预检
 │       └── init-project/

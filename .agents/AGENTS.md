@@ -12,6 +12,8 @@ SPDX-License-Identifier: MIT
 
 执行任务或协调子 Agent 时，先阅读 `.agents/rules/agent-orchestration.md`。
 
+用户发起工程复盘时，按[独立复盘派发规则](rules/agent-orchestration.md#独立工程复盘)执行。
+
 ## 开发工作流
 
 处理仓库变更、代码评审或分支合并（包括本地合并和 GitHub PR 合并）前，必须阅读并执行[开发与验收规范](../docs/development/README.md)。
