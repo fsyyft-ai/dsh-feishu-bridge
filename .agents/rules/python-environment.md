@@ -30,7 +30,7 @@ SPDX-License-Identifier: MIT
 - 复用项目根目录已有的 `.venv`，不要重复创建或覆盖现有环境。
 - 以下命令均从项目根目录执行；运行脚本使用 `.venv/bin/python <脚本路径>`，无需依赖 shell 激活状态或全局 Python。
 - 安装依赖使用 `.venv/bin/python -m pip install <包名>`；升级使用 `.venv/bin/python -m pip install --upgrade <包名>`；移除使用 `.venv/bin/python -m pip uninstall <包名>`。
-- 每次安装、升级或移除第三方依赖后，同步更新根目录 `requirements.txt`（复数），确保清单与实际环境一致，并复核受影响的传递依赖。当前仓库没有该清单，首次引入共享依赖时再创建。
+- 每次安装、升级或移除第三方依赖后，同步更新根目录 [requirements.txt](../../requirements.txt)，确保清单与实际环境一致，并复核受影响的传递依赖。
 - 使用 `.venv/bin/python -m pip list` 和 `.venv/bin/python -m pip freeze` 核对环境。清单记录实际使用的第三方依赖及其传递依赖，采用可移植的 `包名==版本` 固定版本格式；不纳入 `pip`、`setuptools`、`wheel` 等环境管理或构建工具，不直接复制本地绝对路径、editable 路径或其他不可移植条目。
 - 当前环境没有第三方依赖时，已有清单保留说明注释，不为填充清单而安装包。
 

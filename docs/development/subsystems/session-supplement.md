@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 会话补充指令
 
+[相关教训](../LESSONS.md#session-supplement)
+
 ## 职责与边界
 
 飞书用户发送 `/ps <补充指令>`，桥接把文字送入当前聊天所绑定会话的运行轮次，并对命令消息回复提交状态。DSH 负责在后续步骤认领并处理这段文字。该轮的进度、审批和结果继续按各自已有的路由处理。普通飞书消息的派发见[会话停止与消息队列](session-stop-and-queue.md)，桌面轮的进度与结果订阅见[会话跟进](session-follow.md)。

@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 会话跟进
 
+[相关教训](../LESSONS.md#session-follow)
+
 ## 职责与边界
 
 在已绑定 DSH 会话的机器人私聊发送 `/follow`，可以查看该会话此刻正在运行的一轮的公开进度和结果。命令只建立这一轮的跟进，不向 DSH 提交新消息，也不改变已有飞书任务的回复路径。

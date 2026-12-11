@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 飞书发送工具
 
+[相关教训](../LESSONS.md#feishu-send-tool)
+
 ## 职责与边界
 
 `feishu_send` 接收 Agent 工具调用，将显式授权的消息、文件或图片作为独立回复发送到当前有效飞书请求所在聊天，并提供工具发送回执和失败重试。发起任务和授权的操作示例见[通过飞书会话桥发送消息和附件](../../feishu-send.md)。普通问答的最终结果走[飞书聊天消息桥接与结果投递](chat-message-delivery.md)，该结果的 `/resend` 走[结果重发](session-result-replay.md)。

@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 飞书聊天消息桥接与结果投递
 
+[相关教训](../LESSONS.md#chat-message-delivery)
+
 ## 职责与边界
 
 桥接接收机器人私聊或群聊消息，检查授权、整理文字及附件，提交给该聊天绑定的 DSH 会话，并将接收表情、进度和轮次结果关联到原飞书消息。DSH 负责执行请求并提供轮次事件和附件。宿主队列推进见[会话停止与消息队列](session-stop-and-queue.md)。通过 `/follow` 订阅桌面轮次见[会话跟进](session-follow.md)。Agent 主动发出独立消息使用[飞书发送工具](feishu-send-tool.md)。

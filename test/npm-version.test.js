@@ -111,14 +111,19 @@ test('noncanonical release tags throw', () => {
 })
 
 test('unsupported Git refs throw', () => {
-  for (const ref of ['', 'develop', 'refs/heads/', 'refs/tags/', 'refs/pull/1/merge']) {
-    assert.throws(() => releaseVersion(base, ref), ref)
+  assert.deepEqual(releaseVersion(base, develop, {}, runId), { version: '0.0.1-pre.r001', tag: 'pre' })
+  for (const ref of ['', 'develop', 'refs/heads/', 'refs/pull/1/merge']) {
+    assert.throws(() => releaseVersion(base, ref, {}, runId), /Expected a branch or release tag ref/, `ref=${ref}`)
   }
+
+  assert.deepEqual(releaseVersion(base, releaseTag, {}, runId), { version: base, tag: 'latest' })
+  assert.throws(() => releaseVersion(base, 'refs/tags/', {}, runId), /Release tag must match package\.json/)
 })
 
 test('the package version must be a canonical stable base', () => {
+  assert.deepEqual(releaseVersion(base, develop, {}, runId), { version: '0.0.1-pre.r001', tag: 'pre' })
   for (const invalidBase of ['v0.0.1', '0.0.1-pre.1', '0.0.1+build', '0.0']) {
-    assert.throws(() => releaseVersion(invalidBase, develop), invalidBase)
+    assert.throws(() => releaseVersion(invalidBase, develop, {}, runId), /Expected a stable base version/, invalidBase)
   }
 })
 

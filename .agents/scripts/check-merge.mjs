@@ -45,6 +45,30 @@ function isAncestor(older, newer) {
   return git(['merge-base', '--is-ancestor', older, newer], [0, 1]).status === 0
 }
 
+// 追溯单、核验条目和 R/L 引用的专属字段。只检查结构，不推断链接或文字的来源。
+const historicalFields = new Set([
+  'verification', 'snapshots', 'recheck', 'snapshot', 'method', 'observation', 'source', 'finding', 'proofDigest',
+])
+
+function checkAcceptancePurpose(record) {
+  // 旧记录可省略用途。遍历整个 JSON，防止从嵌套的必需证据混入追溯材料。
+  const pending = [record]
+  while (pending.length) {
+    const item = pending.pop()
+    if (item === null || typeof item !== 'object') continue
+    for (const [key, value] of Object.entries(item)) {
+      const discriminator = key === 'purpose' || key === 'type' || key === 'recordType'
+      if (historicalFields.has(key) || (discriminator && value === 'historical-verification')) {
+        throw new Error(`发现历史追溯记录或混合证据（${key}），不能用于申请合并。`)
+      }
+      if (discriminator && !(key === 'purpose' && value === 'merge-acceptance')) {
+        throw new Error(`未知验收记录类型（${key}），请核对合并验收格式。`)
+      }
+      pending.push(value)
+    }
+  }
+}
+
 function evidenceGaps(record, T, H) {
   const gaps = []
   if (record.review?.conclusion !== '通过') gaps.push('缺少独立评审「通过」结论，请按 4.4 复审。')
@@ -81,6 +105,7 @@ function evidenceGaps(record, T, H) {
 }
 
 function check(record, targetRef, taskRef, mode) {
+  checkAcceptancePurpose(record)
   if (!nonempty(record?.workOrder?.original)) throw new Error('缺少原工作单，请填写 workOrder.original。')
   if (targetRef !== record.workOrder.targetRef || taskRef !== record.workOrder.taskRef) {
     throw new Error('命令中的目标或任务引用与原工作单记录不一致，请核对目标和任务归属。')

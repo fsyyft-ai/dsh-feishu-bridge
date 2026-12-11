@@ -22,6 +22,7 @@ SPDX-License-Identifier: MIT
 dsh-feishu-bridge/
 ├── .agents/                                  # 项目 Agent 指引、规则和辅助脚本
 │   ├── AGENTS.md                             # 按场景索引规则
+│   ├── agents/engineering-retrospective.md   # 独立工程复盘角色
 │   ├── rules/
 │   │   ├── agent-orchestration.md            # 主会话与子 Agent 协作
 │   │   ├── directory-structure.md            # 目录总览与存放规则
@@ -30,6 +31,9 @@ dsh-feishu-bridge/
 │   │   ├── python-environment.md             # Python 脚本与依赖管理
 │   │   ├── user-preferences.md               # 用户沟通偏好
 │   │   └── worktree-workflow.md              # Git worktree 工作流的兼容入口
+│   ├── skills/engineering-retrospective/
+│   │   ├── SKILL.md                         # 工程复盘操作流程
+│   │   └── scripts/                         # 复盘范围、登记、统计与隔离测试
 │   └── scripts/
 │       ├── check-merge.mjs                   # 本地与 PR 共用的只读合并预检
 │       └── init-project/
@@ -48,6 +52,9 @@ dsh-feishu-bridge/
 │   │   ├── baseline-sync.md                  # 目标基线同步与重新验收
 │   │   ├── feishu-integration-testing.md     # 真实飞书联调的共用准备与取证
 │   │   ├── independent-review.md            # 独立 Agent 评审指南与结论模板
+│   │   ├── LESSONS.md                       # 经验教训总索引
+│   │   ├── lessons/                         # 教训指南、模板和独立教训
+│   │   ├── retrospectives/                  # 复盘指南、模板和逐次记录
 │   │   └── subsystems/                      # 子系统说明与编写模板
 │   │       └── README.md                    # 编写规则与业务流程索引
 │   ├── feishu-bot-setup.md                   # 面向用户的机器人创建与权限说明
@@ -70,6 +77,7 @@ dsh-feishu-bridge/
 ├── cordis.patch.yml                          # DSH bundle 的插件注册配置
 ├── package.json                              # npm 清单、DSH bundle 和资源导出
 ├── package-lock.json                         # npm 依赖锁文件
+├── requirements.txt                          # Python 复盘工具测试依赖的固定版本
 ├── tsconfig.json                             # TypeScript 编译配置
 ├── tsconfig.client.json                      # Web TypeScript 类型检查配置
 ├── CHANGELOG.md                              # 版本变更记录

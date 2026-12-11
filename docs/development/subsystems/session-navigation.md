@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 工作区与会话导航
 
+[相关教训](../LESSONS.md#session-navigation)
+
 ## 职责与边界
 
 导航从飞书文字命令或帮助、列表和确认卡的操作进入。桥接以聊天 ID 保存工作区选择、会话绑定及最近列出的序号。DSH 宿主提供工作区和会话数据，并负责创建会话和保存会话名称。会话绑定决定此聊天随后向哪个会话转发普通消息。题卡切换和 `/back` 见[会话关注与待答](session-questions.md)，模型入口见[会话模型切换](session-models.md)。

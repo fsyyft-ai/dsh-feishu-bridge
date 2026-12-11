@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 会话关注与待答
 
+[相关教训](../LESSONS.md#session-questions)
+
 ## 职责与边界
 
 桥接把受关注会话的普通问题和阻塞式计划评审送到飞书，接收对应的回答或评审决定，并按 DSH 的结算结果更新题卡。关注以聊天、用户和会话为单位，允许接收题卡和操作本人的卡片。聊天绑定决定后续消息发往哪个会话。单轮进度和结果同步见[会话跟进](session-follow.md)，工具调用的权限决定见[工具权限审批](session-approvals.md)。
