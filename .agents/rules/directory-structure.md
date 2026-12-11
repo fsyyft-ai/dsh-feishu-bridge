@@ -48,6 +48,9 @@ dsh-feishu-bridge/
 │   │   ├── baseline-sync.md                  # 目标基线同步与重新验收
 │   │   ├── feishu-integration-testing.md     # 真实飞书联调的共用准备与取证
 │   │   ├── independent-review.md            # 独立 Agent 评审指南与结论模板
+│   │   ├── LESSONS.md                       # 经验教训总索引
+│   │   ├── lessons/                         # 教训指南、模板和独立教训
+│   │   ├── retrospectives/                  # 复盘指南、模板和逐次记录
 │   │   └── subsystems/                      # 子系统说明与编写模板
 │   │       └── README.md                    # 编写规则与业务流程索引
 │   ├── feishu-bot-setup.md                   # 面向用户的机器人创建与权限说明
