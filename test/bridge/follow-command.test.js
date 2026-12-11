@@ -1367,3 +1367,28 @@ test('[SUPPLEMENT-12] a failed receipt leaves the supplement claimable and the o
   assert.equal(pending.size, 0);
   assert.equal(f.prompts.length, 1);
 });
+
+test('[DELIVERY-17] /follow delivers twelve numbered tables to the original message and closes the progress card', async t => {
+  const f = await setup(t, { cards: true });
+  f.start(1);
+  await f.receive('follow-tables', '/follow');
+  await f.bridge.idle();
+  const cardId = progressCardId(f, 'follow-tables');
+  const delivered = [];
+  f.hooks.reply = request => {
+    if (!request.data.content.includes('表项')) return;
+    assert.equal(request.path.message_id, 'follow-tables');
+    const content = JSON.parse(request.data.content).body.elements[0].content;
+    const ids = content.match(/表项\d+/g);
+    assert.ok(ids.length <= 4);
+    delivered.push(...ids);
+  };
+  const ids = Array.from({ length: 12 }, (_, i) => `表项${i + 1}`);
+  f.say(1, 'final', ids.map(id => `| 编号 | 值 |\n|---|---|\n| ${id} | A |`).join('\n\n'));
+  f.end(1);
+  await f.bridge.idle();
+  assert.deepEqual(delivered, ids);
+  assert.equal(f.replies('follow-tables', '重发结果').length, 0);
+  assert.match(JSON.stringify(progressUpdates(f, cardId).at(-1)), /本轮跟进结束/);
+  assert.deepEqual(f.prompts, []);
+});

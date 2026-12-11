@@ -21,7 +21,8 @@ SPDX-License-Identifier: MIT
 | `/resend [消息ID]` | 经过消息入口的 `allowOpenIds` 校验及群聊规则。群聊在 `groupReplyAll` 关闭时，桥接要求入站事件包含提及项，能收到哪些事件同时取决于飞书应用权限。有参数时按保留记录的请求 ID 或原飞书消息 ID 查找。省略参数时取当前聊天和操作者最近一条保留记录，已送达记录也参与选择。命中后必须同时匹配原 `chatId` 和 `openId`，查找与当前绑定会话无关。 | 找不到记录、聊天或操作者不匹配时，命令消息下会收到「没有可重发的结果。」这条提示。找到记录后，重发内容及再次失败时的提示仍回复到记录的原消息。 |
 | 「重发结果」按钮 | 启用飞书卡片且正文或附件投递失败时，桥接用原消息回复失败卡。按钮携带 `replay` 操作、菜单令牌和请求 ID。回调校验当前白名单、令牌有效期、原操作者、原聊天及飞书返回的卡片消息 ID，再核对动作目标为卡内绑定的请求 ID 或原触发消息 ID。 | 有效按钮只补投该卡绑定结果中尚未送达的部分。投递失败时还可重试。整条结果完成后再次点击，桥接在失败卡下回复「该结果已补发。」令牌校验失败会收到「菜单已过期或无权操作，请重新发送命令。」提示。卡片发送失败或回执缺少有效消息 ID 时，改在原消息下发文字提示，引导发送 `/resend <请求ID>`。 |
 
-- **正文未完整送达**。先尝试投递正文。正文全段成功才写入 `resultSent` 并处理附件。正文分段中途失败时，重试仍使用原投递键，传输层给相同分段生成相同 UUID。桥接只保存正文整体回执，飞书端的实际去重需要联调确认。
+- **正文未完整送达**。正文全段成功才写入 `resultSent` 并处理附件。重试仍使用原投递键，传输层给相同分段生成相同 UUID。普通正文只保存整体回执。升级前没有逐段回执的历史结果仍依赖飞书去重，不能推断哪些片段已经送达。
+- **表格分卡或自动恢复**。保留未调整段的原编号，子段使用稳定派生的 UUID。`tableProgress.sent` 记录已确认的分段，`rejected` 记录因表格数量超限被拒的卡片。重试跳过前者，后者直接恢复到单表或文字发送。每次新拒收记录 `card-table-limit`，不保存 SDK 错误原文。显式重发已送达结果会清空分段记录。详见 [DELIVERY-17、DELIVERY-18](chat-message-delivery.md#业务测试矩阵)。
 - **附件部分失败**。已经收到回执的正文和附件会被跳过。上传或回复附件失败时，本次投递在该处停止。下次继续尝试失败项和其后尚未处理的项。正文和附件都完成后才标记 `delivered`。有进度卡且可更新时，投递失败会以「结果待重发」收尾。投递已确认后若状态快照写入失败，内存保留回执并重试写入快照。
 - **整条结果已送达**。文字 `/resend` 仍可再次发送正文。桥接重置 `resultSent` 和 `delivered`，更换请求 ID 使正文获得新的投递键，并继续保留已送附件的回执。因此再次执行 `/resend` 可能增加一条或多条正文回复，已确认送达的附件会跳过。正文使用原结果及保留的签名。后续文字重发产生的失败卡对应新的投递尝试，之前的失败卡仍只回复其补发完成提示。
 - **重启后重发**。已写入状态快照且仍在保留范围内的结果、正文与附件回执会被重新加载，等待用户发 `/resend`。旧卡片令牌仅存于原进程，重启或重连后需使用文字命令。最多保留 30 条结果，序列化体积超过 2 MiB 时也会淘汰较早记录，至少保留一条。
@@ -29,14 +30,14 @@ SPDX-License-Identifier: MIT
 ## 实现依据
 
 - [消息入口与分派](../../../src/bridge.ts#L588) · `handleMessage()`、`receiveMessage()`、`command()` · 按聊天排队处理命令，过滤不符合群聊规则或白名单的消息，并将 `/resend` 交给 `replay()`。
-- [记录查找与重发](../../../src/bridge.ts#L1912) · `replay()`、[`replayFromCard()`](../../../src/bridge.ts#L1930) · 文字命令匹配 ID、原路由、聊天及操作者，整条结果已送达时重置正文投递状态。按钮按失败卡关联的投递尝试处理，只有正文与全部附件完成后才提示补发完成。
+- [记录查找与重发](../../../src/bridge.ts#L1926) · `replay()`、[`replayFromCard()`](../../../src/bridge.ts#L1945) · 文字命令匹配 ID、原路由、聊天及操作者，整条结果已送达时重置正文投递状态。按钮按失败卡关联的投递尝试处理，只有正文与全部附件完成后才提示补发完成。
 - [保留轮次结果](../../../src/bridge.ts#L1756) · `finishOwned()` · 记录原消息路由、结果正文、附件引用、签名及进度卡，先写入状态快照再投递。首次发送和各入口重发按结果串行处理。
-- [投递与失败提示](../../../src/bridge.ts#L1835) · `deliverResult()`、[`sendResult()`](../../../src/bridge.ts#L1892) · 回复正文和失败提示，写入回执，创建重发卡或回退文字，并按投递状态收尾进度卡。同源旧轮的正文投递与新轮共享卡推进彼此独立。
-- [附件回执](../../../src/bridge.ts#L2006) · `sendGeneratedFiles()` · 按输出遍历图片和文件，按附件类型及描述查找已有回执，上传并成功回复后才追加回执。
-- [飞书投递](../../../src/feishu.ts#L538) · `replyText()`、[`replyResult()`](../../../src/feishu.ts#L862)、[`sendAttachment()`](../../../src/feishu.ts#L898) · 向指定消息 ID 回复，使用投递键生成正文各段或附件回复的 UUID。
-- [卡片回调](../../../src/bridge.ts#L2569) · `handleAction()`、`receiveAction()` · 按聊天处理回调，验证卡片与操作目标，使用已绑定的失败卡进入 `replayFromCard()`。异步处理超过 2.4 秒时可先返回「正在处理，请稍候。」。
-- [卡片令牌](../../../src/navigation.ts#L48) · `createNavigation()` 的 `issue()`、`bind()`、`validate()`、`clear()` · 保存操作者、聊天、有效期和绑定的卡片消息 ID，并在重连时清除旧菜单。[`navigationMessageId()`](../../../src/feishu.ts#L804) 拒绝缺失或空白的回执 ID。
-- [保留状态的读写](../../../src/bridge.ts#L2741) · `loadState()`、`saveState()` · 保存及恢复保留结果和投递进度。[`restoreState()`、`retainedResult()`](../../../src/bridge/state.ts#L199) 还原正文、正文轮次标识、附件回执和进度卡状态。
+- [投递与失败提示](../../../src/bridge.ts#L1835) · `deliverResult()`、[`sendResult()`](../../../src/bridge.ts#L1906) · 回复正文和失败提示，写入回执，创建重发卡或回退文字，并按投递状态收尾进度卡。同源旧轮的正文投递与新轮共享卡推进彼此独立。
+- [附件回执](../../../src/bridge.ts#L2021) · `sendGeneratedFiles()` · 按输出遍历图片和文件，按附件类型及描述查找已有回执，上传并成功回复后才追加回执。
+- [飞书投递](../../../src/feishu.ts#L541) · `replyText()`、[`replyResult()`](../../../src/feishu.ts#L875)、[`sendAttachment()`](../../../src/feishu.ts#L967) · 向指定消息 ID 回复，使用投递键生成正文各段或附件回复的 UUID。
+- [卡片回调](../../../src/bridge.ts#L2584) · `handleAction()`、`receiveAction()` · 按聊天处理回调，验证卡片与操作目标，使用已绑定的失败卡进入 `replayFromCard()`。异步处理超过 2.4 秒时可先返回「正在处理，请稍候。」。
+- [卡片令牌](../../../src/navigation.ts#L48) · `createNavigation()` 的 `issue()`、`bind()`、`validate()`、`clear()` · 保存操作者、聊天、有效期和绑定的卡片消息 ID，并在重连时清除旧菜单。[`navigationMessageId()`](../../../src/feishu.ts#L807) 拒绝缺失或空白的回执 ID。
+- [保留状态的读写](../../../src/bridge.ts#L2756) · `loadState()`、`saveState()` · 保存及恢复保留结果和投递进度。[`restoreState()`、`retainedResult()`](../../../src/bridge/state.ts#L203) 还原正文、正文轮次标识、表格分段、附件回执和进度卡状态。
 - [会话跟进入口](../../../src/bridge.ts#L909) · `followTurn()` · 绑定当前运行轮次，注册跟进并以 `/follow` 消息作为该轮飞书输出的原消息。
 
 ## 如何验证
@@ -60,6 +61,7 @@ SPDX-License-Identifier: MIT
 | `REPLAY-13` | 保留结果已满，继续完成新任务。另检查序列化体积超过 2 MiB。 | 较旧记录按限制淘汰，保留最多 30 条且体积淘汰至少保留一条。 | [`bounds recent results and deduplication state when persisted history is already full`](../../../test/bridge/bridge.test.js#L2784)断言条数和首尾记录。[`[REPLAY-13] byte eviction keeps the latest result even when it alone exceeds the limit`](../../../test/bridge/replay-business.test.js#L538) | 不适用：该行核对本地保留容量和淘汰状态。淘汰后在用户入口表现为 `REPLAY-02` 的无记录分支。 |
 | `REPLAY-14` | 原结果带签名。写入后改名、关闭当前签名模板并重启，再重发该结果。 | 重发沿用原结果保存的签名；之后新生成的结果使用修改后的设置。 | [`freezes a reply signature at turn completion and uses it after reload and template edits`](../../../test/bridge/bridge.test.js#L208) | 待补充记录原签名、经授权修改隔离环境模板、重启并对比新旧回复的步骤。 |
 | `REPLAY-15` | 原飞书任务结束后仍在准备结果元数据，此时外部输入撤销原路由。重启后按原任务 ID 请求重发。 | 撤销发生在保存前时，原任务无保留记录，原消息无正文。重启后命令提示没有可重发。 | [`revokes an owned request while reply metadata is outstanding`](../../../test/bridge/bridge.test.js#L2691) | 待补充可暂停结果元数据、插入外部输入并核对原消息与重发结果的步骤。 |
+| `REPLAY-16` | [多表格结果](chat-message-delivery.md#多表格结果联调)已有部分卡片成功，下一段失败。分别点击重发按钮、重启后使用 `/resend`。 | 跳过已记录的成功段，恢复失败段，正文全部完成后才发附件。原消息位置不变，DSH 不重跑。已完成后主动重发正文使用新投递键。 | [`[REPLAY-16] button resumes the failed table card and explicit replay starts a fresh body`](../../../test/bridge/table-replay.test.js#L32)、[`[REPLAY-16] restart skips both rejected and acknowledged cards and defers attachments until completion`](../../../test/bridge/table-replay.test.js#L72) | 测试私聊中受控中断第二段，恢复后分别按按钮和重启后用命令补发，核对编号、附件与宿主任务数。尚未实测。 |
 
 ### 自动化断言
 
@@ -103,6 +105,12 @@ SPDX-License-Identifier: MIT
 DSH `0.3.0-rc.1`，飞书桥 `0.1.8-pre.r002`。在真实飞书 Web 测试私聊发送合成请求，原消息下收到一条最终正文。发无参 `/resend` 后，回复同一原消息的相同正文从一条增至两条，重发命令下未出现任务答复。随后用合成未知记录号得到「没有可重发的结果。」DSH 会话在两次重发命令期间均没有新轮次。该测试结果只含正文，未覆盖附件回执保留。
 
 `REPLAY-05`、`REPLAY-12` 的新行为已补充联调步骤，真实飞书结果待验证。
+
+#### Issue #2 升级后补发旧跟进结果
+
+`0.1.9-pre.r003` 的同一份 `/follow` 结果首次发送和按钮重发都因表格数量超限被拒。用户升级到 `0.1.9-pre.r004` 后，在原私聊发送 `/resend <原请求编号>`。从命令入站至投递完成用时 4.191 秒。请求编号不变，`resultSent`、`delivered` 均为 `true`，5 个不同的分段 UUID 与本地重新计算的结果顺序一致，拒收记录为 0。离线拼接正文与原展示正文一致，[飞书页面四项核对](chat-message-delivery.md#issue-2-多表格结果展示)通过。
+
+本次验证了升级后按原编号恢复旧结果。旧记录没有逐段回执，也没有附件，未覆盖 `REPLAY-16` 的部分成功后断点续发、新版按钮重试及附件去重。
 
 ### 其他真实联调场景
 

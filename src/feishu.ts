@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import type { Client as LarkClient, WSClient as LarkSocket } from '@larksuiteoapi/node-sdk'
 
 import { createProgress, updateProgress, resultCard, resultDeliveryChunks } from './transport/cards.js'
+import { splitTables } from './transport/table-chunks.js'
 import type { ProgressModel, ProgressPayload } from './transport/cards.js'
 import { cardDisplayPaths } from './transport/card-display.js'
 import { displayPathProjection, displayPathText } from './display-path.js'
@@ -441,6 +442,8 @@ function stripMentions(text: string) {
 
 type DeliveryKey = string | number | boolean | bigint | symbol
 export interface DeliveryOptions {
+  tableProgress?: { sent: string[]; rejected: string[] }
+  saveTableProgress?: () => Promise<void>
   deliveryKey?: DeliveryKey
   footerData?: unknown
   footerText?: string
@@ -859,8 +862,18 @@ export async function updateWorkspaceNavigation(client: FeishuClient, cardId: st
   }), '更新工作区导航卡片')
 }
 
+// 11310 covers several unrelated failures. The SDK may return a business
+// response or throw an HTTP error with the actual reason nested in data.msg.
+function tableLimit(error: unknown) {
+  const info = fields(error)
+  const data = fields(fields(info.response).data)
+  const message = String(data.msg ?? info.message ?? info.msg)
+  return /\bcard table number over limit\b/i.test(message) &&
+    (String(data.code ?? info.code) === '11310' || /\bErrCode:\s*11310\b/i.test(message))
+}
+
 export async function replyResult(client: FeishuClient, messageId: string, text: unknown, deliveryKey?: Delivery) {
-  const responses = []
+  const responses: Awaited<ReturnType<typeof sendCardReply>>[] = []
   const options = deliveryOptions(deliveryKey)
   const legacy = needsLegacyChunks(options)
   const source = String(text)
@@ -869,16 +882,72 @@ export async function replyResult(client: FeishuClient, messageId: string, text:
   const displayedFooter = displayPathText(footer)
   const sourceFingerprint = changed ? sha256(source) : undefined
   const footerFingerprint = !legacy && footer !== displayedFooter ? sha256(footer) : undefined
-  if (!chunks.length && footer) chunks.push({ original: '', display: '' })
-  for (const [index, chunk] of chunks.entries()) {
+  if (!chunks.length && footer) chunks.push({ original: '', display: '', index: 0 })
+  const progress = options.tableProgress ?? { sent: [], rejected: [] }
+  let tracking = chunks.some(chunk => chunk.child !== undefined) || progress.rejected.length > 0
+  const confirmed = new Set(progress.sent)
+
+  async function confirm(uuid: string) {
+    confirmed.add(uuid)
+    if (tracking) {
+      progress.sent = [...confirmed]
+      await options.saveTableProgress?.()
+    }
+  }
+
+  async function deliver(body: string, signature: string, uuid: string, single = false): Promise<void> {
     assertDelivery(client, options)
-    const isLast = index === chunks.length - 1
+    if (confirmed.has(uuid)) return
+    if (!progress.rejected.includes(uuid)) {
+      try {
+        responses.push(await sendCardReply(client, messageId, () => JSON.stringify(validateElementIds(resultCard(body, signature))), uuid))
+        return confirm(uuid)
+      } catch (error) {
+        if (!tableLimit(error)) throw error
+        tracking = true
+        progress.sent = [...confirmed]
+        progress.rejected.push(uuid)
+        await options.saveTableProgress?.()
+      }
+    }
+
+    // Never retry the same rejected payload. Only this card can change shape.
+    const parts = single ? [body] : splitTables(body, 1)
+    if (parts.length > 1) {
+      for (const [i, part] of parts.entries()) {
+        await deliver(part, i === parts.length - 1 ? signature : '', deliveryUuid(uuid, key => [key, 'single', i, part]), true)
+      }
+      return
+    }
+    await deliverPlain(body, signature, uuid)
+  }
+
+  async function deliverPlain(body: string, signature: string, uuid: string) {
+    const plain = (value: string) => value.replace(/<(?=\/?at(?:\s|>))/gi, '＜')
+    const lines = textChunksWithSignature(plain(body), signature ? '\n\n────────\n' + plain(signature) : '')
+    for (const [i, line] of lines.entries()) {
+      const id = deliveryUuid(uuid, key => [key, 'plain', i, line])
+      if (confirmed.has(id)) continue
+      try {
+        responses.push(await sendTextReply(client, messageId, line, id, options))
+      } catch (error) {
+        if (tableLimit(error)) throw permanentError('飞书拒收表格内容', 'CARD_TABLE_LIMIT')
+        throw error
+      }
+      await confirm(id)
+    }
+  }
+
+  for (const [position, chunk] of chunks.entries()) {
+    const isLast = position === chunks.length - 1
     const finalFooter = isLast ? displayedFooter : ''
     if (!chunk.display && !finalFooter) continue
     const sourceFooter = isLast ? footer : ''
     const fingerprints = sourceFingerprint || (isLast && footerFingerprint) ? [sourceFingerprint, isLast ? footerFingerprint : undefined] : []
-    const uuid = deliveryUuid(options.deliveryKey, key => [key, messageId, index, chunk.original, legacy ? sourceFooter : finalFooter, ...fingerprints])
-    responses.push(await sendCardReply(client, messageId, () => JSON.stringify(validateElementIds(resultCard(chunk.display, finalFooter))), uuid))
+    const uuid = deliveryUuid(options.deliveryKey, key => [key, messageId, chunk.index, chunk.original, legacy ? sourceFooter : finalFooter, ...fingerprints])
+    const id = chunk.child === undefined ? uuid : deliveryUuid(uuid, key => [key, 'table', chunk.child, chunk.display])
+    if (chunk.plain) await deliverPlain(chunk.display, finalFooter, id)
+    else await deliver(chunk.display, finalFooter, id)
   }
   return responses
 }
