@@ -30,11 +30,13 @@ dsh-feishu-bridge/
 │   │   ├── python-environment.md             # Python 脚本与依赖管理
 │   │   ├── user-preferences.md               # 用户沟通偏好
 │   │   └── worktree-workflow.md              # Git worktree 工作流的兼容入口
-│   └── scripts/init-project/
-│       ├── README.md                         # 初始化说明
-│       ├── init-unix.sh                     # macOS／Linux 入口
-│       ├── init-windows.ps1                  # Windows PowerShell 入口
-│       └── initialize.py                     # 软链接和虚拟环境的共享实现
+│   └── scripts/
+│       ├── check-merge.mjs                   # 只读合并预检
+│       └── init-project/
+│           ├── README.md                     # 初始化说明
+│           ├── init-unix.sh                  # macOS／Linux 入口
+│           ├── init-windows.ps1               # Windows PowerShell 入口
+│           └── initialize.py                 # 软链接和虚拟环境的共享实现
 ├── .github/
 │   ├── scripts/npm-version.mjs               # npm 发布版本与标签分配
 │   └── workflows/ci.yml                      # 类型检查、打包测试与 npm 发布
@@ -58,6 +60,7 @@ dsh-feishu-bridge/
 │   ├── client.ts                             # DSH Web 配置页入口
 │   └── questions/                            # 会话提问和计划评审
 ├── test/
+│   ├── merge-check.test.js                   # 合并预检及退出状态测试
 │   ├── npm-version.test.js                   # 发布版本与标签规则测试
 │   ├── package.test.js                       # npm 归档及离线安装测试
 │   └── run-scenario.mjs                      # 按业务场景编号运行指定测试文件

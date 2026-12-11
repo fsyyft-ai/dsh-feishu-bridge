@@ -36,6 +36,7 @@
     "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.client.json --noEmit",
     "test": "npm run build && c8 --all --src dist --include \"dist/**/*.js\" --100 --per-file node --test \"test/**/*.test.js\"",
     "test:scenario": "npm run build && node test/run-scenario.mjs",
+    "merge:check": "node .agents/scripts/check-merge.mjs",
     "prepack": "npm run build && node .github/scripts/minify-dist.mjs",
     "release:pre": "node .github/scripts/npm-version.mjs --local-pre",
     "release:sync": "node .github/scripts/npm-version.mjs --sync"
