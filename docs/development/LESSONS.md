@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT
 
 <!-- BEGIN GENERATED LESSONS -->
 
-<!-- sha256 822b3a04b02fc9abcaf72de787a8779ae666c9e62aef91ac8cce395bd25e83ba -->
+<!-- sha256 a38db9ab36f98f0d8b421ed3dc7c8736a1ef465acee71091a7afeb40ca6ebedc -->
 
 ## 教训摘要
 
@@ -33,6 +33,9 @@ SPDX-License-Identifier: MIT
 - [L000017](lessons/L000017.md) 停止请求跨连接时分开处理轮次结算和原消息确认 · 异步时序 · P3 · 接受 · 未开始 · 设计、开发、测试 · 宿主已接受停止请求，原消息的初次回复或目标轮结束仍在等待，期间飞书连接可能替换时适用。
 - [L000018](lessons/L000018.md) 模型选择卡取得有效消息回执后再替换文字序号 · 状态一致性 · P3 · 接受 · 未开始 · 开发、测试、评审 · 用户可通过卡片或文字序号选择模型，文字序号取自最近一次成功发送的列表时适用。
 - [L000019](lessons/L000019.md) 缩写显示路径时逐字保留跨行链接目标和含撇号的网址 · 验证缺口 · P3 · 接受 · 未开始 · 设计、开发、测试 · 出站正文同时包含可缩写的本地目录和必须原样保留的链接目的地时适用。
+- [L000020](lessons/L000020.md) 区分下一轮排队和本轮插入，按实际认领维护飞书回传归属 · 状态一致性 · P3 · 接受 · 未开始 · 设计、开发、测试、评审 · 同一会话的飞书任务正在运行，桌面输入可以排到下一轮，也可以插到当前轮，且宿主分别报告入队、认领和消息事件时适用。
+- [L000021](lessons/L000021.md) 按请求标识维护跟进中的等待项，逐笔结算后再刷新状态 · 状态一致性 · P3 · 接受 · 未开始 · 设计、开发、测试 · 当前轮跟进从历史事件恢复并继续消费实时事件，同一轮可能同时有多笔工具审批、待答或计划评审时适用。
+- [L000022](lessons/L000022.md) 用独立清单核对飞书与 Lark 表情候选、顺序和差集 · 验证缺口 · P3 · 接受 · 未开始 · 开发、测试、评审 · 客户端根据供应商目录生成选项，并按平台差集过滤候选，同时保留已保存值或草稿中的目录外选项时适用。
 
 ## 子系统导航
 
@@ -44,7 +47,7 @@ SPDX-License-Identifier: MIT
 
 ### bridge-configuration
 
-配置与诊断 · 暂无专属教训
+配置与诊断 · [L000022](lessons/L000022.md)
 
 ### startup-notification
 
@@ -52,7 +55,7 @@ SPDX-License-Identifier: MIT
 
 ### chat-message-delivery
 
-聊天消息与结果回传 · [L000016](lessons/L000016.md)、[L000019](lessons/L000019.md)
+聊天消息与结果回传 · [L000016](lessons/L000016.md)、[L000019](lessons/L000019.md)、[L000020](lessons/L000020.md)
 
 ### feishu-send-tool
 
@@ -68,11 +71,11 @@ Agent 主动发送 · [L000004](lessons/L000004.md)、[L000014](lessons/L000014.
 
 ### session-questions
 
-会话关注与待答 · [L000006](lessons/L000006.md)、[L000007](lessons/L000007.md)
+会话关注与待答 · [L000006](lessons/L000006.md)、[L000007](lessons/L000007.md)、[L000021](lessons/L000021.md)
 
 ### session-approvals
 
-工具权限审批 · 暂无专属教训
+工具权限审批 · [L000021](lessons/L000021.md)
 
 ### session-stop-and-queue
 
@@ -80,7 +83,7 @@ Agent 主动发送 · [L000004](lessons/L000004.md)、[L000014](lessons/L000014.
 
 ### session-follow
 
-会话跟进 · 暂无专属教训
+会话跟进 · [L000020](lessons/L000020.md)、[L000021](lessons/L000021.md)
 
 ### session-supplement
 
