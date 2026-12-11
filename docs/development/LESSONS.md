@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT
 
 <!-- BEGIN GENERATED LESSONS -->
 
-<!-- sha256 2fc2b5a79c3653c17738c63657c14f30e36b8628b5cd24f14d4a16675eaa681f -->
+<!-- sha256 bad7456f55658c5afa71dfdddbce64d11c62f4b2d5a41290b80f3fdd562d78e8 -->
 
 ## 教训摘要
 
@@ -45,6 +45,8 @@ SPDX-License-Identifier: MIT
 - [L000029](lessons/L000029.md) 运行目录迁移分别验证重命名前的空目标竞争与发布后异常 · 验证缺口 · P3 · 接受 · 未开始 · 设计、开发、测试、评审 · 在临时目录完成迁移后，用重命名一次发布到可能被其他实例创建的目标目录时适用。
 - [L000030](lessons/L000030.md) 合并预检按当前任务引用解释包含关系并核对示例输出 · 验证缺口 · P3 · 接受 · 未开始 · 开发、测试、评审、合并 · 已审提交 H 与可移动的任务引用可能不同，且预检和调用示例都向执行者报告合入状态时适用。
 - [L000031](lessons/L000031.md) 历史教训兼容读取与新稿登记分开校验决定和实施状态 · 状态一致性 · P3 · 接受 · 未开始 · 设计、开发、测试、评审 · 登记工具兼容已有旧版教训，同时允许旧格式草稿申请新编号时适用。
+- [L000032](lessons/L000032.md) 异常通知与失败回传合并时，分别核对投递条数和卡内字段次数 · 验证缺口 · P3 · 接受 · 未开始 · 开发、测试、评审 · 同一聊天既应收到任务失败回传，又订阅了该会话的异常通知，两个来源共用一张交互卡，且完整失败正文还用于回退和重发时适用。
+- [L000033](lessons/L000033.md) 从卡片切换会话时分别核对绑定 ID、可读标题和返回点 · 状态一致性 · P3 · 接受 · 未开始 · 设计、开发、测试、评审 · 待答列表、问答、计划评审或异常卡通过共享入口切换会话，宿主标题可能缺失、滞后或等于会话 ID，重复选择同一会话还需保留返回位置时适用。
 
 ## 子系统导航
 
@@ -64,7 +66,7 @@ SPDX-License-Identifier: MIT
 
 ### chat-message-delivery
 
-聊天消息与结果回传 · [L000016](lessons/L000016.md)、[L000019](lessons/L000019.md)、[L000020](lessons/L000020.md)、[L000023](lessons/L000023.md)、[L000024](lessons/L000024.md)、[L000026](lessons/L000026.md)、[L000027](lessons/L000027.md)
+聊天消息与结果回传 · [L000016](lessons/L000016.md)、[L000019](lessons/L000019.md)、[L000020](lessons/L000020.md)、[L000023](lessons/L000023.md)、[L000024](lessons/L000024.md)、[L000026](lessons/L000026.md)、[L000027](lessons/L000027.md)、[L000032](lessons/L000032.md)
 
 ### feishu-send-tool
 
@@ -72,15 +74,15 @@ Agent 主动发送 · [L000004](lessons/L000004.md)、[L000014](lessons/L000014.
 
 ### session-navigation
 
-工作区与会话导航 · [L000005](lessons/L000005.md)、[L000008](lessons/L000008.md)、[L000009](lessons/L000009.md)、[L000011](lessons/L000011.md)、[L000012](lessons/L000012.md)、[L000013](lessons/L000013.md)、[L000025](lessons/L000025.md)
+工作区与会话导航 · [L000005](lessons/L000005.md)、[L000008](lessons/L000008.md)、[L000009](lessons/L000009.md)、[L000011](lessons/L000011.md)、[L000012](lessons/L000012.md)、[L000013](lessons/L000013.md)、[L000025](lessons/L000025.md)、[L000033](lessons/L000033.md)
 
 ### session-models
 
-会话模型切换 · [L000018](lessons/L000018.md)
+会话模型切换 · [L000018](lessons/L000018.md)、[L000033](lessons/L000033.md)
 
 ### session-questions
 
-会话关注与待答 · [L000006](lessons/L000006.md)、[L000007](lessons/L000007.md)、[L000021](lessons/L000021.md)
+会话关注与待答 · [L000006](lessons/L000006.md)、[L000007](lessons/L000007.md)、[L000021](lessons/L000021.md)、[L000032](lessons/L000032.md)、[L000033](lessons/L000033.md)
 
 ### session-approvals
 
@@ -92,7 +94,7 @@ Agent 主动发送 · [L000004](lessons/L000004.md)、[L000014](lessons/L000014.
 
 ### session-follow
 
-会话跟进 · [L000020](lessons/L000020.md)、[L000021](lessons/L000021.md)
+会话跟进 · [L000020](lessons/L000020.md)、[L000021](lessons/L000021.md)、[L000032](lessons/L000032.md)
 
 ### session-supplement
 
