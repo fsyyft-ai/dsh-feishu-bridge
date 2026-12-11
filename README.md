@@ -111,7 +111,9 @@ SPDX-License-Identifier: MIT
 
 ## 从源码开发
 
-克隆仓库后，按[项目初始化说明](.agents/scripts/init-project/README.md)建立本地 Agent 入口和 Python 环境。准备 Node.js 24 或更新版本及 Git LFS，获取 LFS 资源后，在仓库根目录安装依赖并运行检查。构建、本地挂载和发布步骤见[插件开发规则](.agents/rules/plugin-development.md)。
+开始修改或评审前，请阅读[开发与验收规范](docs/development/README.md)。
+
+克隆仓库后，按[项目初始化说明](.agents/scripts/init-project/README.md)建立本地 Agent 入口和 Python 环境。需要执行完整代码检查时，准备 Node.js 24 或更新版本及 Git LFS，在仓库根目录运行以下命令。构建、本地挂载和发布步骤见[插件开发规则](.agents/rules/plugin-development.md)。
 
 ```bash
 git lfs install
