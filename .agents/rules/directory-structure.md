@@ -43,6 +43,7 @@ dsh-feishu-bridge/
 ├── docs/
 │   ├── development/
 │   │   ├── README.md                        # 人和 Agent 共用的开发与验收规范
+│   │   ├── baseline-sync.md                  # 目标基线同步与重新验收
 │   │   ├── feishu-integration-testing.md     # 真实飞书联调的共用准备与取证
 │   │   ├── independent-review.md            # 独立 Agent 评审指南与结论模板
 │   │   └── subsystems/                      # 子系统说明与编写模板
