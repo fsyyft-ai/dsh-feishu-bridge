@@ -183,8 +183,13 @@ class Progress(unittest.TestCase):
         self.call(special, True)
         self.assertEqual(app.load(self.ledger)['cursor']['end'], self.sha[100])
         clean = self.draft('clean', 'incremental', None, 150)
+        source = acceptance / 'clean.json'
+        data = json.loads(source.read_text())
+        data['evidence'][0].update(result='通过', reference='保留线程字段，目标与预期一致')
+        source.write_text(json.dumps(data))
         path = Path(clean['files']['R00003'])
-        path.write_text(path.read_text().replace('核对完成', '重叠区间已核对，未发现新事件'))
+        path.write_text(path.read_text().replace('A 失败', 'A 通过')
+                        .replace('核对完成', '重叠区间已核对，未发现新事件'))
         self.assertEqual(clean['commits'], self.sha[101:151])
         self.assertEqual(clean['ids'], ['R00003'])
         self.call(clean, True)
@@ -198,8 +203,12 @@ class Progress(unittest.TestCase):
         self.assertEqual(len(row['checkSources']), 2)
         self.assertEqual(row['recommendation']['level'], 'P3')
         target = docs / 'LESSONS.md'
+        expected = target.read_bytes()
+        self.assertIn(b'L000001', expected)
+        self.assertNotEqual(expected, before)
         target.write_bytes(before)
         app.lesson_index.index(docs, write=True)
+        self.assertEqual(target.read_bytes(), expected)
         snapshot = target.read_bytes(), target.stat().st_mtime_ns
         app.lesson_index.index(docs, write=True)
         self.assertEqual((target.read_bytes(), target.stat().st_mtime_ns), snapshot)
