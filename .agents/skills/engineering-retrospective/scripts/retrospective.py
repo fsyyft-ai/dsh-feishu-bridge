@@ -18,6 +18,7 @@ import tempfile
 
 from git_range import _git, history, mechanical
 import lesson_index
+from lesson_selection import selection
 from lesson_stats import check_source, statistics, validate_record
 
 FOLDERS = {'R': 'retrospectives', 'L': 'lessons'}
@@ -352,7 +353,8 @@ def main():
     统计遇到未完成登记时停止，避免将已发布的部分记录作为完整结果。
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('request', help='请求 JSON 路径，或 stats、query、check、rebuild')
+    parser.add_argument('request', help='请求 JSON 路径，或 stats、query、select、check、rebuild')
+    parser.add_argument('--plan', help='select 的本地核查输入 JSON')
     filters = ('subsystem', 'keyword', 'stage', 'category', 'path', 'symbol')
     for name in filters:
         parser.add_argument('--' + name, action='append', default=[])
@@ -362,14 +364,18 @@ def main():
     require(Path(git('rev-parse', '--show-toplevel')).resolve() == root, '请从工作树根目录运行')
     common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
     terms = [term for name in filters for term in getattr(args, name)]
+    require((args.request == 'select') == bool(args.plan), '仅 select 需要 --plan')
     require(not terms or (args.request == 'query' and all(t.strip() for t in terms)), '查询参数仅用于 query 且不能为空')
     docs = root / 'docs/development'
     ledger = common / 'engineering-retrospective.json'
-    if args.request in ('stats', 'query', 'check'):
+    if args.request in ('stats', 'query', 'check', 'select'):
         require(not args.write, '统计、查询与校验仅支持只读')
         if ledger.exists():
             require(not any(r['status'] == 'pending' for r in load(ledger)['runs'].values()), '存在中断的运行，请先续跑')
-        result = statistics(docs, common / 'acceptance') if args.request == 'stats' else lesson_index.command(docs, args)
+        if args.request == 'select':
+            result = selection(docs, common / 'acceptance', load(Path(args.plan)))
+        else:
+            result = statistics(docs, common / 'acceptance') if args.request == 'stats' else lesson_index.command(docs, args)
     elif args.write:
         import fcntl
         with (common / 'engineering-retrospective.lock').open('a') as lock:

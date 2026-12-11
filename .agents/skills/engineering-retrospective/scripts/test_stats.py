@@ -58,6 +58,79 @@ class LessonStatistics(unittest.TestCase):
         """重新扫描隔离目录并返回默认教训的统计明细。"""
         return statistics(self.docs, self.acceptance)["lessons"]["L000001"]
 
+    def staged(self, entries, **changes):
+        """以固定工作单、最终评审版本和独立核查章节重新生成隔离验收记录。"""
+        self.acceptance.mkdir(exist_ok=True)
+        section = dict(mode="普通", basis="同路径回归", entries=entries)
+        data = dict(workOrder=dict(id="W"), review=dict(T="a" * 40, H="c" * 40, build="B2"),
+                    evidence=[], lessonChecks=section)
+        data.update(changes)
+        (self.acceptance / "staged.json").write_text(json.dumps(data), encoding="utf-8")
+        return statistics(self.docs, self.acceptance)
+
+    def entry(self, **changes):
+        """返回单条可重写的历史核查，初始版本早于最终独立评审版本。"""
+        row = dict(id="E1", lessonIds=["L000001"], stage="开发", action="断言轮次一致",
+                   T="a" * 40, H="b" * 40, build="B1", result="失败", reference="模拟断言行 8",
+                   checkedAt="2026-01-01")
+        return dict(row, **changes)
+
+    def test_stage_progression(self):
+        """仅读取不计，失败开始计次，复验和独立评审保留版本且同单不重复计数。"""
+        self.lesson("L000002")
+        entries = [self.entry(id="R", result="仅读取", action="阅读适用条件"), self.entry(),
+                   self.entry(id="E2", stage="复验", H="c" * 40, build="B2", result="通过",
+                              checkedAt="2026-01-02", lessonIds=["L000001", "L000002"]),
+                   self.entry(id="E3", stage="独立评审", H="c" * 40, build="B2", result="通过",
+                              checkedAt="2026-01-03", reference="独立复核行 4")]
+        for size, count in enumerate([0, 1, 1, 1], start=1):
+            result = self.staged(entries[:size])
+            self.assertEqual(result["warnings"], [])
+            lesson = result["lessons"]["L000001"]
+            self.assertEqual(lesson["checks"], count)
+            self.assertEqual(len(lesson["checkSources"]), size)
+            self.assertIsNone(lesson["occurrences"])
+            self.assertEqual(lesson["references"], 0)
+            for source, original in zip(lesson["checkSources"], entries):
+                expected = {k: v for k, v in original.items() if k != "lessonIds"}
+                self.assertEqual(source, dict(expected, file="staged.json", workOrderId="W", mode="普通",
+                                              basis="同路径回归", counted=original["result"] != "仅读取"))
+        self.assertEqual(result["lessons"]["L000002"]["checks"], 1)
+        with self.assertRaises(ValueError):
+            check_source(self.acceptance, "staged.json", "E1")
+
+    def test_legacy_and_staged_share_order(self):
+        """保留旧来源日期和新阶段行，并验证同一工作单跨格式、跨文件仅核查一次。"""
+        self.evidence(checkedAt="2025-06-30")
+        rows = [self.entry(id="A", stage="提交前", T="a" * 64, H="b" * 64),
+                self.entry(id="B", result="跳过"), self.entry(id="C", result="未验证")]
+        section = dict(mode="严格", basis="明确要求严格", entries=rows)
+        result = self.staged([], lessonChecks=section)
+        self.assertEqual(result["warnings"], [])
+        lesson = result["lessons"]["L000001"]
+        self.assertEqual(lesson["checks"], 1)
+        self.assertEqual(lesson["checkSources"][0]["checkedAt"], "2025-06-30")
+        self.assertEqual([s["counted"] for s in lesson["checkSources"]], [True, True, False, False])
+
+    def test_invalid_section_or_stage(self):
+        """无效章节、重复编号和坏行只产生警告，保留独立有效的未执行项。"""
+        for change in (dict(lessonChecks=None), dict(workOrder={}), dict(lessonChecks=dict(mode="普通")),
+                       dict(lessonChecks=dict(mode="其他", basis="模拟", entries=[])),
+                       dict(lessonChecks=dict(mode="严格", basis="模拟", entries={}))):
+            result = self.staged([], **change)
+            self.assertIn("staged.json/lessonChecks", result["warnings"][0])
+            self.assertIsNone(result["lessons"]["L000001"]["checks"])
+        invalid = [None, {}, self.entry(), self.entry()]
+        for number, change in enumerate((dict(stage="猜测"), dict(lessonIds=[]), dict(lessonIds=["L999999"]),
+                                         dict(lessonIds=["L1"]), dict(result="完成"), dict(action=" "),
+                                         dict(T="a" * 7), dict(H="g" * 40), dict(H="0" * 40),
+                                         dict(checkedAt="2025-02-29"), dict(checkedAt="20260101"))):
+            invalid.append(self.entry(id=f"bad-{number}", **change))
+        report = self.staged(invalid + [self.entry(id="ok", result="跳过")])
+        self.assertEqual(len(report["warnings"]), len(invalid))
+        self.assertEqual(report["lessons"]["L000001"]["checks"], 0)
+        self.assertEqual(len(report["lessons"]["L000001"]["checkSources"]), 1)
+
     def test_three_independent_counts_and_replay(self):
         """验证同一事件、两份实质引用和同单三份核查重算后始终为 1、2、1。"""
         self.evidence(result="失败")

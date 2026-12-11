@@ -9,7 +9,8 @@
 
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
+from datetime import date
 from pathlib import Path
 
 
@@ -113,9 +114,11 @@ def validate_record(text: str, kind: str) -> dict:
     return data
 
 
-def _acceptance(directory, name):
-    """从验收目录 directory 读取直属文件 name，返回工作单标识与证据行索引。
+def _acceptance(directory, name, *, include_checks=False):
+    """读取直属验收文件，默认返回工作单标识与证据行索引。
 
+    统计时传入 include_checks 额外取得同一次读取的完整记录，避免两次读取
+    之间文件发生变化。独立核查条目不能用作原有 evidence.id 的取证来源。
     索引键为文件内唯一的 evidence.id。旧记录可缺少工作单标识，此时返回
     None 作为首项。符号链接、文件读取失败、JSON 无效、证据数组缺失或
     证据编号有歧义时抛出 ValueError，避免同名证据覆盖先前结果。
@@ -138,7 +141,67 @@ def _acceptance(directory, name):
             raise ValueError(f"{name} evidence.id 缺失或重复")
         index[row["id"]] = row
     order = data.get("workOrder")
-    return order.get("id") if isinstance(order, dict) else None, index
+    pair = (order.get("id") if isinstance(order, dict) else None, index)
+    return (*pair, data) if include_checks else pair
+
+
+def _valid_day(value):
+    """仅接受真实的 YYYY-MM-DD 日期，排除周历、紧凑日期和非字符串。"""
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except (ValueError, TypeError):
+        return False
+
+
+def _stage_sources(data, name, order, lessons, warnings):
+    """按核查章节中的原顺序生成教训编号和对应来源，保留不同历史版本。
+
+    Args:
+        data: 含可选 lessonChecks 章节的验收记录。
+        name: 脱敏后的验收文件名，用于定位错误和实际依据。
+        order: 跨阶段稳定的工作单标识。
+        lessons: 本次扫描得到的正式教训字典。
+        warnings: 接收章节或行级警告的列表。
+
+    Yields:
+        每个关联编号及其来源。重复行号的全部记录、未知关联和无效版本均
+        不参与统计。有效的仅读取、跳过和未验证条目保留，counted 为假。
+    """
+    if "lessonChecks" not in data:
+        return
+    section = data["lessonChecks"]
+    if (not isinstance(section, dict) or not _string(order) or not _string(section.get("basis"))
+            or section.get("mode") not in ("普通", "严格") or not isinstance(section.get("entries"), list)):
+        warnings.append(f"{name}/lessonChecks 缺有效工作单、模式、选取依据或核查数组")
+        return
+    entries = section["entries"]
+    counts = Counter(row["id"] for row in entries if isinstance(row, dict) and _string(row.get("id")))
+    fields = ("id", "stage", "action", "T", "H", "build", "result", "reference", "checkedAt")
+    for pos, row in enumerate(entries):
+        try:
+            if not isinstance(row, dict) or not all(_string(row.get(k)) for k in fields):
+                raise ValueError("核查字段缺失或不是有效字符串")
+            if counts[row["id"]] != 1:
+                raise ValueError("核查 id 重复")
+            ids = _strings(row, "lessonIds")
+            if not ids or not set(ids) <= lessons.keys():
+                raise ValueError("lessonIds 为空或引用不存在的教训")
+            if row["stage"] not in ("开发", "提交前", "复验", "独立评审"):
+                raise ValueError("stage 无效")
+            if row["result"] not in ("通过", "失败", "仅读取", "未验证", "跳过"):
+                raise ValueError("result 无效")
+            if not _valid_day(row["checkedAt"]):
+                raise ValueError("checkedAt 需要有效的 YYYY-MM-DD 日期")
+            if (len(row["T"]) != len(row["H"]) or not all(
+                    re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", row[k]) and int(row[k], 16)
+                    for k in ("T", "H"))):
+                raise ValueError("T/H 需要同一格式的完整提交 SHA")
+        except ValueError as exc:
+            warnings.append(f"{name}/lessonChecks.entries[{pos}]: {exc}")
+            continue
+        for lesson in ids:
+            yield lesson, dict({k: row[k] for k in fields}, file=name, workOrderId=order,
+                               mode=section["mode"], basis=section["basis"], counted=_verified(row))
 
 
 def _verified(row):
@@ -201,7 +264,7 @@ def statistics(docs: Path, acceptance: Path) -> dict:
     checks = defaultdict(list)
     for path in sorted(acceptance.glob("*.json")):
         try:
-            order, rows = _acceptance(acceptance, path.name)
+            order, rows, data = _acceptance(acceptance, path.name, include_checks=True)
         except ValueError as exc:
             warnings.append(str(exc))
             continue
@@ -222,7 +285,12 @@ def statistics(docs: Path, acceptance: Path) -> dict:
                         or not _string(row.get("reference"))):
                     warnings.append(f"{path.name}/{key}: {lesson} 缺有效教训、工作单、结果或出处")
                     continue
-                checks[lesson].append(dict(source, workOrderId=order, counted=_verified(row)))
+                check = dict(source, workOrderId=order, counted=_verified(row))
+                if _valid_day(row.get("checkedAt")):
+                    check["checkedAt"] = row["checkedAt"]
+                checks[lesson].append(check)
+        for lesson, source in _stage_sources(data, path.name, order, lessons, warnings):
+            checks[lesson].append(source)
 
     result = {}
     for lesson, meta in lessons.items():

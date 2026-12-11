@@ -91,14 +91,7 @@ run_engineering_retrospective .agents/scripts/tmp/request.json --write
 run_engineering_retrospective stats
 ```
 
-统计每次从本工作树和公共 `acceptance/` 重算。5.6 在既有验收 JSON 中扩展 `workOrder.id` 为跨开发、复验、评审稳定的工作单标识，在实际执行核查的 `evidence[]` 行上增加 `lessonIds` 数组。以下仅为扩展字段片段，仍需保留原验收结构、版本与证据，不生成替代记录。
-
-```json
-{
-  "workOrder": {"id": "WO-X"},
-  "evidence": [{"id": "复验-A", "lessonIds": ["L000001"], "result": "失败", "reference": "脱敏报告中的断言位置"}]
-}
-```
+统计每次从本工作树和公共 `acceptance/` 重算。新记录按[经验教训核查示例](../baseline-sync.md#经验教训核查)使用同一份验收 JSON 的 `workOrder.id` 和 `lessonChecks.entries`。各阶段的动作、实际版本、结果、日期和出处保留在 `checkSources`。核查行编号在章节内唯一，不充当事件来源的 `evidence.id`。旧版 `evidence[].lessonIds` 仍可读取，新旧来源按相同工作单和 L 去重。日期未知不推测，选择时按[轮换规则](../README.md#模式与抽样)处理。顶层 `evidence` 继续按合并验收规则填写。
 
 | 每条 L 的输出 | 去重依据 |
 | --- | --- |
