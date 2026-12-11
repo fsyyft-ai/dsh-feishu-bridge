@@ -58,7 +58,7 @@ SPDX-License-Identifier: MIT
 | [`approval notices recheck pending state and authorization after observing a pending approval`](../../../test/bridge/bridge.test.js#L664) | 第二次查询改为无待审批，或在查询期间撤销原发起人授权。 | 两种情况各查询两次，均无通知。 |
 | [`stopping the bridge expires the delivered approval card and leaves the native approval live`](../../../test/bridge/bridge.test.js#L442) | 发送成功后停止桥接，再模拟点旧卡并在 DSH 允许。 | 原卡变成失效且无按钮，飞书回调失败，DSH 等待信号未中止，仍能返回允许。 |
 
-### 真实 DSH／飞书联调 15 · 在飞书私聊允许本次及拒绝
+### 场景 ⑮：在飞书私聊允许本次及拒绝
 
 1. 按[共用联调指南](../feishu-integration-testing.md)确认运行构建，使用已登录且获授权的测试私聊，优先复用独立的 `开发自动测试-` 会话。确认原绑定、卡片已开启、目标空闲且无排队，并能只读查看宿主审批事件及关联工具结果。选用已知会在该测试会话触发审批的可控只读操作。操作仅可读取隔离测试工作区中的合成数据，或向工具标准输出打印合成标记。例如已确认会触发审批时，可用 `printf '%s\n' 'APPROVAL-<批次>-PROBE'`。无法确认操作内容、作用域或审批前置条件时记录阻塞。
 2. 用随机合成批次号标记普通消息 A，要求只执行一次所选操作，回报工具结果后结束。确认宿主 `approval/asked` 和飞书私聊「DSH 请求工具权限」卡对应 A。核对卡上可见的工具、操作和目录符合该次测试，再点「允许本次」。保存页面实际显示的提交提示及原卡终态。预期原卡显示「已允许本次 · 飞书」且无操作按钮，DSH 在同轮同一请求仅记录一次 `allowed-once`，关联工具成功，最终结果按飞书回复关联指向 A。

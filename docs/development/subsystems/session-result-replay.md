@@ -53,7 +53,7 @@ SPDX-License-Identifier: MIT
 | [`shutdown between outbox commit and result delivery preserves a replayable result`](../../../test/bridge/bridge.test.js#L3538) | 用门闩卡住包含待发正文的状态文件 `rename()`，开始停止桥接后才释放门闩。重启后发送 `/resend source`。 | 停止时原消息下无正文，磁盘记录 `resultSent === false`。重发后原消息下出现 `answer waits for replay`，宿主提示词提交仍为一次。 |
 | [`a retained one-turn follow can be resent after restart and closes its original card`](../../../test/bridge/follow-command.test.js#L748) | 在私聊用 `/follow` 跟进运行轮次，模拟结果发送失败并等待后台任务完成。重启解除故障，发 `/resend retained-follow`。 | 原进度卡先更新为「结果待重发」。重发后原 `/follow` 消息下的目标正文回复计数恰增一，原卡更新为「本轮跟进结束」，宿主提示词提交数组为空。 |
 
-### 真实 DSH／飞书联调 11 · 重发已送达结果与未知记录
+### 场景 ⑪：重发已送达结果与未知记录
 
 1. 按[共用联调指南](../feishu-integration-testing.md)确认运行构建，使用已登录且获授权的测试私聊，优先复用独立的 `开发自动测试-` 会话。用 `/status` 确认绑定正确、空闲且无排队，定位可只读核对的 DSH 轮次记录。若缺少前置条件，记录阻塞。整个用例由 Agent 在飞书操作，DSH 用于只读取证。
 2. 用随机合成批次号发送普通消息 `RESEND-<批次>-A。直接回复 RESEND-<批次>-RESULT。`。在 DSH 确认 A 仅运行一轮并完成，在飞书确认 A 原消息下已经收到一条带结果标记的短正文。等待结果投递结束后再重发，保留首次的正文计数和回复关联。若该结果实际含已送达附件，同时记录附件数量。

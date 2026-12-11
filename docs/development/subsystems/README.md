@@ -58,12 +58,18 @@ SPDX-License-Identifier: MIT
 
 这些步骤从获授权的飞书测试私聊或测试群发起，DSH 侧使用只读会话证据。记录中的运行环境为 DSH `0.3.0-rc.1` 和桌面测试 profile 已安装的飞书桥 `0.1.8-pre.r002`。插件 `dist/bridge.js` 的 SHA-256 为 `dfdd9c26ccb57942467cf96885dd578379dfe5fa045860829facb5a5e27a2530`。实际观察及未覆盖条件见各篇记录。
 
-| 清单编号 | 操作步骤及实测记录 |
+| 场景 | 操作步骤及实测记录 |
 | --- | --- |
-| 1–2 | [导航与绑定](session-navigation.md#真实联调记录) |
-| 3–6 | [私聊及群聊消息回传](chat-message-delivery.md#真实联调记录) |
-| 7–8 | [工具独立投递](feishu-send-tool.md#真实联调记录) |
-| 9 | [飞书发起的会话跟进](session-follow.md#真实联调记录) |
-| 10–11 | [当前轮补充](session-supplement.md#真实联调记录)、[结果重发](session-result-replay.md#真实联调记录) |
-| 12–14 | [模型选择](session-models.md#真实联调记录)、[关注与待答](session-questions.md#真实联调记录) |
-| 15–16 | [工具权限审批](session-approvals.md#真实联调记录)、[历史压缩](session-compaction.md#真实联调记录) |
+| 场景 ① 至场景 ② | [导航与绑定](session-navigation.md#真实联调记录) |
+| 场景 ③ 至场景 ④ | [私聊及群聊普通消息](chat-message-delivery.md#真实联调记录) |
+| 场景 ⑤（需要人工协助） | [私聊富文本与附件](chat-message-delivery.md#场景-⑤需要人工协助私聊入站图片与文件补测) |
+| 场景 ⑥（需要人工协助） | [群聊富文本与附件](chat-message-delivery.md#场景-⑥需要人工协助群富文本与内嵌图片补测) |
+| 场景 ⑦ 至场景 ⑧ | [工具独立投递](feishu-send-tool.md#真实联调记录) |
+| 场景 ⑨ | [飞书发起的会话跟进](session-follow.md#真实联调记录) |
+| 场景 ⑩ | [当前轮补充](session-supplement.md#真实联调记录) |
+| 场景 ⑪ | [结果重发](session-result-replay.md#真实联调记录) |
+| 场景 ⑫ | [模型选择](session-models.md#真实联调记录) |
+| 场景 ⑬ | [关注与待答查询](session-questions.md#真实联调记录) |
+| 场景 ⑭（需要人工协助） | [原生题卡与计划评审](session-questions.md#真实联调记录) |
+| 场景 ⑮ | [工具权限审批](session-approvals.md#真实联调记录) |
+| 场景 ⑯（需要人工协助） | [历史压缩](session-compaction.md#真实联调记录) |

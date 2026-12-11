@@ -64,7 +64,7 @@ SPDX-License-Identifier: MIT
 | [`/ps removes an unclaimed supplement when the live turn is aborted`](../../../test/bridge/bridge.test.js#L4192) | 发送 `/ps 只补给本轮`，保留模拟收件箱中的输入，不认领，直接注入第 1 轮的用户中止 `turn/end`。 | `send` 一次，收件箱先按非空 ID 找到同一输入对象。结束后移除调用参数恰为 `[[input.id]]`，收件箱大小为 0，`prompts` 为空。 |
 | [`/ps supplements a followed desktop turn while the same follow card and final route stay active`](../../../test/bridge/follow-command.test.js#L772) | 开卡跟进桌面第 1 轮后发送 `/ps 补充当前轮要求`。依次模拟收件箱插入、移除、认领和用户消息，发布公开进度并推进假定时器 1500 毫秒，然后结束第 1 轮并运行第 2 轮。 | `send` 一次，目标为 `next-step`，第三参数为 `false`，文字精确匹配，命令收到含「已提交」的回复。原卡最后一次更新含第 1 轮进度标记，第 1 轮结果对原 `/follow` 回复一次，对 `/ps` 回复零次。所有传输调用均无第 2 轮结果标记，`prompts` 为空。 |
 
-### 真实 DSH／飞书联调 10 · `/ps` 补充当前轮并保留普通队列
+### 场景 ⑩：`/ps` 补充当前轮并保留普通队列
 
 1. 按[共用联调指南](../feishu-integration-testing.md)确认运行构建，使用已登录且获授权的测试私聊，优先复用独立的 `开发自动测试-` 会话。记下原绑定和卡片设置，用 `/status` 确认目标空闲、排队为 0。确认可以只读查看 DSH 轮次事件，且目标能在无需审批的情况下执行无害等待。缺少前置条件时记录阻塞。
 2. 用同一随机合成批次号分别标记 A、B、C。在飞书发普通消息 A，例如 `PS-<批次>-A。执行 sleep 60，等待结束后直接回复 PS-<批次>-A-RESULT。` 从 DSH 确认 A 已被认领且等待工具仍在运行。发普通消息 B，例如 `PS-<批次>-B。直接回复 PS-<批次>-B-RESULT。` 再用 `/status` 核对排队由 0 变为 1。
