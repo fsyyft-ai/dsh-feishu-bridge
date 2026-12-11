@@ -121,6 +121,32 @@ class IndexTests(unittest.TestCase):
                 self.assertEqual(self.command()['results'][0]['rule'], 'docs/development/README.md' + suffix)
                 self.assertIn(f'[正式规范](../../docs/development/README.md{suffix})', self.target.read_text())
 
+    def test_decision_and_effective_rule(self):
+        """隔离模拟调整后接受、实施、合入三步，缺批准或缺合入依据不得提前公开条款。"""
+        (self.docs / 'README.md').write_text('## 正式条款\n')
+        rule = '[条款](../README.md#正式条款)'
+        agreed = dict(level='P1', decision='调整后接受', decisionRef='模拟意见', approvedScope='只改测试')
+        active = dict(agreed, implementation='进行中', workOrder='模拟单')
+        done = dict(active, implementation='已纳入规范', acceptanceRef='模拟验收通过',
+                    mergeRef='模拟合入位置', commit='a' * 40, rule=rule)
+        for changes in [dict(level='P0', implementation='进行中'), dict(level='P2', decision='采纳'),
+                        dict(level='P3', workOrder='未批准'), dict(agreed, approvedScope=' '),
+                        dict(active, rule=rule), dict(done, rule='未合入'), dict(done, rule='[条款](../README.md)'),
+                        dict(done, commit='0' * 40), dict(done, commit='abcd'),
+                        *[{k: v for k, v in done.items() if k != field}
+                          for field in ('decisionRef', 'workOrder', 'acceptanceRef', 'mergeRef', 'commit')]]:
+            self.lesson(**changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.command('rebuild')
+        self.assertEqual(self.target.read_bytes(), self.prefix + self.suffix)
+        for changes in [dict(level='P0', decision='不采纳', decisionRef='模拟决定', implementation='不适用'),
+                        agreed, active, done]:
+            self.lesson(**changes)
+            self.command('rebuild')
+            row = self.command()['results'][0]
+            self.assertEqual(row['rule'], 'docs/development/README.md#正式条款' if changes == done else None)
+            self.assertIn(f"{row['level']} · {row['decision']} · {row['implementation']}", self.target.read_text())
+
     def test_replace_failure(self):
         """发布失败应保留旧索引且清理临时文件。"""
         before = self.snapshot()

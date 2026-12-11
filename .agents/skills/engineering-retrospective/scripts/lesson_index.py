@@ -50,9 +50,12 @@ def rule_link(docs, body, meta):
     章节无链接表示尚未纳入正式规范。即使建议级别很高，也不能推导生效状态。
     """
     links = re.findall(r'\[[^\]]+\]\(([^)]+)\)', body)
+    effective = meta['implementation'] == '已纳入规范'
+    if effective:
+        ensure(len(links) == 1 and links[0].partition('#')[2], '已纳入规范须提供唯一章节锚点')
     if not links:
         return None
-    ensure(len(links) == 1 and meta['decision'] == '采纳' and meta['implementation'] == '已实施',
+    ensure(effective or (len(links) == 1 and meta['decision'] == '采纳' and meta['implementation'] == '已实施'),
            '正式规范链接必须唯一且教训已经采纳并实施')
     file, _, anchor = links[0].partition('#')
     target = (docs / 'lessons' / file).resolve()
@@ -125,7 +128,8 @@ def render(known, rows):
         key = row['id']
         rule = ' · [正式规范](../../' + row['rule'] + ')' if row['rule'] else ''
         lines.append(f"- [{key}](lessons/{key}.md) {plain(row['title'])} · {plain(row['category'])} · "
-                     f"{row['level']} · {plain('、'.join(row['stages']))} · {plain(row['condition'])}{rule}")
+                     f"{row['level']} · {row['decision']} · {row['implementation']} · "
+                     f"{plain('、'.join(row['stages']))} · {plain(row['condition'])}{rule}")
     lines.extend(['', '## 子系统导航', '', '通用教训见 [engineering](#engineering)。'])
     for slug, name in known.items():
         links = [f"[{r['id']}](lessons/{r['id']}.md)" for r in rows if slug in r['subsystems']]

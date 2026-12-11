@@ -13,6 +13,8 @@ from collections import Counter, defaultdict
 from datetime import date
 from pathlib import Path
 
+from lesson_upgrade import next_action, recommend, validate_upgrade
+
 
 def _unique(pairs):
     """将 JSON 解码器提供的键值对还原为字典，遇重复键抛出 ValueError。"""
@@ -91,13 +93,7 @@ def validate_record(text: str, kind: str) -> dict:
         raise ValueError("kind 只接受 R 或 L")
     for field in ("eventIds", "subsystems", "tags", "stages"):
         _strings(data, field)
-    for field, choices in {
-        "level": ("提示", "建议", "强制候选"),
-        "decision": ("待决", "采纳", "暂缓", "不采纳"),
-        "implementation": ("未开始", "进行中", "已实施", "不适用"),
-    }.items():
-        if data.get(field) not in choices:
-            raise ValueError(f"{field} 无效，允许值为 {choices}")
+    validate_upgrade(data)
     links = data.get("eventEvidence", [])
     if not isinstance(links, list):
         raise ValueError("eventEvidence 必须是数组")
@@ -309,6 +305,7 @@ def statistics(docs: Path, acceptance: Path) -> dict:
         # 保留各阶段的原始核查结果，仅在计算次数时合并同一工作单。
         orders = {item["workOrderId"] for item in checks[lesson] if item["counted"]}
         result[lesson] = dict(
+            recommendation=recommend(meta, confirmed, refs[lesson]), nextAction=next_action(meta),
             occurrences=len(confirmed) or None, references=len(refs[lesson]),
             checks=len(orders) if checks[lesson] else None,
             eventSources=events, pendingEvents=sorted(set(meta["eventIds"]) - confirmed),

@@ -75,6 +75,63 @@ class LessonStatistics(unittest.TestCase):
                    checkedAt="2026-01-01")
         return dict(row, **changes)
 
+    def test_major_requires_confirmed_fact(self):
+        """一次误发有实际证据才命中 P0。缺证、普通阅读及无效重大事件标记均不成立。"""
+        self.lesson(level='P3', majorEventIds=['W/E1'], eventEvidence=[self.link])
+        self.evidence(result='仅读取')
+        self.assertEqual(self.stats()['recommendation']['level'], 'P3')
+        self.evidence(result='失败', reference='合成误发回放，接收方错误')
+        self.assertEqual(self.stats()['recommendation'], dict(
+            level='P0', reasons=['重大事件 1 ≥ 1'], majorEventIds=['W/E1']))
+        for bad in ('W/E1', ['W/E2'], ['W/E1', 'W/E1']):
+            self.lesson(level='P3', majorEventIds=bad)
+            with self.assertRaisesRegex(ValueError, 'majorEventIds'):
+                self.stats()
+
+    def test_reference_boundaries_and_replay(self):
+        """同一事件被多份 R 实质引用时逐档升级，回放、旁注与重复统计不增计。"""
+        self.lesson(level='P3', eventEvidence=[self.link], decision='暂缓', decisionRef='模拟暂缓意见')
+        self.evidence()
+        self.review('R00006', [])
+        for number, expected in enumerate(['P3', 'P3', 'P2', 'P2', 'P1'], 1):
+            for _ in range(2):
+                self.review(f'R{number:05}', ['L000001'])
+                row = self.stats()
+                self.assertEqual((row['occurrences'], row['references']), (1, number))
+                self.assertEqual(row['recommendation']['level'], expected)
+                self.assertEqual(row['nextAction'], '无新依据不重复申请')
+        self.lesson(level='P0', eventEvidence=[self.link], majorEventIds=['W/E1'])
+        self.assertEqual(self.stats()['recommendation']['level'], 'P0')
+
+    def test_planning_requires_explicit_scope(self):
+        """接受后仅提示规划，重复统计不能写入实施单或自动改变已批准的范围。"""
+        self.lesson(level='P2', decision='调整后接受', decisionRef='模拟决定', approvedScope='仅核对字段')
+        before = {p: p.read_bytes() for p in self.docs.rglob('*.md')}
+        for _ in range(2):
+            self.assertIn('按批准范围另单规划', self.stats()['nextAction'])
+        self.assertEqual(before, {p: p.read_bytes() for p in self.docs.rglob('*.md')})
+        for decision, state in [('暂缓', '进行中'), ('待决', '不适用'), ('不采纳', '未开始')]:
+            self.lesson(level='P0', decision=decision, implementation=state)
+            with self.assertRaisesRegex(ValueError, 'implementation'):
+                self.stats()
+
+    def test_independent_recurrence_after_merge(self):
+        """生效后同类复发沿用原 L，增加有独立证据的事件，保留已合入事实。"""
+        ids, links = [], []
+        for number, expected in enumerate(['P3', 'P2', 'P1'], 1):
+            name = f'W{number}.json'
+            self.evidence(name, order=f'W{number}', result='失败')
+            ids.append(f'W{number}/E1')
+            links.append(dict(self.link, file=name, eventId=ids[-1]))
+            self.lesson(level='P3', eventIds=ids, eventEvidence=links, decision='接受',
+                        decisionRef='模拟批准', approvedScope='仅增加断言', workOrder='模拟单',
+                        implementation='已纳入规范', acceptanceRef='模拟验收', mergeRef='模拟合入',
+                        commit='a' * 40)
+            report = statistics(self.docs, self.acceptance)['lessons']
+            self.assertEqual(list(report), ['L000001'])
+            self.assertEqual(report['L000001']['recommendation']['level'], expected)
+            self.assertIn('沿用原 L', report['L000001']['nextAction'])
+
     def test_stage_progression(self):
         """仅读取不计，失败开始计次，复验和独立评审保留版本且同单不重复计数。"""
         self.lesson("L000002")
