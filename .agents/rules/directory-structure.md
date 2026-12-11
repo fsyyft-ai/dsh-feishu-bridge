@@ -57,7 +57,8 @@ dsh-feishu-bridge/
 │   └── questions/                            # 会话提问和计划评审
 ├── test/
 │   ├── npm-version.test.js                   # 发布版本与标签规则测试
-│   └── package.test.js                       # npm 归档及离线安装测试
+│   ├── package.test.js                       # npm 归档及离线安装测试
+│   └── run-scenario.mjs                      # 按业务场景编号运行指定测试文件
 ├── .editorconfig                             # 编码、换行和缩进约定
 ├── .gitattributes                            # Git LFS 等路径属性
 ├── .gitignore                                # 本地入口、依赖和产物忽略规则
