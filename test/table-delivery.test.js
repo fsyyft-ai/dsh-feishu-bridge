@@ -103,3 +103,17 @@ test('[DELIVERY-17] oversized rows keep their entire text and do not produce bro
   assert.ok(f.calls.every(c => c.kind === 'text' && Buffer.byteLength(JSON.stringify(c.text)) - 2 <= 8000))
   assert.equal(f.calls.map(c => c.text).join(''), row)
 })
+
+test('[DELIVERY-17] trailing line endings cannot separate a fitting row from its header', async () => {
+  for (const width of [7945, 7946]) {
+    const table = `|A|B|\n|---|---|\n|${'x'.repeat(width)}|b|`
+    for (const ending of ['\n', '\r\n']) {
+      const f = fixture()
+      await f.send(table + ending)
+      assert.equal(f.calls.length, 1)
+      assert.equal(f.calls[0].kind, 'interactive')
+      assert.equal(f.calls[0].text, table)
+      assert.equal(f.calls[0].footer, 'signature')
+    }
+  }
+})

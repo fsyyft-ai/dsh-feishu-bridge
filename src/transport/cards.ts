@@ -370,9 +370,11 @@ export function resultDeliveryChunks(text: string, legacy: boolean) {
     else {
       let child = 0
       for (const part of parts) {
-        // After whole-row pagination only an indivisible header/row can still overflow.
-        if (Buffer.byteLength(JSON.stringify(part.trim())) - 2 > 7968 && tableRanges(part).length) {
-          chunks.push({ original, display: part, index, child: child++, plain: true })
+        // An extra line ending can push a complete row past the byte budget.
+        if (Buffer.byteLength(JSON.stringify(part)) - 2 > 7968 && tableRanges(part).length) {
+          const compact = part.trim()
+          const plain = Buffer.byteLength(JSON.stringify(compact)) - 2 > 7968
+          chunks.push({ original, display: plain ? part : compact, index, child: child++, plain })
           continue
         }
         for (const piece of splitResultText(part, originalRange(part))) {
