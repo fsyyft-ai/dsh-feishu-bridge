@@ -12,6 +12,10 @@ SPDX-License-Identifier: MIT
 
 执行任务或协调子 Agent 时，先阅读 `.agents/rules/agent-orchestration.md`。
 
+## 开发工作流
+
+凡会修改仓库的任务（包括代码、测试、文档和配置），动手前必须阅读并执行 [Git worktree 工作流](rules/worktree-workflow.md)。
+
 ## 目录规则
 
 调整 Agent 文件、项目目录或资源存放位置时，先阅读 `.agents/rules/directory-structure.md`。
