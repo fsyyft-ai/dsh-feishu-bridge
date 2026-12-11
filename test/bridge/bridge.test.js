@@ -4835,10 +4835,11 @@ test('[SEND-13] restores actual receipts after bridge restart without restoring 
   assert.deepEqual(f.texts('after-restart'), ['after restart probe']);
 });
 
-async function openCompactHelp(f) {
+async function openCompactHelp(f, chatId = 'chat') {
   const trigger = 'compact-help';
-  await f.bridge.receive(message(trigger, '/help'));
-  const { buttons, ...event } = menuEvent(f, trigger);
+  await f.bridge.receive(message(trigger, '/help', { chatId }));
+  const { buttons, ...route } = menuEvent(f, trigger);
+  const event = { ...route, chatId };
   const click = value => f.bridge.onAction({ ...event, value });
   await click(buttons.find(button => button.id === 'maintenance'));
   await f.bridge.idle();
@@ -4938,6 +4939,32 @@ test('[COMPACT-04] another allowed operator and an expired menu cannot execute o
   await f.bridge.idle();
   assert.deepEqual(f.calls.slice(count), []);
   assert.deepEqual(executions, []);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[COMPACT-04] an authorized help button still compacts after rebinding the same session', async t => {
+  const f = await setup(t, { config: { enableFeishuCard: true } });
+  const { event, click, button } = await openCompactHelp(f);
+  const original = button();
+  const patches = () => f.calls.filter(call => call.kind === 'patch' && call.request.path.message_id === event.messageId);
+  const patchCount = patches().length;
+  const executed = [];
+  f.services.commands = { execute(agent, text) {
+    executed.push([agent, text]);
+    return { result: { kind: 'success', text: '原会话压缩完成' } };
+  } };
+
+  await f.bridge.receive(message('unbind-before-rebinding', '/unbind'));
+  assert.equal((await f.readState()).chats.chat?.sessionId, undefined);
+  await f.bridge.receive(message('rebind-original-session', '/switch s'));
+  assert.match(f.texts('rebind-original-session')[0], /会话：Session/);
+
+  assert.deepEqual(await click(original), { toast: { type: 'info', content: '正在处理，请稍候。' } });
+  await f.bridge.idle();
+  assert.deepEqual(executed, [[f.agent, '/compact']]);
+  assert.deepEqual(f.texts(event.messageId), ['原会话压缩完成']);
+  assert.ok(f.emojis(event.messageId).includes('Done'));
+  assert.equal(patches().length, patchCount);
   assert.deepEqual(f.prompts, []);
 });
 
@@ -5137,6 +5164,104 @@ test('[COMPACT-11] compact resolves the new binding after queued switching and h
   assert.deepEqual(routeIds, ['compact-switch', 'queued-compact', 'compact-status']);
   assert.deepEqual(f.texts('queued-compact'), ['完成新会话压缩']);
   assert.match(f.texts('compact-status')[0], /会话：Queue target/);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[COMPACT-11] text and help arbitrate by session before Host resolution and release on failure', { timeout: 5000 }, async t => {
+  const f = await setup(t, {
+    state: { chats: { ...stateWithBinding.chats, second: { sessionId: 's' }, third: { sessionId: 's2' } } },
+    config: { enableFeishuCard: true },
+  });
+  const { event, click, button } = await openCompactHelp(f, 'second');
+  const resolving = f.gate();
+  const compacting = f.gate();
+  const secondAgent = { status: 'idle', session: { id: 's2' } };
+  let resolutions = 0;
+  f.services.agents.get = id => id === 's2' ? secondAgent : undefined;
+  f.services.fileUploads = { async resolveAgent(id) {
+    assert.equal(id, 's');
+    if (++resolutions === 1) await resolving.wait(id);
+    return f.agent;
+  } };
+  const executions = [];
+  f.services.commands = { async execute(agent, text) {
+    executions.push([agent.session.id, text]);
+    if (text === '/compact first') {
+      await compacting.wait(agent.session.id);
+      throw new Error('宿主压缩失败');
+    }
+    return { result: { kind: 'success', text: '压缩完成' } };
+  } };
+  const cardReply = Promise.withResolvers();
+  f.hooks.reply = request => {
+    if (request.path.message_id === event.messageId) cardReply.resolve();
+    return ok();
+  };
+
+  const first = f.bridge.receive(message('first-chat-compact', '/compact first'));
+  assert.equal(await resolving.entered, 's');
+  assert.equal((await click(button())).toast.type, 'info');
+  await cardReply.promise;
+  const busy = '未执行：当前会话忙碌，不打断当前任务。';
+  assert.deepEqual(f.texts(event.messageId), [busy]);
+  assert.equal(resolutions, 1);
+  assert.deepEqual(executions, []);
+  assert.equal(f.emojis(event.messageId).includes('Done'), false);
+
+  resolving.release();
+  assert.equal(await compacting.entered, 's');
+  await f.bridge.receive(message('second-chat-text-compact', '/compact', { chatId: 'second' }));
+  assert.deepEqual(f.texts('second-chat-text-compact'), [busy]);
+  assert.equal(f.emojis('second-chat-text-compact').includes('Done'), false);
+  await f.bridge.receive(message('different-session-compact', '/compact', { chatId: 'third' }));
+  assert.deepEqual(f.texts('different-session-compact'), ['压缩完成']);
+  assert.deepEqual(executions, [['s', '/compact first'], ['s2', '/compact']]);
+
+  compacting.release();
+  await first;
+  assert.deepEqual(f.texts('first-chat-compact'), ['处理失败：宿主压缩失败']);
+  assert.equal((await click(button())).toast.type, 'info');
+  await f.bridge.idle();
+  assert.deepEqual(f.texts(event.messageId), [busy, '压缩完成']);
+  assert.deepEqual(executions, [['s', '/compact first'], ['s2', '/compact'], ['s', '/compact']]);
+  assert.equal(resolutions, 2);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[COMPACT-11] a cancelled help compact stays busy until the Host settles and then allows retry', { timeout: 5000 }, async t => {
+  const f = await setup(t, {
+    state: { chats: { ...stateWithBinding.chats, second: { sessionId: 's' } } },
+    config: { enableFeishuCard: true, compactTimeoutSeconds: 1 },
+  });
+  const { event, click, button } = await openCompactHelp(f);
+  const host = f.gate();
+  const executions = [];
+  f.services.commands = { async execute(agent, text, _args, signal) {
+    executions.push([agent, text]);
+    if (executions.length === 1) {
+      await host.wait(signal);
+      throw signal.reason;
+    }
+    return { result: { kind: 'success', text: '重试压缩完成' } };
+  } };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  assert.equal((await click(button())).toast.type, 'info');
+  const signal = await host.entered;
+  t.mock.timers.tick(1000);
+  assert.equal(signal.reason.name, 'CompactWaitTimeout');
+  await f.bridge.receive(message('compact-before-host-settles', '/compact', { chatId: 'second' }));
+  assert.deepEqual(f.texts('compact-before-host-settles'), ['未执行：当前会话忙碌，不打断当前任务。']);
+  assert.deepEqual(f.texts(event.messageId), []);
+  assert.deepEqual(executions, [[f.agent, '/compact']]);
+
+  host.release();
+  await f.bridge.idle();
+  assert.match(f.texts(event.messageId)[0], /已请求取消.*实际压缩结果需在 DSH 会话中查看/);
+  assert.equal(f.emojis(event.messageId).includes('Done'), false);
+  await f.bridge.receive(message('compact-after-host-settles', '/compact retry', { chatId: 'second' }));
+  assert.deepEqual(f.texts('compact-after-host-settles'), ['重试压缩完成']);
+  assert.deepEqual(executions, [[f.agent, '/compact'], [f.agent, '/compact retry']]);
   assert.deepEqual(f.prompts, []);
 });
 

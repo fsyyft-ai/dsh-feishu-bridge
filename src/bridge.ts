@@ -270,6 +270,10 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   const recentModelLists = new WeakMap<ChatBinding, { items: ModelItem[]; generation: number; bindingRevision?: symbol }>()
   const seen = new Set<string>()
   const outbox = new Map<string, RetainedResult>()
+  const resultDeliveries = new WeakMap<RetainedResult, Promise<void>>()
+  type ReplayAttempt = { result: WeakRef<RetainedResult>; delivered?: true }
+  const replayAttempts = new WeakMap<RetainedResult, ReplayAttempt>()
+  const replayCards = new WeakMap<NavigationMenu, ReplayAttempt>()
   const navigation = createNavigation()
   const confirmationReplies = new WeakMap<NavigationMenu, Map<string, NavigationReply & { cards: boolean }>>()
   const contaminated = new Set<string>()
@@ -305,6 +309,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   })
   const receiving = new Set<Promise<unknown>>()
   const chatQueues = new Map<string, Promise<unknown>>()
+  const compactingSessions = new Set<string>()
   let connection: FeishuConnection | undefined
   let workspaceSnapshot: WorkspaceSnapshot[] = []
   let sessionSnapshot: SessionSnapshot[] = []
@@ -738,6 +743,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       autoWatch(event)
       return reply
     }
+    if (name === 'unbind') return unbind(event.chatId)
     autoWatch(event)
     if (name === 'help') return helpText()
     if (name === 'workspaces' || name === 'workspace' || name === 'ws') return listWorkspaces(event.chatId)
@@ -745,7 +751,6 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (name === 'sessions' || name === 'list') return listSessions(event.chatId)
     if (name === 'status') return statusText(event.chatId)
     if (name === 'rename') return renameSession(event.chatId, arg)
-    if (name === 'unbind') return unbind(event.chatId)
     if (name === 'models') return showModels(event)
     if (name === 'model') return switchModelByText(event, arg)
     if (name === 'compact') return runSessionCommand(event, text)
@@ -1098,29 +1103,37 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   async function executeSessionCommand(event: MessageRoute, text: string, options: LiveConfig) {
-    const binding = chats.get(event.chatId)
-    if (!binding?.sessionId) return '还没有绑定会话。先发送 /workspaces，再用 /use <序号>。'
+    const sessionId = chats.get(event.chatId)?.sessionId
+    if (!sessionId) return '还没有绑定会话。先发送 /workspaces，再用 /use <序号>。'
     const commands = hostService(host, 'commands', 'execute')
     if (!commands) return '当前 DSH 没有斜杠命令服务，不能执行这条指令。'
-    const agent = await agentFor(binding.sessionId)
-    if (agent.status === 'running') return '未执行：当前会话忙碌，不打断当前任务。'
-    let executed
-    reactionStates.set(event.messageId, 'processing', options.reactionEmoji)
+    const busy = '未执行：当前会话忙碌，不打断当前任务。'
+    if (compactingSessions.has(sessionId)) return busy
+    // Claim before resolving the Agent so another chat cannot overtake this request.
+    compactingSessions.add(sessionId)
     try {
-      executed = await executeWithCommandTimeout(commands, agent, text, options.compactTimeoutSeconds, footerLifecycle.signal)
-    } catch (error) {
-      if (stopped) return undefined
-      if (error instanceof CompactWaitTimeout) {
-        await appendActivity({ kind: 'command-failed', messageId: event.messageId, sessionId: binding.sessionId, stage: 'command-execute', error: true, errorCode: 'COMPACT_TIMEOUT' })
-        return error.message
+      const agent = await agentFor(sessionId)
+      if (agent.status === 'running') return busy
+      let executed
+      reactionStates.set(event.messageId, 'processing', options.reactionEmoji)
+      try {
+        executed = await executeWithCommandTimeout(commands, agent, text, options.compactTimeoutSeconds, footerLifecycle.signal)
+      } catch (error) {
+        if (stopped) return undefined
+        if (error instanceof CompactWaitTimeout) {
+          await appendActivity({ kind: 'command-failed', messageId: event.messageId, sessionId, stage: 'command-execute', error: true, errorCode: 'COMPACT_TIMEOUT' })
+          return error.message
+        }
+        throw error
       }
-      throw error
+      if (executed === undefined) return `${text.split(/\s+/)[0]} 在这个会话里不可用。`
+      await flushSession(agent, sessionId, 'command-flush')
+      const result = executed.result ?? {}
+      if (result.kind !== 'success') throw new Error(result.text || '命令执行失败')
+      return { succeeded: true, text: result.text || '已执行。' }
+    } finally {
+      compactingSessions.delete(sessionId)
     }
-    if (executed === undefined) return `${text.split(/\s+/)[0]} 在这个会话里不可用。`
-    await flushSession(agent, binding.sessionId, 'command-flush')
-    const result = executed.result ?? {}
-    if (result.kind !== 'success') throw new Error(result.text || '命令执行失败')
-    return { succeeded: true, text: result.text || '已执行。' }
   }
 
   async function agentFor(sessionId: string) {
@@ -1780,11 +1793,32 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     Object.defineProperty(result, 'cardTask', { value: owned.cardTask?.then(() => { if (owned.card) result.card = owned.card }), enumerable: false })
     // Do not persist app credentials with results.
     result.config = { ackEmoji: owned.config.ackEmoji, reactionEmoji: owned.config.reactionEmoji, doneEmoji: owned.config.doneEmoji, enableFeishuCard: owned.config.enableFeishuCard }
+    if (isPreviousTurn(result)) result.previousTurnLabel = true
     outbox.set(result.requestId, result)
     while (outbox.size > 30 || (outbox.size > 1 && Buffer.byteLength(JSON.stringify([...outbox.values()].map(row => ({ ...row, card: cardReference(row.card) })))) > 2 * 1024 * 1024)) deleteOldest(outbox)
-    await saveState()
-    await sendResult(result)
-    if (isCurrentTurn()) owned.progress.status = summary.status
+    await queueResultDelivery(result, async () => {
+      await saveState()
+      await sendResult(result)
+      if (isCurrentTurn()) owned.progress.status = summary.status
+    })
+  }
+
+  function queueResultDelivery<T>(record: RetainedResult, deliver: () => Promise<T>) {
+    const work = (resultDeliveries.get(record) ?? Promise.resolve()).then(deliver)
+    resultDeliveries.set(record, work.then(() => {}, () => {}))
+    return work
+  }
+
+  function isPreviousTurn(result: RetainedResult) {
+    const turn = result.turn
+    if (result.singleTurn || turn === undefined) return false
+    const origin = activeOrigins.get(result.sessionId)
+    if (origin?.messageId === result.messageId && origin.latestTurn !== undefined && origin.latestTurn > turn) return true
+    return [...outbox.values()].some(row => row.sessionId === result.sessionId && row.messageId === result.messageId && row.turn !== undefined && row.turn > turn)
+  }
+
+  function ownsResultProgress(result: RetainedResult) {
+    return !result.previousTurnLabel && (!result.isCurrentTurn || result.isCurrentTurn()) && !isPreviousTurn(result)
   }
 
   // After an acknowledgement, keep the receipt in memory even if the disk is
@@ -1800,23 +1834,37 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function deliverResult(record: RetainedResult) {
     try {
-      if (stopped || !connection || record.isMuted?.()) return
+      const conn = connection
+      if (stopped || !conn || record.isMuted?.()) return
       if (!record.resultSent) {
-        await (record.config.enableFeishuCard ? replyResult : replyText)(connection.client, record.messageId, record.text, {
+        const previous = previousTurnText(record)
+        const body = record.previousTurnLabel ? `${previous}\n\n${record.text}` : record.text
+        const replies = await (record.config.enableFeishuCard ? replyResult : replyText)(conn.client, record.messageId, body, {
           deliveryKey: record.requestId, isActive: () => !stopped && !record.isMuted?.(),
           footerData: record.footerData, footerText: record.footerText, displayPathVersion: record.displayPathVersion,
         })
         record.resultSent = true
         await saveResultProgress(record, 'result')
+        if (!record.previousTurnLabel && connection === conn && !record.isMuted?.() && isPreviousTurn(record)) {
+          // The submitted body keeps its original chunks and delivery UUIDs.
+          const receipt = replies.find(reply => stringValue(reply.data?.message_id)?.trim())
+          const messageId = receipt?.data?.message_id?.trim() || record.messageId
+          const deliveryKey = `${record.requestId}:previous-turn`
+          background(safeReply({ messageId }, previous, (client, target, text) => replyText(client, target, text, deliveryKey)))
+        }
       }
       for (const output of record.outputs) { if (record.isMuted?.()) return; await sendGeneratedFiles(record, output) }
       if (stopped || record.isMuted?.()) return
     } catch (error) {
       if (record.isMuted?.()) return
-      const failure = `结果发送未完成。发送 /resend ${record.requestId} 重发未送达内容，不重跑任务。`
+      const label = record.previousTurnLabel || isPreviousTurn(record) ? `${previousTurnText(record)}。` : ''
+      const failure = `${label}结果发送未完成。发送 /resend ${record.requestId} 重发未送达内容，不重跑任务。`
       if (record.config.enableFeishuCard && !stopped && connection) {
+        const attempt = replayAttempts.get(record) ?? { result: new WeakRef(record) }
+        replayAttempts.set(record, attempt)
         const menu = navigation.issue({ ...record }, 'replay', [])
         menu.requestId = record.requestId
+        replayCards.set(menu, attempt)
         try {
           const response = await replyNavigation(connection.client, record.messageId, { config: { wide_screen_mode: true }, elements: [{ tag: 'div', text: { tag: 'plain_text', content: failure } }, { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '重发结果' }, value: { token: menu.token, action: 'replay', id: record.requestId } }] }] })
           navigation.bind(menu, navigationMessageId(response.data?.message_id))
@@ -1829,10 +1877,16 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       return
     }
     record.delivered = true
+    const attempt = replayAttempts.get(record)
+    if (attempt) attempt.delivered = true
     await saveResultProgress(record, 'delivered')
     // Only an explicit goal completion verifies task completion; a turn alone does not.
-    if (!record.isMuted?.() && (!record.isCurrentTurn || record.isCurrentTurn()) && !record.failed && record.taskCompleted) markDone(record.messageId, record.config)
+    if (!record.isMuted?.() && ownsResultProgress(record) && !record.failed && record.taskCompleted) markDone(record.messageId, record.config)
     await recordActivity({ kind: 'delivered', ...record, stage: 'result-and-attachments' })
+  }
+
+  function previousTurnText(result: RetainedResult) {
+    return `上一轮结果（第 ${result.turn} 轮）`
   }
 
   async function sendResult(record: RetainedResult) {
@@ -1844,29 +1898,48 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         if (!record.delivered) record.summary.status = '结果待重发'
         else if (record.singleTurn && !record.failed) record.summary.status = '本轮跟进结束'
         else if (record.summary.status !== '已停止') record.summary.status = record.failed ? '处理未完成' : record.taskCompleted ? '已完成' : '本轮已回复'
-        if (record.isCurrentTurn && !record.isCurrentTurn()) { await saveResultProgress(record, 'summary'); return }
+        if (!ownsResultProgress(record)) { await saveResultProgress(record, 'summary'); return }
         if (record.delivered && !record.failed && !record.taskCompleted && !record.singleTurn) {
           if (record.card) record.card.finalizing = false
           await pushCard(record.card, record.summary)
         } else await finishCard(record.card, record.summary, record.summary.status)
         await saveResultProgress(record, 'summary')
       }
-      if ((record.failed || !record.delivered) && (!record.isCurrentTurn || record.isCurrentTurn())) clearReaction(record.messageId)
+      if ((record.failed || !record.delivered) && ownsResultProgress(record)) clearReaction(record.messageId)
     }
   }
 
   async function replay(event: MessageRoute, id: string | undefined) {
     const record = id ? (outbox.get(id) ?? [...outbox.values()].reverse().find(row => row.requestId === id || row.messageId === id)) : [...outbox.values()].reverse().find(row => row.chatId === event.chatId && row.openId === event.openId)
     if (!record || record.chatId !== event.chatId || record.openId !== event.openId) { await safeReply(event, '没有可重发的结果。'); return }
-    if (record.delivered) {
-      // Explicit replay may repeat the result, but keeps attachment delivery receipts.
-      record.resultSent = false
-      record.delivered = false
-      record.requestId = randomUUID()
-      record.displayPathVersion = 1
-      await saveState()
+    await queueResultDelivery(record, async () => {
+      if (record.delivered) {
+        // Explicit replay may repeat the result, but keeps attachment delivery receipts.
+        replayAttempts.delete(record)
+        record.resultSent = false
+        record.delivered = false
+        record.requestId = randomUUID()
+        record.displayPathVersion = 1
+        if (isPreviousTurn(record)) record.previousTurnLabel = true
+        await saveState()
+      }
+      await sendResult(record)
+    })
+  }
+
+  async function replayFromCard(event: FeishuAction, menu: NavigationMenu) {
+    const attempt = replayCards.get(menu)
+    const result = attempt?.result.deref()
+    const deliver = async () => {
+      if (attempt?.delivered) {
+        background(safeReply(event, '该结果已补发。'))
+        return true
+      }
+      if (result && [...outbox.values()].includes(result)) await sendResult(result)
+      else await safeReply({ messageId: menu.triggerId }, '没有可重发的结果。')
+      return false
     }
-    await sendResult(record)
+    return result && !attempt?.delivered ? queueResultDelivery(result, deliver) : deliver()
   }
 
   function targetMetadata(sessionId: string) {
@@ -2582,8 +2655,9 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
           await safeReply(event, `${action === 'watch' ? '已关注' : '已取消关注'}，卡片更新失败，请重试。`)
           return
         }
-      } else if (action === 'replay' && menu.kind === 'replay' && (id === menu.requestId || id === menu.triggerId)) await replay(trigger, id)
-      else if ((menu.kind === 'workspaces' || menu.kind === 'sessions')
+      } else if (action === 'replay' && menu.kind === 'replay' && (id === menu.requestId || id === menu.triggerId)) {
+        if (await replayFromCard(event, menu)) return
+      } else if ((menu.kind === 'workspaces' || menu.kind === 'sessions')
         && (action === 'refresh' || (action === 'page' && page !== undefined && Number.isInteger(page)))) {
         autoWatch(trigger)
         await showNavigation(trigger, menu.kind, action === 'page' ? page : menu.page, menu, trace, acknowledge)
@@ -2649,7 +2723,9 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         }
         navigation.confirmSession(menu, target)
       } else if (action === 'new' && menu.kind === 'sessions') {
-        await createSession(menu.chatId, await newSessionTarget(menu.chatId))
+        const target = await newSessionTarget(menu.chatId)
+        if (!target) return { toast: { type: 'error', content: '请先选择工作区，再新建会话。' } }
+        await createSession(menu.chatId, target)
         autoWatch(trigger)
         await showNavigation(trigger, 'sessions', 0, menu, trace, acknowledge)
       } else return { toast: { type: 'error', content: '操作不可用。' } }

@@ -74,7 +74,7 @@ async function setup(t, { outbox = [], cards = false, progressStyle = 'none' } =
     && request.path.message_id === origin && (includes === undefined || request.data.content.includes(includes)));
   return {
     get bridge() { return bridge; },
-    calls, prompts, hooks, agent, emit, replyCalls,
+    calls, prompts, hooks, agent, emit, replyCalls, services, config,
     receive: (messageId, text, route) => bridge.receive({
       messageId, chatId: 'chat', openId: 'owner', chatType: 'p2p', senderType: 'user', messageType: 'text', content: { text }, ...route,
     }),
@@ -232,6 +232,72 @@ test('[REPLAY-05] the original replay-button value retries the same request on t
   assert.equal((await f.readState()).outbox[0].delivered, true);
 });
 
+test('[REPLAY-05] a failed card can retry until delivery succeeds and later clicks only reply to the card', async t => {
+  const f = await setup(t, { cards: true });
+  f.hooks.upload = () => ({ code: 721 });
+  await f.receive('source', '生成带附件的结果');
+  f.claim(1);
+  f.say(1, 'final', '本轮补发正文', [pendingFile('report.txt')]);
+  f.end(1);
+  await f.bridge.idle();
+
+  const action = failureAction(f, 'source');
+  await f.bridge.onAction(action);
+  assert.equal((await f.readState()).outbox[0].delivered, undefined);
+  assert.equal(f.replyCalls(action.messageId).length, 0);
+  assert.equal(f.calls.filter(({ kind }) => kind === 'upload').length, 2);
+
+  delete f.hooks.upload;
+  const outcomes = await Promise.all([f.bridge.onAction(action), f.bridge.onAction(action)]);
+  assert.deepEqual(outcomes.map(response => response?.toast.type), ['success', undefined]);
+  assert.equal((await f.readState()).outbox[0].delivered, true);
+  assert.equal(f.calls.filter(({ kind }) => kind === 'upload').length, 3);
+  assert.equal(f.replyCalls('source', '本轮补发正文').length, 1);
+  assert.equal(f.replyCalls('source', 'key-report.txt').length, 1);
+  assert.equal(f.replyCalls(action.messageId, '该结果已补发').length, 1);
+
+  f.hooks.reply = request => request.data.content.includes('本轮补发正文') ? { code: 721 } : undefined;
+  await f.receive('repeat', '/resend source');
+  assert.equal((await f.readState()).outbox[0].delivered, false);
+  const release = Promise.withResolvers();
+  f.hooks.reply = request => request.data.content.includes('该结果已补发') ? release.promise : undefined;
+  const click = f.bridge.onAction(action);
+  const stillWaiting = new Promise(resolve => AbortSignal.timeout(1500).addEventListener('abort', () => resolve('waiting'), { once: true }));
+  try {
+    assert.equal(await Promise.race([click, stillWaiting]), undefined);
+  } finally {
+    release.resolve();
+    await click;
+    await f.bridge.idle();
+    delete f.hooks.reply;
+  }
+  assert.equal(f.replyCalls(action.messageId, '该结果已补发').length, 2);
+  assert.equal(f.replyCalls('source', '本轮补发正文').length, 2);
+  await f.receive('recover', '/resend source');
+  assert.equal((await f.readState()).outbox[0].delivered, true);
+  assert.equal(f.replyCalls('source', '本轮补发正文').length, 3);
+  assert.equal(f.replyCalls('source', 'key-report.txt').length, 1);
+  assert.equal(f.prompts.length, 1);
+});
+
+test('[REPLAY-05] a valid failure card cannot replay a pending result evicted from the outbox', async t => {
+  const f = await setup(t, { cards: true });
+  const action = await failResult(f);
+  f.hooks.reply = request => request.data.content.includes('超出保留体积') ? { code: 721 } : undefined;
+  await f.receive('large-source', '生成超过保留体积的结果');
+  f.claim(2, 1);
+  f.say(2, 'final', '超出保留体积'.repeat(120_000));
+  f.end(2);
+  await f.bridge.idle();
+  assert.deepEqual((await f.readState()).outbox.map(row => row.messageId), ['large-source']);
+
+  assert.equal((await f.bridge.onAction(action)).toast.type, 'success');
+  assert.equal(f.replyCalls('source', '没有可重发的结果').length, 1);
+  assert.equal(f.replyCalls('source', '待重发正文').length, 1);
+  assert.equal(f.replyCalls(action.messageId).length, 0);
+  assert.equal(f.prompts.length, 2);
+});
+
 test('[REPLAY-06] the replay callback rejects mismatched routes before sending any result', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
   const f = await setup(t, { cards: true });
@@ -303,8 +369,10 @@ test('[REPLAY-12] earlier settlement cannot overwrite progress on the newer turn
   }, { once: true }));
   f.hooks.reply = async request => {
     if (request.data.content.includes('旧轮正文等待中')) {
+      const messageId = `old-${f.calls.length}`;
       started.resolve();
       await release.promise;
+      return ok({ message_id: messageId });
     }
   };
   f.hooks.update = f.hooks.batch = f.hooks.element = request => {
@@ -322,6 +390,8 @@ test('[REPLAY-12] earlier settlement cannot overwrite progress on the newer turn
     f.say(1, 'final', '旧轮正文等待中');
     f.end(1);
     await Promise.race([started.promise, timeout]);
+    const [oldBody] = f.replyCalls('source', '旧轮正文等待中');
+    const oldBodyId = `old-${f.calls.indexOf(oldBody) + 1}`;
 
     f.emit('turn/start', { turn: 2 });
     f.bridge.onStream({ agent: f.agent, frame: { type: 'start', turn: 2 } });
@@ -335,12 +405,131 @@ test('[REPLAY-12] earlier settlement cannot overwrite progress on the newer turn
     t.mock.timers.tick(1500);
     await f.bridge.idle();
     assert.equal(updates().length, progressCount);
+    assert.equal(f.replyCalls('source', '旧轮正文等待中').length, 1);
+    assert.equal(f.replyCalls(oldBodyId, '上一轮结果').length, 1);
 
     f.say(2, 'final', '新轮最终结果');
     f.end(2);
     await f.bridge.idle();
     assert.equal(f.replyCalls('source', '新轮最终结果').length, 1);
+    assert.equal(f.replyCalls('source', '新轮最终结果')[0].request.data.content.includes('上一轮结果'), false);
     assert.equal(f.calls.filter(({ kind }) => kind === 'card').length, 1);
+
+    const retainedOld = (await f.readState()).outbox.find(result => result.turn === 1);
+    assert.equal(retainedOld.delivered, true);
+    const finalUpdateCount = updates().length;
+    await f.receive('repeat-old', `/resend ${retainedOld.requestId}`);
+    await f.bridge.idle();
+    const [, replayedOldBody] = f.replyCalls('source', '旧轮正文等待中');
+    assert.match(replayedOldBody.request.data.content, /上一轮结果（第 1 轮）/);
+    assert.notEqual(replayedOldBody.request.data.uuid, oldBody.request.data.uuid);
+    assert.equal(f.replyCalls('source', '新轮最终结果').length, 1);
+    assert.equal(updates().length, finalUpdateCount);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('[REPLAY-12] a shared-source older body is labeled before submission and keeps its retry UUIDs', { timeout: 5000 }, async t => {
+  const f = await setup(t, { cards: true });
+  const metadata = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.config.replyFooterTemplate = '{{modelName}}';
+  f.services.llm = { resolveModelInfo: async () => {
+    metadata.resolve();
+    await release.promise;
+    return { context: { contextWindow: 100 } };
+  } };
+  f.hooks.reply = request => request.data.content.includes('待标注旧轮正文') ? { code: 721 } : undefined;
+  try {
+    await f.receive('source', '产生两轮共享原消息的结果');
+    f.claim(1);
+    f.emit('assistant/message', { turn: 1, message: {
+      channel: 'final', source: { provider: 'example', model: 'model' },
+      content: [{ type: 'text', text: '待标注旧轮正文' }],
+    } });
+    f.end(1);
+    await metadata.promise;
+
+    f.emit('turn/start', { turn: 2 });
+    f.bridge.onStream({ agent: f.agent, frame: { type: 'start', turn: 2 } });
+    f.say(2, 'final', '同源新轮正文');
+    f.end(2);
+    release.resolve();
+    await f.bridge.idle();
+
+    const [first] = f.replyCalls('source', '待标注旧轮正文');
+    assert.match(first.request.data.content, /上一轮结果/);
+    assert.match(f.replyCalls('source', '重发结果')[0].request.data.content, /上一轮结果/);
+    assert.doesNotMatch(f.replyCalls('source', '同源新轮正文')[0].request.data.content, /上一轮结果/);
+    const card = failureAction(f, 'source');
+    await f.bridge.onAction({ ...card, value: { ...card.value, id: 'source' } });
+    await f.restart();
+    delete f.hooks.reply;
+    await f.receive('recovery', `/resend ${card.value.id}`);
+    assert.deepEqual(f.replyCalls('source', '待标注旧轮正文').map(({ request }) => request), [first.request, first.request, first.request]);
+    assert.equal(f.replyCalls('source', '同源新轮正文').length, 1);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('[REPLAY-12] overlapping results with separate original messages keep their own unmarked replies', { timeout: 5000 }, async t => {
+  const f = await setup(t);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.hooks.reply = async request => {
+    if (request.data.content.includes('旧来源正文')) {
+      entered.resolve();
+      await release.promise;
+    }
+  };
+  try {
+    await f.receive('old-source', '旧来源');
+    f.claim(1);
+    f.say(1, 'final', '旧来源正文');
+    f.end(1);
+    await entered.promise;
+    await f.receive('new-source', '新来源');
+    f.claim(2, 1);
+    f.say(2, 'final', '新来源正文');
+    f.end(2);
+    release.resolve();
+    await f.bridge.idle();
+    assert.equal(f.replyCalls('old-source', '旧来源正文').length, 1);
+    assert.equal(f.replyCalls('new-source', '新来源正文').length, 1);
+    assert.equal(f.calls.filter(({ kind, request }) => kind === 'reply' && request.data.content.includes('上一轮结果')).length, 0);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('[REPLAY-12] a missing body receipt falls back to the original message even when the label reply fails', { timeout: 5000 }, async t => {
+  const f = await setup(t);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.hooks.reply = async request => {
+    if (request.data.content.includes('无消息编号的旧正文')) {
+      entered.resolve();
+      await release.promise;
+      return ok({ message_id: ' ' });
+    }
+    if (request.data.content.includes('上一轮结果')) return { code: 721 };
+  };
+  try {
+    await f.receive('source', '产生两轮共享原消息的结果');
+    f.claim(1);
+    f.say(1, 'final', '无消息编号的旧正文');
+    f.end(1);
+    await entered.promise;
+    f.emit('turn/start', { turn: 2 });
+    f.bridge.onStream({ agent: f.agent, frame: { type: 'start', turn: 2 } });
+    release.resolve();
+    await f.bridge.idle();
+    assert.equal(f.replyCalls('source', '上一轮结果（第 1 轮）').length, 1);
+    assert.equal(f.replyCalls('source', '无消息编号的旧正文').length, 1);
+    assert.equal(f.replyCalls('source', '重发未送达内容').length, 0);
+    assert.equal((await f.readState()).outbox[0].delivered, true);
   } finally {
     release.resolve();
   }

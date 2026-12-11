@@ -208,6 +208,7 @@ function retainedResult(value: unknown): RetainedResult {
       return { content: attachmentParts(output.content ?? record(output.data)?.content) }
     }),
     sentAttachments: arrayValues(row.sentAttachments).map(requiredString), resultSent: row.resultSent === true,
+    ...(row.previousTurnLabel === true && { previousTurnLabel: true }),
     displayPathVersion: row.displayPathVersion === 1 ? 1 : undefined,
     delivered: typeof row.delivered === 'boolean' ? row.delivered : undefined, failed: row.failed === true,
     ...(row.singleTurn === true && { singleTurn: true }),

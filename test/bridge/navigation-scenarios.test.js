@@ -292,13 +292,25 @@ test('[NAV-13] no creation target keeps the chat unbound for command and list bu
   const f = await setup(t, { binding: {} });
   await f.send('new-without-target', '/new');
   assert.equal(f.texts('new-without-target')[0], '先用 /workspaces 和 /use <序号> 选择工作区，再发送 /new。');
+  const listSessions = f.services.sessionController.list;
+  let listReads = 0;
+  f.services.sessionController.list = async (...args) => {
+    listReads++;
+    return listSessions(...args);
+  };
   await f.send('list-without-target', '/sessions');
-  await f.click(f.card('list-without-target'), 'new');
+  const list = f.card('list-without-target');
+  const before = { calls: f.calls.length, listReads };
+  assert.ok(before.listReads > 0);
+  const { toast } = await f.click(list, 'new');
   await f.bridge.idle();
   assert.deepEqual(f.creations, []);
   const { chat } = await f.bindings();
   assert.equal(chat.workspaceId, undefined);
   assert.equal(chat.sessionId, undefined);
+  assert.deepEqual({ toast, listReads: listReads - before.listReads, transport: f.calls.slice(before.calls).map(({ kind }) => kind) }, {
+    toast: { type: 'error', content: '请先选择工作区，再新建会话。' }, listReads: 0, transport: [],
+  });
 });
 
 test('[NAV-13] a Host response without a new session ID keeps the previous binding for command and list button', async t => {

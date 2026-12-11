@@ -69,14 +69,15 @@ test('[QUESTION-01] 会话列表按钮切换和新建后关注新绑定', async 
   }
 });
 
-test('[QUESTION-02] 解绑保留已有关注，并记录无关注时两种入口的当前行为', async t => {
+test('[QUESTION-02] 文字和帮助卡解绑只清绑定，保留已有关注及取关抑制', async t => {
   for (const state of ['existing', 'cold-command', 'cold-help', 'suppressed']) {
     await t.test(state, async t => {
       const f = await setupBridge(t, { state: savedQuestions(), config: { groupQuestionNotifications: false } });
       if (state === 'existing') await f.receive('seed', '/watch');
       if (state === 'suppressed') await f.receive('seed', '/unwatch');
-      const before = await subscriptions(f);
-      assert.equal(before.length, Number(state === 'existing'));
+      const { questionState: before } = await f.state();
+      assert.equal(before.subscriptions.length, Number(state === 'existing'));
+      assert.equal(before.autoWatchSuppressions.length, Number(state === 'suppressed'));
       if (state === 'cold-help') {
         // Prepare the menu while the group question route is disabled, so opening help cannot add a watch.
         await f.receive('help', '/help', { chatType: 'group' });
@@ -88,11 +89,10 @@ test('[QUESTION-02] 解绑保留已有关注，并记录无关注时两种入口
         assert.equal((await submit(f, help.receipt.message_id, value, { chatType: 'group' })).toast.type, 'info');
       } else await f.receive('unbind', '/unbind');
       await f.bridge.idle();
-      const { chats } = await f.state();
+      const { chats, questionState: after } = await f.state();
       assert.deepEqual([chats.chat.sessionId, chats.chat.workspaceId], [undefined, binding.workspaceId]);
-      const after = await subscriptions(f);
-      if (state === 'existing' || state === 'suppressed') assert.deepEqual(after, before);
-      else t.diagnostic(`Subscriptions for the old session after unbind: ${after.filter(row => row.sessionId === binding.sessionId).length}`);
+      assert.deepEqual(after.subscriptions, before.subscriptions);
+      assert.deepEqual(after.autoWatchSuppressions, before.autoWatchSuppressions);
     });
   }
 });
