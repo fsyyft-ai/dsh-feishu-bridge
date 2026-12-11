@@ -371,3 +371,50 @@ test('[FAILURE-15] 保留通知有上限，其他聊天不能认领，超长原�
   hub.clear();
   await Promise.all(tasks);
 });
+
+for (const mismatch of [{ chatId: 'other' }, { turn: 2 }]) {
+  test(`[FAILURE-15] ${Object.keys(mismatch)[0]} 不匹配时短回复不能抢占原结果`, async () => {
+    const replies = [];
+    const client = { im: { message: { reply: async request => {
+      replies.push(request.path.message_id);
+      return { code: 0, data: { message_id: 'receipt' } };
+    } } } };
+    const tasks = [];
+    const hub = createFailureNotifications({
+      client: () => client, routes: sessionId => [{ sessionId, chatType: 'p2p', chatId: 'mine', openId: owner }],
+      metadata: () => ({ title: 'test', workspace: 'sample', model: 'model' }), background: task => tasks.push(task),
+    });
+    hub.observe({}, 'session', 1, 1, 1, error('UNKNOWN'));
+    const result = { sessionId: 'session', turn: 1, chatId: 'mine', messageId: 'msg', requestId: 'req' };
+    const wrong = { ...result, ...mismatch };
+    hub.claim(wrong);
+    hub.claim(result);
+    assert.equal(await hub.reply(wrong, '短答'), undefined);
+    assert.deepEqual(replies, []);
+    assert.equal(hub.reply(result, '中文'.repeat(2000)), undefined);
+    await hub.reply(result, '短答');
+    await Promise.all(tasks);
+    assert.deepEqual(replies, ['msg']);
+  });
+}
+
+for (const scenario of ['其他消息', '其他聊天', '新一轮开始后']) {
+  test(`[FAILURE-06] ${scenario}不能使用原卡切换会话`, async t => {
+    const f = await watch(t);
+    await fail(f);
+    const [card] = created(f);
+    if (scenario === '新一轮开始后') {
+      emit(f, 'turn/start', { turn: 2 });
+      await f.bridge.idle();
+    }
+    const value = buttons(content(card)).find(button => button.failureAction === 'switch');
+    assert.ok(value?.failureToken);
+    const response = await f.bridge.onAction(normalizeAction({ operator: { open_id: owner }, context: {
+      open_chat_id: scenario === '其他聊天' ? 'different' : dm.chatId,
+      open_message_id: scenario === '其他消息' ? 'different' : card.receipt.message_id, chat_type: 'p2p',
+    }, action: { value } }));
+    assert.equal(response.toast.type, 'error');
+    if (scenario !== '新一轮开始后') assert.equal((await click(f, card, 'switch')).toast.type, 'success');
+    await f.bridge.idle();
+  });
+}
