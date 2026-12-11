@@ -11,6 +11,7 @@ SPDX-License-Identifier: MIT
 ## 业务流程索引
 
 - [会话停止与消息队列](session-stop-and-queue.md) — 修改或排查 `/stop`、帮助卡「停止」、停止回执或轮次结束后的队列推进时阅读。
+- [会话跟进](session-follow.md) — 修改或排查 `/follow` 跟进的轮次、私聊投递或结束条件时阅读。
 
 ## 判断文档影响
 

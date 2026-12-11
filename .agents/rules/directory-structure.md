@@ -14,7 +14,7 @@ SPDX-License-Identifier: MIT
 2. 本机的 `.claude`、`.dsh` 均为整体指向 `.agents` 的目录符号链接；修改使用 `.agents/` 真实路径，不在工具入口重复维护副本。
 3. 根目录 `AGENTS.md` 是指向 `.agents/AGENTS.md` 的本地软链接。新检出后按[项目初始化说明](../scripts/init-project/README.md)建立本地入口及 Python 环境。
 4. 技能专用脚本及资料放在对应技能目录内，共享脚本放在 `.agents/scripts/`；Python 临时执行入口放在 `.agents/scripts/tmp/{yyMMdd-pid}/`，执行与依赖管理遵循 `.agents/rules/python-environment.md`。
-5. `.agents/AGENTS.md` 仅保留最简通用要求及「触发场景 → 规则路径」索引。Agent 专属规则和技能入口放在 `.agents/rules/`，人和 Agent 共用的开发约束维护在[开发与验收规范](../../docs/development/README.md)。
+5. `.agents/AGENTS.md` 仅保留最简通用要求及「触发场景 → 规则路径」索引。Agent 专属规则和技能入口放在 `.agents/rules/`，人和 Agent 共用的开发约束维护在[开发与验收规范](../../docs/development/README.md)。业务流程说明从[子系统索引](../../docs/development/subsystems/README.md#业务流程索引)查找。
 
 ## 仓库目录总览
 
