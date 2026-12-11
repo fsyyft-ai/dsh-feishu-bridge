@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 飞书发送工具
 
+[相关教训](../LESSONS.md#feishu-send-tool)
+
 ## 职责与边界
 
 `feishu_send` 接收 Agent 工具调用，将显式授权的消息、文件或图片作为独立回复发送到当前有效飞书请求所在聊天，并提供工具发送回执和失败重试。发起任务和授权的操作示例见[通过飞书会话桥发送消息和附件](../../feishu-send.md)。普通问答的最终结果走[飞书聊天消息桥接与结果投递](chat-message-delivery.md)，该结果的 `/resend` 走[结果重发](session-result-replay.md)。
@@ -49,7 +51,28 @@ SPDX-License-Identifier: MIT
 
 ## 如何验证
 
-下表记录已有模拟用例的输入和断言，本次仅查阅源码与测试。
+### 业务测试矩阵
+
+| 场景编号 | 业务场景（前置条件与操作） | 可观察的预期结果 | 自动化用例 | 真实联调步骤 |
+| --- | --- | --- | --- | --- |
+| SEND-01 | 已授权、已绑定的测试私聊或群聊发起请求，宿主认领后显式授权 `message`、`file`、`image`。 | 三种独立回复都引用原请求且留在发起聊天。工具记录每次发送回执，普通最终答复仍单独投递。 | [`[SEND-01] routes all registered tool actions and the final answer to each claimed private or group request`](../../../test/bridge/bridge.test.js#L4650)、[`registers the exclusive tool with canonical output and trusted execution identity`](../../../test/helpers/send-tool.test.js#L62)。注册工具经桥接、宿主认领和模拟 SDK 验证两种聊天的原请求 ID、各回执和独立最终答复。显式授权的操作证据见实测。 | [场景 ⑦](#场景-⑦私聊独立发送回执和同键去重)、[场景 ⑧](#场景-⑧群聊独立发送回执和同键去重)。 |
+| SEND-02 | 已绑定但未认领、桌面新任务或白名单已撤销时尝试发送。另认领新飞书请求并尝试使用旧回执重试。 | `status` 可查询，缺当前有效来源的写操作返回 `NO_ACTIVE_FEISHU_ORIGIN`，仍有来源但已换源的旧回执重试返回 `DELIVERY_REVOKED`。无任何投递到错误聊天。有效来源在单次轮次结束后仍可存在。 | [`[SEND-02] retains a settled origin until a new claim and refuses an old receipt across chat origins`](../../../test/bridge/bridge.test.js#L4683)、[`external human input revokes overlapping turn output and native sends`](../../../test/bridge/bridge.test.js#L1124)、[`accepts Host ownership before a turn number arrives and delivers once the turn exists`](../../../test/bridge/bridge.test.js#L3915)。新用例断言结束后来源仍有效、换源后旧回执可查但重试无传输，新发送留在新原消息。 | 待补充，需保存桌面任务、正常结束与换源的两端观察步骤。 |
+| SEND-03 | 调用工具时缺可信会话或取消信号，提供自选聊天或会话、非法动作、超限文字、缺重试回执 ID，或执行前已经取消。 | 工具在进入桥接前拒绝，返回对应错误码，未发生外部发送或文件读取。 | [`[SEND-03] rejects model-supplied recipients and counts text in UTF-8 bytes at the registered tool entry`](../../../test/helpers/send-tool.test.js#L174)、[`validates model arguments and trusted session before invoking the bridge`](../../../test/helpers/send-tool.test.js#L77)、[`uses a trusted origin and rejects invalid arguments, keys, payloads and aborts`](../../../test/helpers/native-send.test.js#L46)。注册入口核对自选路由字段和 UTF-8 正好 1 MiB、超一字节的分界。 | 不适用：工具入口契约和参数拒绝可用 DSH 单端验证。 |
+| SEND-04 | 在执行 Agent 的工作目录用相对路径或按权限用绝对路径发附件，另测路径无权访问、非普通文件、空文件、大小不合法或超限。 | 先核对有效来源再访问 Host 文件系统，使用目录和会话权限限制；读前检查文件与大小，读后再次检查实际字节。只将路径末段作为发送文件名，无效输入无发送。 | [`uses the owning plugin filesystem with the execution agent directory and verified origin`](../../../test/helpers/send-tool.test.js#L98)、[`stat and actual read gate file type, validity and size before sending`](../../../test/helpers/send-tool.test.js#L121)。 | [场景 ⑦](#场景-⑦私聊独立发送回执和同键去重)、[场景 ⑧](#场景-⑧群聊独立发送回执和同键去重)。部分覆盖，只有有效小型文本，权限拒绝、非法文件、限额及两种路径入口待补充。 |
+| SEND-05 | `image` 分别读取 PNG、JPEG、GIF、WebP 或扩展名相同但签名伪造的字节，另测超过 10,000,000 字节。 | 受支持的签名按图片发送。签名非法报 `IMAGE_FORMAT_INVALID`，读取超限报 `FILE_SIZE_INVALID`。 | [`image signatures accept PNG, JPEG, GIF and WebP with the separate image cap`](../../../test/helpers/send-tool.test.js#L135)。 | [场景 ⑦](#场景-⑦私聊独立发送回执和同键去重)、[场景 ⑧](#场景-⑧群聊独立发送回执和同键去重)。部分覆盖，仅 PNG 正向，有效其他签名、伪造和超限待补充。 |
+| SEND-06 | 文件读取各阶段取消时，或更换原来源后继续读取，或等附件已上传再取消或换源。 | 取消返回或记录 `EXECUTION_ABORTED`，更换来源返回或记录 `DELIVERY_REVOKED`。读前已撤销时不读取；上传结束后失效时不向聊天发送附件回复。 | [`[SEND-06] leaves an uploaded file out of both chats if another request is claimed during upload`](../../../test/bridge/bridge.test.js#L4714)、[`rechecks origin and cancellation across each scoped await`](../../../test/helpers/send-tool.test.js#L151)、[`snapshots file bytes, recognizes transport error classes, and handles origins changing mid-delivery`](../../../test/helpers/native-send.test.js#L121)。用新宿主认领控制上传返回时序，核对零段送达和新来源仍可发送。 | 待补充，需分别控制 Host 文件读取与上传返回时机，并从两端核对。 |
+| SEND-07 | 同一来源并发或顺序提交同键同内容，再用同键改内容；另省略显式键重复同一工具调用。 | 同键同内容合并或返回原回执，同键异内容报 `IDEMPOTENCY_CONFLICT`。显式键缺省时使用工具调用 ID。 | [`[SEND-07] retries the same Host call without sending again and includes the filename in the key conflict check`](../../../test/bridge/bridge.test.js#L4746)、[`resumes partial Unicode text with provider idempotency and coalesces concurrent calls`](../../../test/helpers/native-send.test.js#L70)。核对同一 `callId` 的重入、不同 `callId` 的正常发送及同键、同字节和不同文件末段的冲突。 | [场景 ⑦](#场景-⑦私聊独立发送回执和同键去重)、[场景 ⑧](#场景-⑧群聊独立发送回执和同键去重)。部分覆盖，顺序显式同键有步骤，尚缺并发、异内容和默认键。 |
+| SEND-08 | 授权发送需分段的 Unicode 正文，在中间一段失败后查询，再授权 `retry`。输入包含应转换的展示路径或应保留的 URL。 | 回执为 `partial` 并标识已送和总段数。重试从首个未确认分段继续，原段复用 UUID，最终在原消息下按顺序拼回全文。路径在分段前转换，指纹取原内容。 | [`resumes partial Unicode text with provider idempotency and coalesces concurrent calls`](../../../test/helpers/native-send.test.js#L70)、[`native text projects before splitting and retains the caller fingerprint`](../../../test/helpers/native-send.test.js#L104)。 | 待补充，需可控分段失败与一段可能已到达却缺回执的条件，验证实际平台 UUID 去重。 |
+| SEND-09 | 原来源仍有效，以同一回执重试暂态上传或回复失败，另遇永久 SDK 或 HTTP 错误。 | 暂态返回可重试。重试附件沿用原始字节和回复 UUID，即使上传键已变化，临时文件也会清理。永久故障提供受限错误码，重试返回 `DELIVERY_PERMANENT_FAILURE`。 | [`[SEND-09] a transient attachment upload failure saves a retryable receipt and cleans the staged file`](../../../test/feishu.test.js#L927)、[`snapshots file bytes, recognizes transport error classes, and handles origins changing mid-delivery`](../../../test/helpers/native-send.test.js#L121)、[`attachments clean staging streams and use stable reply UUIDs despite fresh upload keys`](../../../test/feishu.test.js#L839)、[`records missing callback receipts and failed native sends without exposing message content`](../../../test/bridge/bridge.test.js#L946)（仅工具发送诊断）。分别模拟 SDK 上传失败与附件回复失败，核对回执、原始字节、稳定 UUID 和清理。 | 待补充，需可控可重试错误及永久错误，核对文件内容、可打开性、原消息引用与回执。 |
+| SEND-10 | 在发送首段前或发送中间检查点让状态写入失败，修复后用原回执重试。 | 写入失败时未确认分段暂停，零段时为 `failed`，有已送分段时为 `partial`，错误为 `NATIVE_PERSIST_FAILED`。恢复后只继续未送内容。 | [`failed initial persistence blocks sending and allows a retry after storage recovers`](../../../test/native-send-persistence.test.js#L32)、[`an ongoing storage failure reports once without attempting a send`](../../../test/native-send-persistence.test.js#L44)、[`failed intermediate persistence pauses multipart delivery and resumes at the first unsent part`](../../../test/native-send-persistence.test.js#L51)。 | 待补充，需受控写入故障及恢复前后飞书段数与回执核对。 |
+| SEND-11 | 最后一段获成功响应后写回执失败，或发生独立传输失败且回执写入也失败。 | 已送内容在进程内保持 `sent`，返回已有回执的重试不多发；优先尝试补写快照。传输本身失败时保留原传输错误，持久化失败另记。 | [`a failed receipt save preserves full delivery and never resends the final part`](../../../test/native-send-persistence.test.js#L64)、[`persistent storage outage after acknowledgement leaves the in-memory receipt sent`](../../../test/native-send-persistence.test.js#L78)、[`receipt persistence errors do not replace an independent transport failure`](../../../test/native-send-persistence.test.js#L87)、[`logs a failed receipt save separately after successful native delivery`](../../../test/bridge/bridge.test.js#L1030)。 | 待补充，需受控故障并核对客户端已出现消息与 Host 回执或诊断一致。 |
+| SEND-12 | 当前来源有已送及失败回执，分别用列表及单 ID 查询，再换会话尝试查询。 | 只返回该会话的回执，外部 ID 返回 `DELIVERY_NOT_FOUND`。列表最多 30 条，字段有界，工具不返回来源令牌、正文或附件字节。 | [`[SEND-12] limits status list and receipt lookups to the trusted execution session`](../../../test/bridge/bridge.test.js#L4774)、[`limits receipts and strips secrets, invalid fields, and arbitrary byte payloads`](../../../test/helpers/send-tool.test.js#L166)。注册工具核对双向跨会话单条拒绝和列表隔离，有界字段使用独立用例核对。 | [场景 ⑦](#场景-⑦私聊独立发送回执和同键去重)、[场景 ⑧](#场景-⑧群聊独立发送回执和同键去重)。部分覆盖，只有本人逐条查询成功，列表及跨会话拒绝缺步骤。 |
+| SEND-13 | 失败回执到 30 分钟，或插件重启后查询已送达、暂态失败、永久失败等保留回执，再尝试重试。 | 缓存到期时原内容不可重试。重启后仅已落盘回执可查，已送仍为 `sent`，未完成记录显示 `expired` 或保留永久错误，旧来源和内容不恢复。 | [`[SEND-13] restores actual receipts after bridge restart without restoring the old route or content`](../../../test/bridge/bridge.test.js#L4801)、[`expires retry content, restores only whitelisted receipt data, and never restores a lease`](../../../test/helpers/native-send.test.js#L172)。核对缓存到期边界、桥接重启后用工具查询原落盘回执，以及新来源无法续发旧内容。 | 待补充，需记录到期边界、重启后回执查询和新请求前无法使用旧来源的操作。 |
+| SEND-14 | 暂存累计 40 MiB 或 30 条回执同时在运行，再登记新请求，之后等待成功或失效并再次登记。 | 超额返回 `DELIVERY_STASH_FULL`。进行中的数据不会过期或被清除，容量不足时可回收已送或无缓存且不在运行的记录。 | [`protects bounded stash and receipt count while work is in flight`](../../../test/helpers/native-send.test.js#L214)、[`expires retry content, restores only whitelisted receipt data, and never restores a lease`](../../../test/helpers/native-send.test.js#L172)。 | 不适用：本行只验证桥接内存限额、运行中保护及本地回执回收。正常飞书送达见 SEND-01。 |
+
+### 自动化断言
+
+矩阵列出可按编号运行的入口用例，下表保留配套模拟用例的关键断言。
 
 | 测试用例 | 前置条件与触发动作 | 关键断言 |
 | --- | --- | --- |
@@ -62,6 +85,11 @@ SPDX-License-Identifier: MIT
 | [`limits receipts and strips secrets, invalid fields, and arbitrary byte payloads`](../../../test/helpers/send-tool.test.js#L166) | 模拟返回 32 条记录，含超长字段、秘密值和字节对象。 | 返回最近 30 条并标记截断，超长字符串限长至 256，保留许可字段，剔除其他内容。 |
 
 **完整联调范围。** 在测试私聊和群聊分别授权独立文字、文件、图片发送并查询回执，核对这些独立回复出现在原聊天，且引用原请求。为一次分段失败准备可控的传输条件，在来源仍有效时授权重试，检查成功分段没有重复。重启后查询保留回执，并从 DSH 桌面新开任务确认没有飞书发送目标。当前模拟断言覆盖来源检查、发送调用和回执逻辑，实际客户端送达、附件预览及服务端对相同 UUID 的处理仍需联调确认。
+
+### 共用路径与历史回归
+
+- `3b08e12` 引入已认领来源、注册工具与发送回执。认领来源也决定普通结果的回复落点，参见 [DELIVERY-13](chat-message-delivery.md#业务测试矩阵)。`sendAttachment()` 由普通结果和注册工具共用，对应 SEND-06、SEND-09 与 DELIVERY-12，撤销后的回复拒绝在上传返回后、引用原消息前检查。[来源检查](../../../src/bridge.ts#L315)、[注册工具入口](../../../src/send-tool.ts#L125)、[附件传输](../../../src/feishu.ts#L898)
+- `089738e` 增加分段前持久化检查和确认后补写回执，对应 SEND-10 与 SEND-11。同一桥接状态文件同时保存工具回执及普通结果记录。SEND-13 单独验证重启读取实际工具回执，普通结果恢复使用[结果重发](session-result-replay.md)对应场景。[分段及回执写入](../../../src/native-send.ts#L238)、[桥接状态读写](../../../src/bridge.ts#L2633)
 
 ### 无需人工操作的真实联调步骤
 

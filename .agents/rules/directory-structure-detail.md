@@ -49,5 +49,5 @@ SPDX-License-Identifier: MIT
 ## 运行期文件与版本管理
 
 - 修改配置和实现使用 `.agents/` 真实路径；工具别名入口不另存副本。
-- 根 `.gitignore` 已忽略本地入口 `AGENTS.md`、`.claude`、`.dsh`，以及 `.venv/`、`node_modules/` 和 Python 缓存。`.agents/scripts/tmp/` 当前未被忽略，暂存变更时须排除临时脚本。
+- 根 `.gitignore` 已忽略本地入口 `AGENTS.md`、`.claude`、`.dsh`，以及 `.venv/`、`node_modules/`、Python 缓存和 `.agents/scripts/tmp/`。临时文件留在本地。
 - `package.json`、`package-lock.json`、`bun.lock` 等元数据并未被上述目录规则统一忽略；是否跟踪应核实 `.gitignore` 与 `git ls-files`，不能笼统认定所有运行期文件都已忽略，也不要删除已有文件。

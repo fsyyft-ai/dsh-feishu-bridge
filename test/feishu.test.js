@@ -923,3 +923,39 @@ test('image sniffing accepts common byte signatures including views and rejects 
     [Buffer.from([0x89, 0, 0, 0, 0, 0, 0, 0]), undefined], [Buffer.from([0xff, 0, 0]), undefined],
   ]) assert.equal(sniffImageType(bytes), mime)
 })
+
+test('[SEND-09] a transient attachment upload failure saves a retryable receipt and cleans the staged file', async () => {
+  const { createNativeSender } = await import('../dist/native-send.js')
+  const { client, im, calls } = fakeClient()
+  const uploads = []
+  im.file.create = async ({ data }) => {
+    const chunks = []
+    for await (const chunk of data.file) chunks.push(chunk)
+    uploads.push({ path: data.file.path, name: data.file_name, bytes: Buffer.concat(chunks) })
+    if (uploads.length === 1) throw Object.assign(new Error('private SDK error'), { status: 503 })
+    return ok({ file_key: 'retry-file-key' })
+  }
+  const origin = { requestId: 'native-request', generation: 1, messageId: 'initial-source' }
+  const sender = createNativeSender({ route: () => origin, client: () => client, persist() {} })
+  const bytes = Buffer.from('original file sample')
+  const first = await sender.send('s', { action: 'file', bytes, name: 'report.txt', deliveryId: 'key' })
+  assert.equal(first.status, 'failed')
+  assert.equal(first.errorCode, 'HTTP_503')
+  assert.equal(first.sentParts, 0)
+  assert.equal(first.retryable, true)
+  assert.deepEqual(calls, [])
+  await assert.rejects(stat(dirname(uploads[0].path)), { code: 'ENOENT' })
+
+  bytes.fill(0)
+  const second = await sender.send('s', { action: 'retry', deliveryId: first.deliveryId })
+  assert.equal(second.status, 'sent')
+  assert.equal(second.deliveryId, first.deliveryId)
+  assert.equal(second.sentParts, 1)
+  assert.deepEqual(uploads.map(({ name, bytes }) => [name, bytes.toString()]), [
+    ['report.txt', 'original file sample'], ['report.txt', 'original file sample'],
+  ])
+  await assert.rejects(stat(dirname(uploads[1].path)), { code: 'ENOENT' })
+  assert.deepEqual(calls.map(({ method, request }) => [method, request.path.message_id, JSON.parse(request.data.content)]), [
+    ['reply', 'initial-source', { file_key: 'retry-file-key', file_name: 'report.txt' }],
+  ])
+})

@@ -12,9 +12,11 @@ SPDX-License-Identifier: MIT
 
 执行任务或协调子 Agent 时，先阅读 `.agents/rules/agent-orchestration.md`。
 
+交付时查[复盘提醒条件](../docs/development/retrospectives/README.md#交付时何时提醒)。用户询问、预览或发起复盘时，按[用户引导](../docs/development/retrospectives/README.md#一句话发起)区分意图，明确发起且范围清楚后按[独立复盘派发规则](rules/agent-orchestration.md#独立工程复盘)执行。
+
 ## 开发工作流
 
-处理仓库变更或评审前，必须阅读并执行[开发与验收规范](../docs/development/README.md)。
+处理仓库变更、代码评审或分支合并（包括本地合并和 GitHub PR 合并）前，必须阅读并执行[开发与验收规范](../docs/development/README.md)。
 
 ## 目录规则
 

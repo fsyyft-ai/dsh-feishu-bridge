@@ -42,13 +42,16 @@ function run(command, args, cwd) {
   return result.stdout;
 }
 
-test('published compatibility admits supported 0.2 hosts and the exact 0.3 RC', async () => {
+test('published compatibility sets a DSH minimum and no upper bound', async () => {
   const manifest = JSON.parse(await readFile(join(workspace, 'package.json'), 'utf8'));
   const lock = JSON.parse(await readFile(join(workspace, 'package-lock.json'), 'utf8'));
   assert.equal(lock.packages[''].engines.dsh, manifest.engines.dsh);
   const accepts = version => semver.satisfies(version, manifest.engines.dsh, { includePrerelease: true });
-  for (const version of ['0.2.2-rc.5', '0.2.3-alpha.4', '0.3.0-rc.1']) assert.equal(accepts(version), true, version);
-  for (const version of ['0.2.2-rc.4', '0.3.0-alpha.1', '0.3.0-rc.2', '0.3.0', '0.4.0']) assert.equal(accepts(version), false, version);
+  assert.equal(accepts('0.2.2-rc.4'), false);
+  for (const version of ['0.2.2-rc.5', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0', '0.4.0', '1.0.0']) {
+    assert.equal(accepts(version), true, version);
+  }
+  assert.equal(manifest.engines.dsh, '>=0.2.2-rc.5');
 });
 
 test('npm tarball has the expected files and works in an offline consumer', async (t) => {

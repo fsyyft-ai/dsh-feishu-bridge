@@ -196,9 +196,14 @@ function restoreCard(value: unknown): BridgeCard | undefined {
   return card
 }
 
+function tableUuids(value: unknown): string[] {
+  return arrayValues(value).filter((id): id is string => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id))
+}
+
 function retainedResult(value: unknown): RetainedResult {
   const row = requiredRecord(value)
   const footerText = stringValue(row.footerText)
+  const progressRow = record(row.tableProgress)
   return {
     ...route(row), requestId: requiredString(row.requestId), sessionId: requiredString(row.sessionId),
     originRequestId: stringValue(row.originRequestId), turn: numberValue(row.turn),
@@ -208,6 +213,8 @@ function retainedResult(value: unknown): RetainedResult {
       return { content: attachmentParts(output.content ?? record(output.data)?.content) }
     }),
     sentAttachments: arrayValues(row.sentAttachments).map(requiredString), resultSent: row.resultSent === true,
+    ...(progressRow && { tableProgress: { sent: tableUuids(progressRow.sent), rejected: tableUuids(progressRow.rejected) } }),
+    ...(row.previousTurnLabel === true && { previousTurnLabel: true }),
     displayPathVersion: row.displayPathVersion === 1 ? 1 : undefined,
     delivered: typeof row.delivered === 'boolean' ? row.delivered : undefined, failed: row.failed === true,
     ...(row.singleTurn === true && { singleTurn: true }),

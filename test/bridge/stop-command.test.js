@@ -14,7 +14,7 @@ import { createBridge } from '../../dist/bridge.js';
 
 async function setup(t, {
   bound = true, status = 'idle', cancel = () => ({ accepted: true }), create, prompt, turnBoundaryOf, reconnectable = false,
-  cards = false, patchResult = () => ({ code: 0 }), replyCode = () => 0,
+  cards = false, patchResult = () => ({ code: 0 }), replyCode = () => 0, savedState,
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-bridge-stop-'));
   const statePath = join(dir, 'state.json');
@@ -56,7 +56,7 @@ async function setup(t, {
       message: {
         reply: async request => {
           calls.push({ kind: 'reply', request });
-          return { code: replyCode(), data: { message_id: `reply-${calls.length}` } };
+          return { code: await replyCode(request), data: { message_id: `reply-${calls.length}` } };
         },
         patch: async request => {
           calls.push({ kind: 'patch', request });
@@ -78,13 +78,13 @@ async function setup(t, {
     await bridge.idle();
     await rm(dir, { recursive: true, force: true });
   });
-  await writeFile(statePath, JSON.stringify(state));
+  await writeFile(statePath, JSON.stringify(savedState ?? state));
   await bridge.start();
   return {
-    agent, calls, cancellations, prompts, bridge, config,
+    agent, otherAgent, calls, cancellations, prompts, bridge, config,
     readState: async () => JSON.parse(await readFile(statePath, 'utf8')),
-    receive: (messageId, text) => bridge.receive({
-      messageId, chatId: 'chat', openId: 'owner', senderType: 'user', messageType: 'text', content: { text },
+    receive: (messageId, text, chatId = 'chat') => bridge.receive({
+      messageId, chatId, openId: 'owner', senderType: 'user', messageType: 'text', content: { text },
     }),
     emit: (type, data, session = agent.session) => bridge.onEvent(session, { type, data }),
     otherSession: otherAgent.session,
@@ -124,7 +124,7 @@ test('/stop leaves an idle bound session alone even when another session is runn
   assert.deepEqual(f.prompts, []);
 });
 
-test('/stop cancels the currently bound session and keeps queued Feishu messages', async t => {
+test('[STOP-02] /stop cancels the currently bound session and keeps queued Feishu messages', async t => {
   const f = await setup(t);
   await f.receive('active', '正在执行的请求');
   assert.equal(f.prompts.length, 1);
@@ -202,7 +202,7 @@ test('a failed wake can be retried on the next message after /stop', async t => 
   assert.deepEqual(f.prompts.map(({ content }) => content[0].text), ['排在宿主队列里', '继续一', '继续二']);
 });
 
-test('/stop acknowledges the cancellation request without claiming the turn has ended', async t => {
+test('[STOP-01] /stop acknowledges the cancellation request without claiming the turn has ended', async t => {
   const f = await setup(t, { status: 'running' });
   f.emit('turn/start', { turn: 1 });
   await f.receive('stop', '/stop');
@@ -381,12 +381,12 @@ async function openHelpStop(f) {
   const click = (value, overrides) => f.bridge.onAction({ ...event, ...overrides, value });
   assert.equal((await click(helpButton(initial, 'help-tab', 'maintenance').behaviors[0].value)).toast.type, 'info');
   await f.bridge.idle();
-  const getButton = () => helpButton(f.calls.findLast(({ kind, request }) => kind === 'patch' && request.path.message_id === messageId).request, 'help-run', 'stop');
+  const getButton = (action = 'help-run', id = 'stop') => helpButton(f.calls.findLast(({ kind, request }) => kind === 'patch' && request.path.message_id === messageId).request, action, id);
   assert.equal(getButton().text.content, '停止');
   assert.equal(getButton().disabled, false);
   const clickStop = (overrides, value = getButton().behaviors[0].value) => click(value, overrides);
   const showSessions = () => click(helpButton(initial, 'help-tab', 'sessions').behaviors[0].value);
-  return { clickStop, getButton, messageId, showSessions };
+  return { click, clickStop, getButton, messageId, showSessions };
 }
 
 for (const bound of [true, false]) {
@@ -548,4 +548,192 @@ test('Help stop skips a queued stale-card refresh if the owner loses authorizati
   await f.bridge.idle();
   assert.deepEqual(f.texts(messageId), []);
   assert.equal(f.calls.filter(({ kind }) => kind === 'patch').length, 1);
+});
+
+test('[STOP-12] /status and Help 查看 report unstarted requests for the current chat across a binding change', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date() });
+  const f = await setup(t, { cards: true });
+  f.config.progressStyle = 'none';
+  f.otherAgent.status = 'idle';
+  const { click, getButton, messageId: cardId } = await openHelpStop(f);
+  const button = getButton('help-open', 'status');
+  assert.equal(button.text.content, '查看');
+  assert.equal(button.disabled, false);
+  const value = button.behaviors[0].value;
+
+  async function checkStatus(commandId, expectedLines) {
+    const callOffset = f.calls.length;
+    const promptCount = f.prompts.length;
+    await f.receive(commandId, '/status');
+    assert.equal((await click(value)).toast.type, 'success');
+    await f.bridge.idle();
+
+    const replies = f.calls.slice(callOffset).filter(({ kind }) => kind === 'reply');
+    assert.deepEqual(replies.map(({ request }) => request.path.message_id), [commandId, cardId]);
+    const [typed, card] = replies.map(({ request }) => JSON.parse(request.data.content).text);
+    assert.equal(card, typed);
+    assert.deepEqual(typed.split('\n'), expectedLines);
+    assert.equal(f.prompts.length, promptCount);
+    assert.deepEqual(f.cancellations, []);
+  }
+
+  await checkStatus('status-idle', ['工作区：未选择', '会话：s', '状态：空闲', '排队：0 · 仅回传飞书请求']);
+  await f.receive('bind-second-chat', '/switch s', 'second-chat');
+  await f.receive('submitted', '已提交给宿主的请求');
+  await f.receive('queued', '当前聊天的待处理请求');
+  await f.receive('queued-other-chat', '另一个聊天的待处理请求', 'second-chat');
+  assert.deepEqual(f.prompts.map(({ sessionId, content }) => ({ sessionId, content })), [
+    { sessionId: 's', content: [{ type: 'text', text: '已提交给宿主的请求' }] },
+  ]);
+  await f.receive('status-other-chat', '/status', 'second-chat');
+  assert.deepEqual(f.texts('status-other-chat'), ['工作区：未选择\n会话：Session\n状态：空闲\n排队：1 · 仅回传飞书请求']);
+  await checkStatus('status-before-claim', ['工作区：未选择', '会话：s', '状态：空闲', '排队：2 · 仅回传飞书请求']);
+
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+  f.bridge.onClaimed(f.agent, { source: { rpcId: f.prompts[0].requestId } }, 1);
+  await checkStatus('status-after-claim', ['工作区：未选择', '会话：s', '状态：正在回复，新消息会排队', '排队：1 · 仅回传飞书请求']);
+
+  await f.receive('switch-session', '/switch other');
+  await checkStatus('status-after-switch', ['工作区：未选择', '会话：Other session', '状态：空闲', '排队：1 · 仅回传飞书请求']);
+
+  await f.receive('unbind', '/unbind');
+  await checkStatus('status-unbound', ['当前聊天还没有绑定会话。']);
+
+  t.mock.timers.tick(10 * 60_000);
+  const repliesBeforeStaleClick = f.calls.length;
+  const response = await click(value);
+  assert.equal(response.toast.type, 'error');
+  assert.match(response.toast.content, /菜单已过期.*重新发送命令/);
+  await f.bridge.idle();
+  assert.equal(f.calls.length, repliesBeforeStaleClick);
+  assert.equal(f.prompts.length, 1);
+});
+
+test('[STOP-03] the resumed request gets one final reply at its original message', async t => {
+  const f = await setup(t);
+  await f.receive('active', 'request A');
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+  f.bridge.onClaimed(f.agent, { source: { rpcId: f.prompts[0].requestId } }, 1);
+  await f.receive('queued', 'request B');
+  await f.receive('stop', '/stop');
+  assert.equal(f.prompts.length, 1, 'B must wait for the end of A');
+
+  f.agent.status = 'idle';
+  const stopped = { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } };
+  f.emit('turn/end', stopped);
+  await f.bridge.idle();
+  assert.equal(f.prompts.length, 2);
+  assert.equal(f.prompts[1].sessionId, 's');
+  assert.deepEqual(f.prompts[1].content, [{ type: 'text', text: 'request B' }]);
+
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 2 });
+  f.bridge.onClaimed(f.agent, { source: { rpcId: f.prompts[1].requestId } }, 2);
+  f.emit('assistant/message', {
+    turn: 2, step: 1, stream: [], message: { channel: 'final', content: [{ type: 'text', text: 'unique B output' }] },
+  });
+  f.agent.status = 'idle';
+  const completed = { turn: 2, reason: { kind: 'completed' } };
+  f.emit('turn/end', completed);
+  f.emit('turn/end', completed);
+  await f.bridge.idle();
+  const results = f.calls.filter(({ kind, request }) => kind === 'reply' && request.data.content.includes('unique B output'));
+  assert.deepEqual(results.map(({ request }) => request.path.message_id), ['queued']);
+  await f.receive('status', '/status');
+  assert.match(f.texts('status').join('\n'), /排队：0/);
+  assert.equal(f.prompts.length, 2);
+});
+
+for (const code of [0, 999]) {
+  test(`[STOP-16] a ${code === 0 ? 'successful' : 'failed'} pending stop acknowledgement does not stall the queue`, { timeout: 5000 }, async t => {
+    const ackStarted = Promise.withResolvers();
+    const ackResult = Promise.withResolvers();
+    const resumed = Promise.withResolvers();
+    const f = await setup(t, {
+      prompt: request => {
+        if (request.content[0]?.text === 'request B') resumed.resolve();
+      },
+      replyCode: async request => {
+        if (request.path.message_id === 'stop' && request.data.content.includes('已请求停止')) {
+          ackStarted.resolve();
+          return ackResult.promise;
+        }
+        return 0;
+      },
+    });
+    t.after(() => ackResult.resolve(code));
+    await f.receive('active', 'request A');
+    f.agent.status = 'running';
+    f.emit('turn/start', { turn: 1 });
+    f.bridge.onClaimed(f.agent, { source: { rpcId: f.prompts[0].requestId } }, 1);
+    await f.receive('queued', 'request B');
+    const stopping = f.receive('stop', '/stop');
+    try {
+      await ackStarted.promise;
+      assert.deepEqual(f.cancellations, [{ sessionId: 's' }]);
+      assert.equal(f.prompts.length, 1);
+      f.agent.status = 'idle';
+      f.emit('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } });
+      await resumed.promise;
+      assert.equal(f.prompts.length, 2, 'B is submitted while the first stop acknowledgement is pending');
+      assert.equal(f.prompts[1].sessionId, 's');
+      assert.deepEqual(f.prompts[1].content, [{ type: 'text', text: 'request B' }]);
+      assert.match(f.texts('stop').join('\n'), /已请求停止/);
+      assert.doesNotMatch(f.texts('stop').join('\n'), /当前轮已停止/);
+    } finally {
+      ackResult.resolve(code);
+      await stopping;
+    }
+    await f.bridge.idle();
+    assert.equal(f.texts('stop').filter(text => text.includes('当前轮已停止')).length, code === 0 ? 1 : 0);
+    assert.equal(f.prompts.length, 2);
+  });
+}
+
+test('[STOP-13] recovery submits only the undispatched request to its original session after rebinding', async t => {
+  const saved = await setup(t);
+  await saved.receive('already-dispatched', 'request A');
+  await saved.receive('undispatched', 'request B');
+  assert.equal(saved.prompts.length, 1);
+  const savedState = await saved.readState();
+  await saved.bridge.stop();
+  const originalRequest = savedState.pending.find(row => row.messageId === 'undispatched');
+  assert.equal(originalRequest.sessionId, 's');
+  savedState.chats.chat.sessionId = 'other';
+
+  const recovered = await setup(t, { savedState });
+  await recovered.bridge.idle();
+  assert.deepEqual(recovered.prompts.map(({ sessionId, requestId, content }) => ({ sessionId, requestId, content })), [{
+    sessionId: 's', requestId: originalRequest.requestId, content: originalRequest.content,
+  }]);
+  await recovered.receive('status', '/status');
+  assert.match(recovered.texts('status').join('\n'), /会话：other/);
+  assert.match(recovered.texts('status').join('\n'), /提交状态不明确/);
+  assert.equal(recovered.prompts.length, 1);
+});
+
+test('[STOP-18] a host cancellation error leaves the active turn eligible for another stop', async t => {
+  let attempts = 0;
+  const f = await setup(t, { status: 'running', cancel: () => {
+    if (++attempts === 1) throw new Error('synthetic cancellation failure');
+    return { accepted: true };
+  } });
+  f.emit('turn/start', { turn: 1 });
+
+  await f.receive('first-stop', '/stop');
+  await f.bridge.idle();
+  assert.deepEqual(f.cancellations, [{ sessionId: 's' }]);
+  assert.deepEqual(f.texts('first-stop'), ['处理失败：synthetic cancellation failure']);
+
+  await f.receive('second-stop', '/stop');
+  assert.deepEqual(f.cancellations, [{ sessionId: 's' }, { sessionId: 's' }]);
+  assert.deepEqual(f.texts('second-stop'), ['已请求停止当前轮，排队消息保留。']);
+  assert.deepEqual(f.prompts, []);
+
+  f.emit('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } });
+  await f.bridge.idle();
+  assert.deepEqual(f.texts('first-stop'), ['处理失败：synthetic cancellation failure']);
+  assert.deepEqual(f.texts('second-stop'), ['已请求停止当前轮，排队消息保留。', '当前轮已停止。']);
 });

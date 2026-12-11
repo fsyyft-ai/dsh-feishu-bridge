@@ -1,6 +1,6 @@
 {
   "name": "@fsyyft-ai/dsh-feishu-bridge",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Connect Feishu and Lark chats to DeepSeek Harness sessions.",
   "license": "MIT",
   "repository": {
@@ -29,12 +29,14 @@
   ],
   "engines": {
     "node": ">=24",
-    "dsh": ">=0.2.2-rc.5 <0.3.0-0 || 0.3.0-rc.1"
+    "dsh": ">=0.2.2-rc.5"
   },
   "scripts": {
     "build": "tsc --project tsconfig.json && tsc --project tsconfig.client.json --noEmit && esbuild src/client.ts --bundle --format=iife --target=es2024 --outfile=dist/client.js",
     "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.client.json --noEmit",
     "test": "npm run build && c8 --all --src dist --include \"dist/**/*.js\" --100 --per-file node --test \"test/**/*.test.js\"",
+    "test:scenario": "npm run build && node test/run-scenario.mjs",
+    "merge:check": "node .agents/scripts/check-merge.mjs",
     "prepack": "npm run build && node .github/scripts/minify-dist.mjs",
     "release:pre": "node .github/scripts/npm-version.mjs --local-pre",
     "release:sync": "node .github/scripts/npm-version.mjs --sync"

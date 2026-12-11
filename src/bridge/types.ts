@@ -147,6 +147,9 @@ export interface RetainedResult extends MessageRoute {
   outputs: Output[]
   sentAttachments: string[]
   resultSent: boolean
+  /** 仅表格分卡及降级路径记录各分段的投递 UUID。 */
+  tableProgress?: { sent: string[]; rejected: string[] }
+  previousTurnLabel?: true
   displayPathVersion?: 1
   delivered?: boolean
   config: ReactionConfig

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { Buffer } from 'node:buffer'
+import { splitTables, tableRanges } from './table-chunks.js'
 import { createHash } from 'node:crypto'
 import type { ToolKind } from '../bridge/types.js'
 import { displayPathProjection, displayPathText } from '../display-path.js'
@@ -343,10 +344,46 @@ export function updateProgress(model: ProgressModel, payload: ProgressPayload = 
 interface Fence { marker: string; open: string }
 const originalRange = (text: string) => (start: number, end: number) => text.slice(start, end)
 
+interface ResultPart { original: string; display: string; index: number; child?: number; plain?: boolean }
+
+// Keep the old ordinal for unaffected cards, including cards after a split.
 export function resultDeliveryChunks(text: string, legacy: boolean) {
-  if (legacy) return { chunks: splitResultText(text, displayPathProjection(text)), changed: false }
-  const displayed = displayPathText(text)
-  return { chunks: splitResultText(displayed, originalRange(displayed)), changed: displayed !== text }
+  const source = legacy ? text : displayPathText(text)
+  const base = splitResultText(source, legacy ? displayPathProjection(text) : originalRange(source))
+  const ranges = tableRanges(source)
+  const chunks: ResultPart[] = []
+  let next = 0
+  for (let i = 0; i < base.length; i++) {
+    const index = i
+    let { original, display } = base[i]
+    // Rejoin only boundaries inside a table before choosing whole-row breaks.
+    while (i + 1 < base.length) {
+      const edge = base[i].end
+      while (next < ranges.length && ranges[next].end <= edge) next++
+      if (next === ranges.length || ranges[next].start >= edge) break
+      i++
+      original += base[i].original
+      display += base[i].display
+    }
+    const parts = splitTables(display, 4)
+    if (index === i && parts.length === 1) chunks.push({ original, display, index })
+    else {
+      let child = 0
+      for (const part of parts) {
+        // An extra line ending can push a complete row past the byte budget.
+        if (Buffer.byteLength(JSON.stringify(part)) - 2 > 7968 && tableRanges(part).length) {
+          const compact = part.trim()
+          const plain = Buffer.byteLength(JSON.stringify(compact)) - 2 > 7968
+          chunks.push({ original, display: plain ? part : compact, index, child: child++, plain })
+          continue
+        }
+        for (const piece of splitResultText(part, originalRange(part))) {
+          if (piece.display.trim()) chunks.push({ original, display: piece.display, index, child: child++ })
+        }
+      }
+    }
+  }
+  return { chunks, changed: source !== text }
 }
 
 export function resultChunks(text: unknown) {
@@ -355,7 +392,7 @@ export function resultChunks(text: unknown) {
 
 // Prefer complete paragraphs and lines. Close and reopen code fences across cards.
 function splitResultText(text: string, project: (start: number, end: number) => string) {
-  const chunks: { original: string; display: string }[] = []
+  const chunks: { original: string; display: string; end: number }[] = []
   let chunk = ''
   let fence: Fence | null = null
   let start = 0, end = 0
@@ -363,7 +400,7 @@ function splitResultText(text: string, project: (start: number, end: number) => 
   const size = (value: string) => Buffer.byteLength(JSON.stringify(value)) - 2
   const flush = () => {
     const closing = fence ? `\n${fence.marker}` : ''
-    chunks.push({ original: chunk + closing, display: reopening + project(start, end) + closing })
+    chunks.push({ original: chunk + closing, display: reopening + project(start, end) + closing, end })
     reopening = fence ? `${displayPathText(fence.open)}\n` : ''
     chunk = fence ? `${fence.open}\n` : ''
     start = end

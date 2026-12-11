@@ -96,3 +96,62 @@ test('ordinary commands retain a 120 second timeout and successful waits detach 
   lifecycle.abort()
   assert.equal(signal.aborted, false)
 })
+
+test('[COMPACT-08] timeout requests cancellation and waits for the Host to settle', async t => {
+  const c = clock(t)
+  const host = Promise.withResolvers()
+  const signals = []
+  const commands = { execute(_agent, _text, _args, signal) {
+    signals.push(signal)
+    return host.promise
+  } }
+  const results = []
+  const work = executeWithCommandTimeout(commands, {}, '/compact', 1, new AbortController().signal)
+    .then(result => results.push(result), error => results.push(error))
+  try {
+    assert.equal(signals.length, 1)
+    assert.equal(signals[0].aborted, false)
+    c.fire()
+    assert.ok(signals[0].reason instanceof CompactWaitTimeout)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(results, [])
+  } finally {
+    host.resolve({ result: { kind: 'error' } })
+    await work
+  }
+  assert.deepEqual(results, [signals[0].reason])
+  assert.equal(signals.length, 1)
+  assert.equal(c.timers.size, 0)
+})
+
+test('[COMPACT-10] zero disables the compact timer while a positive override is used and cleaned up', async t => {
+  const c = clock(t)
+  for (const seconds of [0, 2]) {
+    const lifecycle = new AbortController()
+    const host = Promise.withResolvers()
+    const calls = []
+    const commands = { execute(agent, text, attachments, signal) {
+      calls.push({ agent, text, attachments, signal })
+      return host.promise
+    } }
+    const agent = { id: 's' }
+    const text = '  /COMPACT Keep recent  '
+    const expected = { result: { kind: 'success', text: '完成' } }
+    const work = executeWithCommandTimeout(commands, agent, text, seconds, lifecycle.signal)
+    try {
+      assert.deepEqual([...c.timers.values()].map(timer => timer.ms), seconds === 0 ? [] : [2000])
+      assert.equal(calls.length, 1)
+      const [call] = calls
+      assert.equal(call.agent, agent)
+      assert.equal(call.text, text)
+      assert.deepEqual(call.attachments, [])
+      assert.equal(call.signal.aborted, false)
+    } finally {
+      host.resolve(expected)
+      assert.equal(await work, expected)
+    }
+    assert.equal(c.timers.size, 0)
+    lifecycle.abort()
+    assert.equal(calls[0].signal.aborted, false)
+  }
+})

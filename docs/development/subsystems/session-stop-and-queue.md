@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 会话停止与消息队列
 
+[相关教训](../LESSONS.md#session-stop-and-queue)
+
 ## 职责与边界
 
 飞书聊天绑定会话 A，A 正在处理一条已被宿主认领的飞书消息，B、C 依次进入桥接队列。用户发出停止请求时，桥接插件向 DSH 请求取消 **A 的当前轮次**，保留会话绑定和排队消息。DSH 负责取消并报告轮次如何结束，桥接插件据此生成反馈并尝试推进 A 的队列。
@@ -72,13 +74,50 @@ sequenceDiagram
 
 ## 如何验证
 
+### 业务测试矩阵
+
+| 场景编号 | 业务场景（前置条件与操作） | 可观察的预期结果 | 自动化用例 | 真实联调步骤 |
+| --- | --- | --- | --- | --- |
+| `STOP-01` | 首条文字 `/stop` 已获宿主接受，绑定会话的同一轮仍未结束，再发一条 `/stop`。 | 第二条命令提示等待结束，宿主取消调用仍为一次。 | [`[STOP-01] /stop acknowledges the cancellation request without claiming the turn has ended`](../../../test/bridge/stop-command.test.js#L205) | [同一轮重复停止](#同一轮重复停止)需有可控的取消完成条件及宿主取消调用记录。 |
+| `STOP-02` | 已认领的 A 正在运行，B、C 在桥接队列中，发送文字 `/stop`。 | 宿主只收到取消 A 的调用。接受后、A 结束前无新提交。A 用户中止后只提交 B，B 认领并结束后才提交 C，各一次且发往原会话。 | [`[STOP-02] /stop cancels the currently bound session and keeps queued Feishu messages`](../../../test/bridge/stop-command.test.js#L127) | [两条排队消息](#两条排队消息)核对真实轮次与回复顺序。 |
+| `STOP-03` | 已认领的 A 被文字 `/stop` 停止，唯一排队项 B 随后正常完成。 | DSH 只认领并执行 B 一轮，飞书只在原聊天发出一条引用 B 原消息的最终答复，观察窗口结束时排队为零。 | [`[STOP-03] the resumed request gets one final reply at its original message`](../../../test/bridge/stop-command.test.js#L613)断言 B 只提交一次、发往原会话，重复结束事件只向 B 原消息调用一次结果回复，排队归零。 | [文字停止步骤 1–5](#操作与判定)核对 DSH 实际认领次数和飞书实际送达次数。 |
+| `STOP-04` | 文字 `/stop` 命中运行中的轮次，宿主先接受，再报告结束。分别观察匹配的用户中止、自然完成和不匹配的结束事件。 | 命令消息先收到请求回执。匹配且用户中止后才收到停止确认。自然完成或不匹配的事件不触发确认。若 A 由飞书发起，A 原消息另有停止结果，归档为处理未完成且无 `Done`。 | [`[STOP-01] /stop acknowledges the cancellation request without claiming the turn has ended`](../../../test/bridge/stop-command.test.js#L205)、[`/stop does not report a naturally completed turn as stopped`](../../../test/bridge/stop-command.test.js#L340)、[`[STOP-02] /stop cancels the currently bound session and keeps queued Feishu messages`](../../../test/bridge/stop-command.test.js#L127) | [文字停止步骤 3–6](#操作与判定)覆盖匹配用户中止，并说明如何记录偶遇的自然完成。待补充可重复触发自然完成及不匹配事件、核对原任务归档的步骤。 |
+| `STOP-05` | 未绑定、当前绑定没有可定位的运行轮次，或文字 `/stop` 带多余参数。另一个会话可同时运行。 | 分别提示先绑定、当前无可停止轮次或用法，无取消调用。帮助卡对未绑定或空闲给出相同反馈。宿主明确无开放轮次时，先前观察到的开始事件不会改变判定。 | [`/stop tells an unbound chat to bind a session`](../../../test/bridge/stop-command.test.js#L111)、[`/stop leaves an idle bound session alone even when another session is running`](../../../test/bridge/stop-command.test.js#L119)、[`/stop respects a host boundary with no open turn even if it received a turn/start`](../../../test/bridge/stop-command.test.js#L290)、[`/stop leaves a running agent alone when no turn has been observed and the host has no boundary`](../../../test/bridge/stop-command.test.js#L301)、[`/stop shows usage for arguments and leaves the running turn alone`](../../../test/bridge/stop-command.test.js#L332)、[`Help stop shares /stop feedback when idle`](../../../test/bridge/stop-command.test.js#L393)、[`Help stop shares /stop feedback when unbound`](../../../test/bridge/stop-command.test.js#L393) | 待补充。 |
+| `STOP-06` | 文字 `/stop` 已捕获目标，执行取消前目标轮替换（含相同轮号）或聊天绑定切换；另测旧连接被替换。 | 轮次、绑定变化时提示重新发起并保持新轮运行；旧连接命令无取消及回复。 | [`/stop declines to cancel a replacement turn with the same turn number`](../../../test/bridge/stop-command.test.js#L259)、[`/stop declines to cancel when the chat changes binding during the request`](../../../test/bridge/stop-command.test.js#L272)、[`/stop ignores a command from a replaced Feishu connection`](../../../test/bridge/stop-command.test.js#L98) | [文字停止步骤 6](#操作与判定)说明如何记录偶遇的竞态。待补充可重复制造轮次、绑定与连接变化的步骤。 |
+| `STOP-07` | 对正在运行的会话发起 `/stop`，宿主缺少取消接口或明确拒绝。 | 分别提示不支持或未确认接收。拒绝时没有已请求或已停止提示。 | [`/stop explains when the host does not expose session cancellation`](../../../test/bridge/stop-command.test.js#L351)、[`/stop reports when the host does not accept the cancellation request`](../../../test/bridge/stop-command.test.js#L359) | 待补充。同一入口使用支持相应失败条件的测试环境。 |
+| `STOP-08` | 停止请求已获接受，目标轮结束前撤销请求者授权，或开始替代轮后才收到旧轮结束。 | 不追加停止确认。 | [`/stop does not send a completion reply to a sender whose authorization was revoked`](../../../test/bridge/stop-command.test.js#L308)、[`/stop discards a pending confirmation when a different turn starts`](../../../test/bridge/stop-command.test.js#L320) | 待补充。 |
+| `STOP-09` | 普通 `prompt` 仍在等宿主接收，对当前运行轮发文字 `/stop` 或点击有效的帮助卡「停止」。 | 请求取消无需等待普通提交返回。卡片先应答回调，随后才取消目标轮，命令结果引用帮助卡。 | [`/stop bypasses a blocked prompt in the same chat`](../../../test/bridge/stop-command.test.js#L233)、[`Help stop bypasses a blocked prompt and reports confirmation on the card`](../../../test/bridge/stop-command.test.js#L405) | [两种入口的联调说明](#其他真实联调场景)给出回执与停止确认的观察点。待补充阻塞普通提交和验证卡片回调顺序的方法。 |
+| `STOP-10` | 使用帮助卡停止时，卡片标识或授权无效、页签或绑定版本变化、点击后目标轮替换，或反馈发送失败。 | 无效操作被拒；可刷新时先更新卡片再等用户确认，刷新失败给出提示；换轮不会取消新轮，回执后失权不再发起取消或刷新；反馈发送失败时提示。 | [`Help stop rejects other users, invalid card identities and stale revisions`](../../../test/bridge/stop-command.test.js#L440)、[`Help stop rejects a binding that changed and returned to the shown session`](../../../test/bridge/stop-command.test.js#L462)、[`Help stop cannot cancel the next turn if the clicked turn changes before execution`](../../../test/bridge/stop-command.test.js#L485)、[`Help stop checks that authorization still holds after callback acknowledgement`](../../../test/bridge/stop-command.test.js#L499)、[`Help stop rejects a button from a tab that is no longer displayed`](../../../test/bridge/stop-command.test.js#L510)、[`Help stop reports failed command feedback delivery`](../../../test/bridge/stop-command.test.js#L523)、[`Help stop skips a queued stale-card refresh if the owner loses authorization`](../../../test/bridge/stop-command.test.js#L532) | 待补充。 |
+| `STOP-11` | 已提交给宿主的飞书请求尚未认领，停止同会话的桌面轮后再发消息；另测首次唤醒提交失败。 | 不重复提交宿主已接收的消息，先提交桥接队首。一旦首次唤醒失败且宿主仍未认领，下条消息可再次发起唤醒。 | [`a new Feishu message wakes an unclaimed inbox after /stop cancels a desktop turn`](../../../test/bridge/stop-command.test.js#L165)、[`a failed wake can be retried on the next message after /stop`](../../../test/bridge/stop-command.test.js#L189) | 待补充。 |
+| `STOP-12` | 从文字 `/status` 与帮助卡「查看」观察未绑定、运行与空闲，比较认领前后的排队数；切换绑定后用仍有效的旧卡查询，再等原卡过期。 | 查询当前绑定。计数按当前聊天和未开始请求统计，保留同聊天切绑前未开始的请求；两个入口分别引用命令或卡片，不启动或取消轮次。过期卡提示重新发送命令且不发送状态回复。 | [`[STOP-12] /status and Help 查看 report unstarted requests for the current chat across a binding change`](../../../test/bridge/stop-command.test.js#L553)覆盖有效旧卡和过期卡。 | [切绑前后的队列查询](#切绑前后的队列查询)核对实际卡片和文字回复。 |
+| `STOP-13` | 桥接重启时，状态中同时有一条已标记派发的请求和一条尚未派发的请求。 | 仅尚未提交且可安全恢复的请求沿原会话继续，保留内容和请求 ID。已派发项提示提交状态不明确。重投旧消息的去重见 [`DELIVERY-03`](chat-message-delivery.md#业务测试矩阵)。 | [`[STOP-13] recovery submits only the undispatched request to its original session after rebinding`](../../../test/bridge/stop-command.test.js#L695)用不同的当前绑定验证原目标、内容、请求 ID 和提交次数，并断言已派发项提示。 | 待补充。 |
+| `STOP-14` | 恢复队列时请求的附件暂存凭据已过期，或排队用户授权已撤销，另有可继续的项。 | 两类请求均不派发，`/status` 显示各自中断原因，合法项继续提交。 | [`fails closed on corrupt state and retains interruption reasons for revoked and expired requests`](../../../test/bridge/bridge.test.js#L1171) | 待补充。 |
+| `STOP-15` | 同会话较早的请求提交失败，或恢复的排队项缺失消息内容，随后仍有可执行请求。 | 原消息收到失败反馈，后续队列继续推进；一个聊天等待提交时，不影响另一个会话接收请求。 | [`serializes one chat through a failed dispatch and admits the next chat independently`](../../../test/bridge/bridge.test.js#L1196)、[`missing queued prompt content reports a failure and releases the queue`](../../../test/bridge/bridge.test.js#L3020) | 待补充。 |
+| `STOP-16` | 宿主已接受停止，目标轮用户中止时首条请求回执仍在传输，且下一条消息在排队。 | 队列可以推进。首条回执成功后才发送命令停止确认，首条回执失败时不发送确认。 | [`[STOP-16] a successful pending stop acknowledgement does not stall the queue`](../../../test/bridge/stop-command.test.js#L650)、[`[STOP-16] a failed pending stop acknowledgement does not stall the queue`](../../../test/bridge/stop-command.test.js#L650)分别控制首条回复成功及失败，两种情况都核对原会话的下一条请求只提交一次。 | 待补充可控回执延迟和失败的隔离环境及取证步骤。 |
+| `STOP-17` | 较早的普通消息仍由会话 A 处理，来自同一飞书聊天的新请求排队。提交该请求后，聊天先切换工作区，再由宿主认领。 | 已提交请求继续由原会话 A 处理，最终结果引用原消息，保留 A 的工作区归属。 | [`isolates owned turns, freezes queued routing, and marks Done only for explicit goal completion`](../../../test/bridge/bridge.test.js#L1081) | 待补充。 |
+| `STOP-18` | 首次文字 `/stop` 调用宿主取消接口时抛错，目标轮仍在运行。再发一次命令，这次宿主接受并报告用户中止。 | 首条命令只收到失败回复。第二条仍可请求取消原轮，获接受后收到请求回执，匹配中止后收到停止确认。两条命令都不创建新轮。 | [`[STOP-18] a host cancellation error leaves the active turn eligible for another stop`](../../../test/bridge/stop-command.test.js#L717)核对两次取消目标、两条原消息的独立回复以及没有新增提交。 | 待补充能控制宿主取消接口抛错的隔离环境和步骤。 |
+
+### 自动化断言
+
 以下用例使用模拟宿主和飞书传输。带事件顺序的断言用于判断桥接是否提交请求及发出回复。
+
+从仓库根目录按[场景编号复跑](../README.md#按场景运行自动化测试)。每条命令先构建，再选择本文件中对应编号的用例。
+
+```bash
+npm run test:scenario -- STOP-01 test/bridge/stop-command.test.js
+npm run test:scenario -- STOP-02 test/bridge/stop-command.test.js
+npm run test:scenario -- STOP-03 test/bridge/stop-command.test.js
+npm run test:scenario -- STOP-12 test/bridge/stop-command.test.js
+npm run test:scenario -- STOP-13 test/bridge/stop-command.test.js
+npm run test:scenario -- STOP-16 test/bridge/stop-command.test.js
+```
 
 | 测试用例 | 前置条件与输入事件 | 关键断言 |
 | --- | --- | --- |
-| [`/stop cancels the currently bound session and keeps queued Feishu messages`](../../../test/bridge/stop-command.test.js#L127) | 宿主认领 A 的第 1 轮，B、C 在桥接队列。先发送 `/stop`，再注入第 1 轮的用户中止事件。随后让宿主认领 B，并注入第 2 轮的完成事件。 | 取消调用只指向 A，且只调用一次。在第 1 轮结束前，`prompt` 调用总数仍是 1。第 1 轮结束后变为 2，新增 B；B 的轮次结束后变为 3，新增 C。在该测试的观察窗口内，B、C 各提交一次且都提交给 A。原消息得到停止反馈，归档状态为「处理未完成」，且无 `Done`。 |
+| [`[STOP-02] /stop cancels the currently bound session and keeps queued Feishu messages`](../../../test/bridge/stop-command.test.js#L127) | 宿主认领 A 的第 1 轮，B、C 在桥接队列。先发送 `/stop`，再注入第 1 轮的用户中止事件。随后让宿主认领 B，并注入第 2 轮的完成事件。 | 取消调用只指向 A，且只调用一次。在第 1 轮结束前，`prompt` 调用总数仍是 1。第 1 轮结束后变为 2，新增 B；B 的轮次结束后变为 3，新增 C。在该测试的观察窗口内，B、C 各提交一次且都提交给 A。原消息得到停止反馈，归档状态为「处理未完成」，且无 `Done`。 |
 | [`/stop leaves an idle bound session alone even when another session is running`](../../../test/bridge/stop-command.test.js#L119) | A 已绑定但空闲，另一个会话运行中。发送 `/stop`。 | 回复当前会话空闲，`cancel` 和 `prompt` 均未调用。 |
-| [`/stop acknowledges the cancellation request without claiming the turn has ended`](../../../test/bridge/stop-command.test.js#L205) | A 第 1 轮运行中，发送两次 `/stop`。依次注入另一会话的第 1 轮、A 的第 2 轮和最终匹配的 A 第 1 轮用户中止事件。 | 首次仅回已请求并保留队列，第二次提示等待，取消仍只有一次。前两个结束事件未追加停止确认，匹配事件才追加，本案例没有新 `prompt`。 |
+| [`[STOP-01] /stop acknowledges the cancellation request without claiming the turn has ended`](../../../test/bridge/stop-command.test.js#L205) | A 第 1 轮运行中，发送两次 `/stop`。依次注入另一会话的第 1 轮、A 的第 2 轮和最终匹配的 A 第 1 轮用户中止事件。 | 首次仅回已请求并保留队列，第二次提示等待，取消仍只有一次。前两个结束事件未追加停止确认，匹配事件才追加，本案例没有新 `prompt`。 |
+| [`[STOP-12] /status and Help 查看 report unstarted requests for the current chat across a binding change`](../../../test/bridge/stop-command.test.js#L553) | 同会话绑定两个合成聊天，当前聊天从空闲开始发送两条普通消息，另一聊天发送一条。比较宿主认领前、认领后、当前聊天切绑及解绑后的文字和卡片状态。 | 当前聊天排队数依次为 `0 → 2 → 1`，另一聊天的请求单独计数。切绑后旧卡与文字均显示新会话并保留本聊待处理项，解绑后均提示未绑定。每次只发两条同内容回复，分别引用命令和原卡；查询不新增 `prompt` 或 `cancel` 调用。 |
 | [`Help stop bypasses a blocked prompt and reports confirmation on the card`](../../../test/bridge/stop-command.test.js#L405) | 普通 `prompt` 被阻塞，点帮助卡「停止」，再注入匹配的用户中止事件。 | 卡片先应答回调，随后才取消 A。帮助卡消息收到请求回执及停止确认。 |
 | [`a new Feishu message wakes an unclaimed inbox after /stop cancels a desktop turn`](../../../test/bridge/stop-command.test.js#L165) | 桌面轮次运行，宿主有一条未认领消息，桥接另排一条。先停止桌面轮并注入结束事件，再发送新消息。 | 桌面轮结束时仍只有原先一次 `prompt` 调用。新消息唤醒后，先提交桥接队首，再在相关轮次结束后提交新消息。 |
 | [`/stop does not report a naturally completed turn as stopped`](../../../test/bridge/stop-command.test.js#L340) | 发出停止请求，匹配轮次的结束原因为 `completed`。 | 宿主收到取消请求，停止入口未收到「已停止」或「停止成功」。 |
@@ -120,4 +159,14 @@ sequenceDiagram
 
 在隔离测试聊天准备一个正在运行的飞书轮次和两条可区分的排队消息，分别用命令和帮助卡试验。记录 DSH 版本、入口和卡片设置，观察飞书实际显示的两阶段反馈，再到 DSH 核对目标轮结束以及 B、C 的实际认领与执行顺序。模拟测试的提交次数不能证明真实环境下的执行或送达次数。
 
-观察队列时，分别通过 `/status` 和帮助卡查询，核对两处文字回复的位置及认领前后的未开始项计数。切换绑定并保留旧会话的一条同聊待处理请求，用仍有效的旧卡「查看」，预期显示新绑定且仍计入该项，过期菜单应提示重新发送命令。卡片入口和排队计数在上列测试中没有直接断言。
+#### 同一轮重复停止
+
+在具备可控取消完成和宿主取消调用记录的隔离环境，按[文字停止前置要求](#前置与取证)启动 A。发送第一条 `/stop`，等收到请求回执且宿主仍报告 A 的原轮次开放，再发送第二条。待第二条回复后，记录其等待结束提示和宿主仅有一次指向 A 的取消调用。允许 A 结束后，核对只有第一条命令收到停止确认。如果第二条处理前 A 已结束，本次无法验证同轮重复请求。无法控制结束或记录调用时，将实测记为阻塞。
+
+#### 两条排队消息
+
+按[文字停止步骤 1–2](#操作与判定)启动 A 并排入 B。B 使用会短暂等待再回复的任务，另排入带独立结果标记的 C。仅当 A 仍运行且 `/status` 显示排队 `2` 时停止 A。用 DSH 的会话和轮次记录依次核对 A 用户中止、B 认领和结束、C 认领和结束，每条认领一次。用时间或事件序号确认 A 结束前没有 B、C，B 结束前没有 C。再以原消息的引用分别核对飞书结果，沿用步骤 5 的观察窗口与排队归零判定。
+
+#### 切绑前后的队列查询
+
+在隔离测试聊天先打开 `/help` 并进入有「查看」的页签。绑定 A，按[文字停止步骤 1–2](#操作与判定)让 A 占用该会话并排入 B。保持 B 尚未被认领，用 `/status` 和帮助卡「查看」各查一次。切到空闲会话后，在 A 结束前再次从两个入口查询。两处均应显示新绑定和同聊排队 `1`，文字回复引用命令，卡片回复引用原帮助卡。原卡保留至过期后再点击，核对提示重新发送命令且没有新的状态回复。若 A 已结束或 B 已被认领，更换批次重试。用 DSH 轮次记录确认查询没有新建轮次或发起停止。
