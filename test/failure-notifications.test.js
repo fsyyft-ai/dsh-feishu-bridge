@@ -139,6 +139,48 @@ test('[FAILURE-05] 当前绑定 B 时收到已关注 A 的异常，可从原卡�
   assert.deepEqual(f.prompts, []);
 });
 
+test('[FAILURE-05] 未绑定时从异常卡切回，状态和模型菜单均使用投影标题', async t => {
+  const f = await watch(t);
+  const agent = f.agents[binding.sessionId];
+  delete agent.session.header.title;
+  const snapshot = f.services.sessionProjections.snapshot;
+  f.services.sessionProjections.snapshot = (session, keys) => keys[0] === 'title'
+    ? { values: { title: '最新测试标题' } } : snapshot(session, keys);
+  await fail(f);
+  await f.receive('unbind', '/unbind', dm);
+  const [card] = created(f);
+  assert.equal((await click(f, card, 'switch')).toast.type, 'success');
+  await f.bridge.idle();
+  await f.receive('status', '/status', dm);
+  assert.match(content(f.reply('status', 'text')).text, /会话：最新测试标题/);
+  assert.equal((await click(f, card, 'model')).toast.type, 'success');
+  await f.bridge.idle();
+  const menu = f.calls.find(c => c.kind === 'reply' && c.request.data.content.includes('Second Model'));
+  assert.match(menu.request.data.content, /最新测试标题/);
+  await f.receive('return', '/back', dm);
+  assert.equal((await f.state()).chats[dm.chatId].sessionId, undefined);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('[FAILURE-05] 标题投影为 ID 时仍读取会话头，投影失效后保留同一绑定的可读标题', async t => {
+  const f = await watch(t, { ...binding, sessionTitle: binding.sessionId });
+  const agent = f.agents[binding.sessionId];
+  agent.session.header.title = '有效标题';
+  const snapshot = f.services.sessionProjections.snapshot;
+  f.services.sessionProjections.snapshot = (session, keys) => keys[0] === 'title'
+    ? { values: { title: binding.sessionId } } : snapshot(session, keys);
+  await fail(f);
+  const [card] = created(f);
+  for (const header of ['有效标题', '  ']) {
+    agent.session.header.title = header;
+    assert.equal((await click(f, card, 'switch')).toast.type, 'success');
+    await f.bridge.idle();
+    const chat = (await f.state()).chats[dm.chatId];
+    assert.equal(chat.sessionTitle, '有效标题');
+    assert.equal(chat.questionPrevious, undefined);
+  }
+});
+
 test('[FAILURE-06] 桌面开始新轮次后旧卡不可再次重试', async t => {
   const f = await watch(t);
   await fail(f);

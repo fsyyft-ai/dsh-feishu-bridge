@@ -2000,12 +2000,15 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     return { hostname: hostName(), workspace: workspaceBasename(workspace?.path) || workspaceBasename(cwd) || workspace?.title || 'X' }
   }
 
-  function replySessionTitle(session: unknown) {
+  function projectedTitle(session: unknown) {
     try {
       const title = hostService(host, 'sessionProjections', 'snapshot')?.snapshot(session, ['title'])?.values?.title
       if (typeof title === 'string' && title.trim()) return title
     } catch { /* The host may not expose the title projection. */ }
-    return stringValue(record(record(session)?.header)?.title)
+  }
+
+  function replySessionTitle(session: unknown) {
+    return projectedTitle(session) ?? stringValue(record(record(session)?.header)?.title)
   }
 
   function progressPayload(progress: Progress) {
@@ -2160,7 +2163,21 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const session = hostService(host, 'agents', 'get')?.get(sessionId)?.session
     if (!session) throw new Error('原会话未打开')
     const chat = ensureChat(chatId)
-    if (chat.sessionId === sessionId) return
+    const sameSession = chat.sessionId === sessionId
+    // An ID persisted by an older card switch must not mask a readable title.
+    const title = [
+      projectedTitle(session),
+      session.header?.title,
+      sameSession ? chat.sessionTitle : undefined,
+      chat.sessions.find(item => item.id === sessionId)?.title,
+      ...questions.subscriptions(sessionId).filter(route => route.chatId === chatId).map(route => route.sessionTitle),
+    ].find(value => value?.trim() && value.trim() !== sessionId)?.trim() || sessionId
+    if (sameSession) {
+      if (chat.sessionTitle === title) return
+      chat.sessionTitle = title
+      await saveState()
+      return
+    }
     chat.questionPrevious = {
       sessionId: chat.sessionId, sessionTitle: chat.sessionTitle,
       workspaceId: chat.workspaceId, workspaceTitle: chat.workspaceTitle,
@@ -2170,7 +2187,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     chat.workspaceId = workspace?.id
     chat.workspaceTitle = workspace?.title
     chat.sessions = []
-    bindSession(chat, { id: sessionId, title: session.header?.title || sessionId })
+    bindSession(chat, { id: sessionId, title })
     await saveState()
   }
 
