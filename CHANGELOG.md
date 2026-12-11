@@ -8,6 +8,26 @@ SPDX-License-Identifier: MIT
 
 本文件记录项目的主要变更，格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.8]
+
+### 变更
+
+- **支持 DSH `0.3.0-rc.1`。** 同时保留 `>=0.2.2-rc.5 <0.3.0-0` 的兼容范围。`/models` 和按名称切换模型优先使用宿主的新模型目录，宿主未提供新接口时会使用旧接口。 [安装说明](README.md#安装)
+- **跟进卡显示工具输出摘要。** 在私聊用 `/follow` 跟进会话时，展开「工具」可查看本轮历史和实时更新中的命令、文件读取等输出摘要。摘要经过脱敏和截断，省略调用参数、提问回答和计划评审答复。 [飞书导航与帮助](README.md#飞书导航与帮助)
+- **进度卡区分命令结束原因。** 显示完成、失败、主动停止、信号终止或超时，并在可用时保留退出码。主动停止使用灰色状态。
+
+### 修复
+
+- **待答与审批重叠时保留正确提示。** 跟进卡优先提示尚未处理的工具审批，审批结束后继续显示剩余待答，全部处理后恢复「跟进中」。DSH 创建会话 Agent 时，也会重新读取该会话的待答状态。
+- **模型卡和重发卡校验发送回执。** 模型卡确认送达后才更新 `/model <序号>` 使用的列表。重发卡缺少有效回执时，改用文字提示用户发送 `/resend`。
+- **状态写入失败时保留已确认的投递。** 正式回复和附件送达后，即使状态暂时写入失败，也保留本次运行中的发送回执。`feishu_send` 在中途无法保存进度时暂停，同一进程内存储恢复且临时内容仍可用时，可从首个未发送分段继续。若仅最终回执写入失败，插件会尝试补写，后续重试返回已有回执。 [结果重发](docs/development/subsystems/session-result-replay.md) · [飞书发送工具](docs/feishu-send.md)
+
+### 开发与发布
+
+- 补充消息处理、投递回执、启动通知及本地状态和日志写入的故障诊断。使用错误码、处理阶段和分段计数定位问题。 [日志与运行状态](README.md#日志与运行状态)
+- 更新测试覆盖率工具及其依赖，修复开发依赖中的安全问题。
+- 新增中文 Bug、需求和通用任务表单，以及开发与验收规范、子系统说明和真实飞书联调指南。 [开发与验收规范](docs/development/README.md) · [联调场景与记录](docs/development/subsystems/README.md#飞书页面自主联调索引)
+
 ## [0.1.7]
 
 ### 新增
@@ -127,6 +147,7 @@ SPDX-License-Identifier: MIT
 
 - 首次发布可安装的 DSH Host 插件基础结构，提供图标和中英文元数据。
 
+[0.1.8]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/fsyyft-ai/dsh-feishu-bridge/compare/v0.1.4...v0.1.5
