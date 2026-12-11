@@ -24,10 +24,19 @@ SPDX-License-Identifier: MIT
 
 ### 题卡、结算与切换
 
+- 从题卡、待答列表或异常卡切换会话时，优先读取 DSH 的标题投影与会话头。缺少标题时，依次参考当前同一会话的已有标题、本聊天的会话列表和关注记录。只有找不到可用标题时才显示会话 ID。重复切换到同一会话可以修正旧绑定的标题，保留原返回点。
 - 普通问题可来自正在等待回答的 `user-questions/request`，也可来自 DSH 投影中处于 `continued` 的后台待答。飞书接收来自非子 Agent 会话、已有有效关注、包含 1 至 10 道普通题的请求。题卡按请求展示会话、主机、工作区和题目，按题支持单选、多选或自定义回答。空题视为跳过，整张表单至少要回答一题才可提交。
 - 回调复核当前授权、订阅，以及卡片的 token、原消息 ID、聊天 ID、操作人和可用的聊天类型。正在等待的请求由飞书和 DSH 两端竞争结算，先被接受的一方推进原请求，迟到的点击即使发生在旧卡更新之前也会失败。同一问题的有效题卡随结算更新为只读，已记录的答案可在「已回答」卡中回看。后台待答通过宿主 `userQuestions.answer()` 入队，题卡先显示「提交中」，宿主投影结算后才显示「已回答」。`/pending` 可重新同步仍为 `continued` 的请求，实际重复入队由宿主防护。
 - 「切换到此会话」修改聊天绑定，并保存切换前的会话和工作区。重复选择当前会话保留已有返回点。`/back` 或帮助卡「返回」恢复这一个返回点，包括原来的未绑定状态，随后清除返回点。提交答案仍按题卡指向原问题，与当前聊天绑定无关。
 - 桥接保存关注、取关抑制、题卡记录及返回点。重启后 `pending`、`submitting` 的旧卡转为过期，已投递的旧卡尝试更新。宿主仍投影为 `continued` 的普通问题按原订阅重新发卡，使用新 token。同步先处理 `settled`，同一调用若同时出现在 `active` 与 `settled`，以结算为准。进行中的计划评审依赖实时等待，恢复时不会从 `continued` 投影重建评审卡。
+
+### 关注会话异常
+
+桥接在 `session/event` 接收主会话的 `turn/end`，仅 `reason.kind === 'error'` 触发通知。错误分类只展示已知代码、中文说明和有效 HTTP 状态，不转发上游错误原文。未分类错误按 `UNKNOWN` 提醒。单次工具失败、自动重试过程、主动停止及历史修复均不触发。请求一直挂起且没有终止事件时不会通知。
+
+私聊按关注人、群聊按群去重。群聊另需开启 `groupFailureNotifications`，默认关闭。原聊天有飞书任务或 `/follow` 回传时优先合成一份失败结果，关闭结果卡片或正文超过单卡预算时保留原文字或分段通道。异常卡操作仅在当前连接有效，检查聊天、消息、关注关系和白名单。忽略关闭本卡，桌面开始下一轮或重试受理后关闭该轮其他有效卡。切换模型会先绑定异常会话再打开模型菜单。
+
+[通知路由](../../../src/failure-notifications.ts)维护至多 512 张现场卡片。[重试入口](../../../src/failure-retry.ts)仅当 `conversationContinuation` 指向本次失败事件时开放，提交前再次检查同一会话及空闲状态。宿主收到空内容的 `queue` 请求，原始指令不重发。宿主不允许恢复时可切换会话处理。
 
 ### 计划评审
 
@@ -58,10 +67,25 @@ SPDX-License-Identifier: MIT
 
 | 场景编号 | 业务场景（前置条件与操作） | 可观察的预期结果 | 自动化用例 | 真实联调步骤 |
 | --- | --- | --- | --- | --- |
+| FAILURE-01 | 关注桌面会话，先后出现 SERVER 和 UNKNOWN | 每轮只发一次，隐藏上游原文 | [桌面轮次失败私发关注者，重复结束只通知一次，下一轮 UNKNOWN 仍通知](../../../test/failure-notifications.test.js) | [步骤 1](#异常通知联调) |
+| FAILURE-02 | 自动重试成功、主动停止或取关后再失败 | 无额外提醒 | [重试后正常完成、主动停止和取关后失败均不通知](../../../test/failure-notifications.test.js) | [步骤 1](#异常通知联调) |
+| FAILURE-03 | 同群多人关注，分别关闭和开启异常通知 | 默认不推送，开启后同群仅一张 | [`[FAILURE-03] 群内多人关注，群聊异常通知默认关闭`](../../../test/failure-notifications.test.js)、[`[FAILURE-03] 群内多人关注，群聊异常通知开启时仅发一张`](../../../test/failure-notifications.test.js) | [步骤 3](#异常通知联调) |
+| FAILURE-04 | 本人、其他人分别点击忽略 | 本人可关闭卡片，关注保留 | [仅本人可忽略，异步更新原卡，旧按钮失效且不取消后续关注](../../../test/failure-notifications.test.js) | [步骤 2](#异常通知联调) |
+| FAILURE-05 | 在其他会话或未绑定时点击切换会话 | 绑定异常会话，状态与模型菜单显示可读标题 | [`[FAILURE-05] 当前绑定 B 时收到已关注 A 的异常，可从原卡切换到 A`](../../../test/failure-notifications.test.js)、[`[FAILURE-05] 未绑定时从异常卡切回，状态和模型菜单均使用投影标题`](../../../test/failure-notifications.test.js)、[`[FAILURE-05] 标题投影为 ID 时仍读取会话头，投影失效后保留同一绑定的可读标题`](../../../test/failure-notifications.test.js) | [步骤 2](#异常通知联调) |
+| FAILURE-06 | 桌面先恢复，或回调来自其他消息或聊天 | 旧卡失效，回调只能来自原消息和原聊天 | [桌面开始新轮次后旧卡不可再次重试](../../../test/failure-notifications.test.js)、[其他消息不能使用原卡切换会话](../../../test/failure-notifications.test.js#L401)、[其他聊天不能使用原卡切换会话](../../../test/failure-notifications.test.js#L401)、[新一轮开始后不能使用原卡切换会话](../../../test/failure-notifications.test.js#L401) | [步骤 2](#异常通知联调)，消息与聊天不匹配仅模拟 |
+| FAILURE-07 | 在可恢复卡点击重试 | 在原会话恢复一次 | [重试按宿主原生续执行协议只提交一次空内容，保留原会话](../../../test/failure-notifications.test.js) | [步骤 2](#异常通知联调) |
+| FAILURE-08 | 打开模型选择 | 选择目标为异常会话 | [异常卡模型入口打开原会话的模型选择卡，不提交提示词](../../../test/failure-notifications.test.js) | [步骤 2](#异常通知联调) |
+| FAILURE-09 | 恢复状态已改变 | 拒绝过期操作 | [仅宿主续执行投影过期时也拒绝旧卡重试](../../../test/failure-notifications.test.js) | [步骤 2](#异常通知联调)，投影故障仅模拟 |
+| FAILURE-10 | 飞书任务原聊天和其他关注者同时接收异常 | 原聊天只回传一张异常结果卡，错误原因只出现一次，保留部分答复和页脚 | [`[FAILURE-10] 飞书任务合并异常卡与失败回传，其他关注者仍收到独立通知`](../../../test/failure-notifications.test.js)、[`[FAILURE-10] 合并回传只显示一次 HTTP 503，无答复时不显示内部状态`](../../../test/failure-notifications.test.js)、[`[FAILURE-10] 合并回传只显示一次 HTTP 503，保留部分答复`](../../../test/failure-notifications.test.js)、[`[FAILURE-10] 上一轮失败回传重发仍保留单份轮次标签和答复`](../../../test/failure-notifications.test.js) | [步骤 3](#异常通知联调) |
+| FAILURE-11 | 宿主操作失败 | 原聊天收到处理提示 | [宿主拒绝重试、缺少模型和原会话关闭均给出反馈](../../../test/failure-notifications.test.js) | [步骤 2](#异常通知联调)，宿主拒绝仅模拟 |
+| FAILURE-12 | 撤权或发送失败 | 操作被阻止，下一轮仍可送达 | [点击后撤权阻止重试，通知投递失败不妨碍后续轮次](../../../test/failure-notifications.test.js) | 不适用，精确时序由模拟控制 |
+| FAILURE-13 | 晚到回执与旧卡并发 | 不重复执行 | [飞书回执迟到时仍关闭旧卡，更新失败也不能再次操作](../../../test/failure-notifications.test.js) | 不适用，需控制回执时序 |
+| FAILURE-14 | 子会话失败 | 不单独通知 | [子会话和宿主元数据故障不打断正常收尾](../../../test/failure-notifications.test.js) | 不适用，宿主故障由模拟控制 |
+| FAILURE-15 | 大量历史通知、超长回复及聊天或轮次不匹配 | 仅同一聊天的对应轮次可合并短回复，超长回复保留原投递路径 | [保留通知有上限，其他聊天不能认领，超长原回复继续走原分段投递](../../../test/failure-notifications.test.js)、[chatId 不匹配时短回复不能抢占原结果](../../../test/failure-notifications.test.js#L375)、[turn 不匹配时短回复不能抢占原结果](../../../test/failure-notifications.test.js#L375) | 不适用，容量边界及认领顺序由模拟控制 |
 | QUESTION-01 | 已绑定私聊分别发普通消息、`/status`、打开会话列表，并用命令或列表按钮切换、新建。只跟进当前轮的行为见 [FOLLOW-16](session-follow.md#业务测试矩阵)。 | 首次交互可关注有效绑定。切换与新建关注操作后的会话，列表按钮仅允许原操作人使用。 | [`[QUESTION-01] 各消息入口首次交互独立关注其实际绑定`](../../../test/questions/question-bridge.test.js#L29)、[`[QUESTION-01] 会话列表按钮切换和新建后关注新绑定`](../../../test/questions/question-bridge.test.js#L50)、[watches private chats on interaction, isolates card actions and persists manual opt-out](../../../test/bridge/bridge.test.js#L693)。 | [场景 ⑬，步骤 1](#场景-⑬关注和待答命令)。部分覆盖，未要求从无关注开始单独验证各入口。 |
 | QUESTION-02 | 用文字命令或列表按钮关注、取关当前或其他会话。取关后再次交互或重启，再手动关注，并留一个独立关注者。分别在已有订阅、从未关注或已取关的状态下验证文字与帮助卡解绑。 | 关注和取关保留绑定。取关只关闭该订阅下仍待答的卡片，其他路由仍可答。重启保留自动关注抑制，显式关注恢复。文字和帮助卡解绑只清会话绑定，原有订阅及取关抑制保持原状。 | [`[QUESTION-02] 文字和帮助卡解绑只清绑定，保留已有关注及取关抑制`](../../../test/questions/question-bridge.test.js#L72)、[watches private chats on interaction, isolates card actions and persists manual opt-out](../../../test/bridge/bridge.test.js#L693)、[unwatch persistently suppresses automatic watch and explicit watch clears it](../../../test/questions/question-hub.test.js#L237)、[group question controls require live opt-in and send only to the subscribed group](../../../test/bridge/bridge.test.js#L744)。解绑用例覆盖无订阅的两种入口，并核对文字解绑保留已有订阅及取关抑制。 | [场景 ⑬，步骤 2–3、5](#场景-⑬关注和待答命令)。取关后重启和双路收卡的联调步骤待补充。 |
 | QUESTION-03 | 私聊与群分别关注，有效群开启群待答，送达后关闭再开启。群聊配置仅回复提及时，分别发送未提及和已提及的 `/watch`。 | 私聊按订阅者 `open_id` 发，群仅发订阅群且禁止他人代答。关闭后隐藏关注按钮、命令及卡操作受限，恢复后有效订阅可继续，错过的终态补更。无提及的消息不登记订阅。 | [`[QUESTION-03] 开启群待答仍先检查提及，同群授权用户不能代答`](../../../test/questions/question-bridge.test.js#L100)、[group question controls require live opt-in and send only to the subscribed group](../../../test/bridge/bridge.test.js#L744)、[group feature defaults off and checks original group in every operation](../../../test/questions/question-hub.test.js#L144)。 | [场景 ⑬，步骤 4](#场景-⑬关注和待答命令)。部分覆盖，只观察当前配置，缺少开关往返、群实际题卡及同群其他人的点击。 |
-| QUESTION-04 | 从命令或帮助查看关注及待答，另准备超过 20 个请求、旧列表、未送达题卡和其他路由。 | 列表只展示当前操作路由、仍待答且已有送达回执的前 20 项，可从原列表卡切换。失败计数单列，旧列表 token 淘汰后拒绝，近期的可用。 | [`[QUESTION-04] 命令和帮助卡的非空列表各自绑定回执，返回后原题仍送到原会话`](../../../test/questions/question-bridge.test.js#L118)、[pending list is receipt-scoped and lists only the authorized route](../../../test/questions/question-hub.test.js#L202)、[list keeps recent receipts and rejects evicted tokens](../../../test/questions/question-hub.test.js#L223)、[pending lists successful and failed cards independently](../../../test/questions/question-hub.test.js#L463)、[help tabs and read-only shortcuts keep navigation tied to the original caller](../../../test/bridge/bridge.test.js#L1664)。 | [场景 ⑬，步骤 1、4](#场景-⑬关注和待答命令)。部分覆盖，缺少帮助入口、超量、过期列表及部分送达失败。 |
+| QUESTION-04 | 从命令或帮助查看关注及待答，另准备超过 20 个请求、旧列表、未送达题卡和其他路由。 | 列表只展示当前操作路由、仍待答且已有送达回执的前 20 项，可从原列表卡切换。切换后状态和模型菜单显示一致的标题。失败计数单列，旧列表 token 淘汰后拒绝，近期的可用。 | [`[QUESTION-04] 普通问答缺少会话头标题时使用投影，状态和模型菜单一致且可返回`](../../../test/question-title.test.js)、[`[QUESTION-04] 计划评审缺少会话头标题时使用投影，状态和模型菜单一致且可返回`](../../../test/question-title.test.js)、[`[QUESTION-04] 投影优先于旧会话头，状态和模型菜单一致且可返回`](../../../test/question-title.test.js)、[`[QUESTION-04] 同一会话修正历史误存的 ID，状态和模型菜单一致且可返回`](../../../test/question-title.test.js)、[`[QUESTION-04] 同一会话保留有效绑定标题，状态和模型菜单一致且可返回`](../../../test/question-title.test.js)、[`[QUESTION-04] 缺少投影时使用会话头，状态和模型菜单一致且可返回`](../../../test/question-title.test.js)、[`[QUESTION-04] 没有宿主标题时使用关注标题，状态和模型菜单一致且可返回`](../../../test/question-title.test.js)、[`[QUESTION-04] 所有标题均缺失时回退到 ID，状态和模型菜单一致且可返回`](../../../test/question-title.test.js)、[`[QUESTION-04] 命令和帮助卡的非空列表各自绑定回执，返回后原题仍送到原会话`](../../../test/questions/question-bridge.test.js#L118)、[pending list is receipt-scoped and lists only the authorized route](../../../test/questions/question-hub.test.js#L202)、[list keeps recent receipts and rejects evicted tokens](../../../test/questions/question-hub.test.js#L223)、[pending lists successful and failed cards independently](../../../test/questions/question-hub.test.js#L463)、[help tabs and read-only shortcuts keep navigation tied to the original caller](../../../test/bridge/bridge.test.js#L1664)。 | [场景 ⑬，步骤 1、4](#场景-⑬关注和待答命令)、[场景 ⑭，步骤 2](#场景-⑭需要人工协助从飞书触发并结算原生题卡和计划评审)。部分覆盖，缺少帮助入口、超量、过期列表及部分送达失败。 |
 | QUESTION-05 | 收到原生普通题卡，测试单选、多选、自填、跳过部分题、整卡留空或伪造字段。 | 按宿主原选项标签提交，去除自填首尾空白。空题保留跳过，整卡留空或无效字段被拒。 | [`[QUESTION-05] 实际题卡回调保留多选、自填和跳过，拒绝空表单及伪造字段`](../../../test/questions/question-bridge.test.js#L160)、[form parser accepts Feishu controls, normalizes text and skips missing values](../../../test/questions/question-cards.test.js#L108)、[card tokens bind chat, original message, user, authorization and control](../../../test/questions/question-hub.test.js#L179)、[live Feishu answer races actual next, wins once, and closes all watchers](../../../test/questions/question-hub.test.js#L50)。 | [场景 ⑭，步骤 1–2](#场景-⑭需要人工协助从飞书触发并结算原生题卡和计划评审)。部分覆盖，缺少多选、部分跳过和整卡留空。 |
 | QUESTION-06 | 从转发或错误消息、错误聊天、不同操作者、错类型或授权被撤销时提交或切换，并尝试用列表 token 答题。 | 校验失败且原请求保留。正确收件路径仍可操作。 | [card tokens bind chat, original message, user, authorization and control](../../../test/questions/question-hub.test.js#L179)、[pending list is receipt-scoped and lists only the authorized route](../../../test/questions/question-hub.test.js#L202) | 待补充。缺少从真实转发、另一操作人、撤权入口复现的步骤。伪造 token 或类型由自动化构造。 |
 | QUESTION-07 | 同题多人并发作答，或让 DSH 先答、在飞书卡未更新时再点击。 | 首个决定生效一次，有效原卡最终只读并回显答案，飞书作答不切换聊天。 | [live Feishu answer races actual next, wins once, and closes all watchers](../../../test/questions/question-hub.test.js#L50)、[race refuses a click after desktop settlement even before the card patches](../../../test/questions/question-hub.test.js#L353)、[desktop result keeps answer history across projection overlap, restore and empty updates](../../../test/questions/question-hub.test.js#L86) | [场景 ⑭，步骤 2、5](#场景-⑭需要人工协助从飞书触发并结算原生题卡和计划评审)。部分覆盖，缺少 DSH 先答、双路及点击落在更新前的步骤。 |
@@ -95,6 +119,12 @@ SPDX-License-Identifier: MIT
 
 **完整联调范围。** 在隔离的私聊和测试群分别核对实际送达、取关后重启、原卡作答和 `/back` 恢复。在 DSH 先答和飞书先答两种顺序下观察另一端的收尾，再用未结算的后台普通问题检查重启是否补发新卡。用可丢弃的计划分别核对三个操作、可选意见、超长提示和原卡更新。上述模拟用例记录宿主调用、状态和传输请求，实际表单回传、卡片显示和目标宿主收到决定后的表现需联调观察。
 
+### 异常通知联调
+
+1. 在测试私聊关注会话 A，切到 B。用测试上游分别模拟临时失败后恢复、最终服务失败和未知错误。核对临时失败不发卡，后两种各一张红卡，标题对应 A，不含原始错误。主动停止和取关后失败均无额外通知。
+2. 重新关注 A 并确认订阅。在不同失败轮次分别尝试切换会话、切换模型、忽略和重试。用 `/unbind` 解除测试绑定，再从异常卡切回，核对 `/status` 和模型选择卡显示与 `/sessions` 一致的可读标题。检查原卡更新和 DSH 恢复状态。本人忽略后检查 `/watching` 仍有 A，下一次失败仍可收卡。他人操作私聊原卡的拒绝场景仅由模拟回调覆盖。不可恢复时不显示重试。另一次由桌面先继续，确认旧卡不能重复执行。
+3. 在获授权测试群开启群聊待答并由两人关注 A。对比群聊异常开关前后的消息数，确认开启后每轮仅一张。确认原聊天与另一私聊均已关注 A。启用结果卡片和页脚，从原聊天分别发起无答复失败和已有部分答复后失败的任务。每轮仅一张最终结果卡，原因只显示一次，保留已有答复及页脚。过程卡单独计数。核对另一私聊每轮各收一张异常卡。
+
 ### 场景 ⑬：关注和待答命令
 
 按[真实飞书联调共用指南](../feishu-integration-testing.md)选获授权的测试私聊及已绑定的 `开发自动测试-` 会话 A，并找出一个已经关注的隔离测试会话作为取关对象。记录原绑定、关注列表和已有待答。使用当前群待答及卡片设置。
@@ -112,7 +142,7 @@ SPDX-License-Identifier: MIT
 普通题卡可从飞书直接测试。计划评审需要用户先在指定 DSH 测试会话输入 `/plan`；Agent 核对模式状态后，从飞书发请求并在评审卡上操作。
 
 1. 在测试私聊发送合成请求，例如 `ASK-<批次>。请用原生提问功能发一题单选，题名用本标记，选项为红色和蓝色并允许自填。等我回答后，只复述收到的答案。` 确认 DSH 出现与该轮对应的原生 `user-questions/request` 或后台 `continued` 待答投影，再检查飞书主动题卡及 `/pending`。只收到模型回复中的自然语言问题时，记录未触发原生请求。
-2. 从原飞书题卡选择「蓝色」，或另起一轮提交合成自填答案。预期原卡结算为只读「已回答」并回显所选或自填值。DSH 应只结算原问题一次，答案与回显一致。后台问题可能先显示「提交中」，等宿主投影结算后再检查原卡。再次查 `/pending`，已答项应移除。若私聊原绑 A、已有授权的另一聊天可触发被私聊关注的 B，则可从私聊题卡或待答列表切到 B，核对 `/status`，再用 `/back` 恢复 A。第二次 `/back` 应提示无返回点。答题仍按原题卡指向 B。
+2. 从原飞书题卡选择「蓝色」，或另起一轮提交合成自填答案。预期原卡结算为只读「已回答」并回显所选或自填值。DSH 应只结算原问题一次，答案与回显一致。后台问题可能先显示「提交中」，等宿主投影结算后再检查原卡。再次查 `/pending`，已答项应移除。若私聊原绑 A、已有授权的另一聊天可触发被私聊关注的 B，则可从私聊题卡或待答列表切到 B，核对 `/status` 与 `/models` 均显示 B 的可读标题，重复选择 B 后再用 `/back` 恢复 A。第二次 `/back` 应提示无返回点。答题仍按原题卡指向 B。计划评审待处理时也从待答列表验证一次标题和返回点。
 3. 在具备原生计划评审能力、已处于适用计划模式的隔离测试会话中从飞书请求评审无副作用的计划，例如 `PLAN-<批次>。请为批准后只回复本标记拟定简短计划，不读取文件、不执行命令、不改配置，并请求原生计划评审。` DSH 实际发出阻塞式单题 `plan-review` 后，核对原飞书评审卡有「批准并执行」「继续规划」「关闭评审」。仅出现计划文字或普通题卡时，记录原生评审未触发。
 4. 每个决定用一张新卡。批准时，DSH 应收到指定批准选项并可执行无副作用的计划。继续规划时，分别留空及填写 `请改成一步并保留 PLAN-<批次>`，核对 DSH 收到继续选项及对应的空或非空意见。若模型再次提交评审，用新题卡关闭以结清。关闭时，DSH 应以 `ASK_CANCELLED` 结束原等待，原卡应提示本轮结束且计划模式仍开启。三个入口均需核对原卡进入已结算状态并移除评审按钮。若额外触发了超长计划，确认节选与原会话提示、批准入口隐藏，并用关闭完成清理。
 5. 每轮以 DSH 原生请求为 `00:00`，用相对时间记录飞书收到卡片、操作及宿主结算。核对没有本批遗留待答或仍运行的轮次，恢复临时绑定和原有订阅。共享记录只保留合成标记及脱敏别名。
