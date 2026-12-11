@@ -14,7 +14,7 @@ SPDX-License-Identifier: MIT
 2. 本机的 `.claude`、`.dsh` 均为整体指向 `.agents` 的目录符号链接；修改使用 `.agents/` 真实路径，不在工具入口重复维护副本。
 3. 根目录 `AGENTS.md` 是指向 `.agents/AGENTS.md` 的本地软链接。新检出后按[项目初始化说明](../scripts/init-project/README.md)建立本地入口及 Python 环境。
 4. 技能专用脚本及资料放在对应技能目录内，共享脚本放在 `.agents/scripts/`；Python 临时执行入口放在 `.agents/scripts/tmp/{yyMMdd-pid}/`，执行与依赖管理遵循 `.agents/rules/python-environment.md`。
-5. `.agents/AGENTS.md` 仅保留最简通用要求及「触发场景 → 规则路径」索引；具体约束和技能入口写入 `.agents/rules/`，按需读取，不全量展开。
+5. `.agents/AGENTS.md` 仅保留最简通用要求及「触发场景 → 规则路径」索引。Agent 专属规则和技能入口放在 `.agents/rules/`，人和 Agent 共用的开发约束维护在[开发与验收规范](../../docs/development/README.md)。
 
 ## 仓库目录总览
 
@@ -28,7 +28,8 @@ dsh-feishu-bridge/
 │   │   ├── directory-structure-detail.md     # 文件归属、LFS 和忽略规则
 │   │   ├── plugin-development.md             # 插件开发、验收与发布
 │   │   ├── python-environment.md             # Python 脚本与依赖管理
-│   │   └── user-preferences.md               # 用户沟通偏好
+│   │   ├── user-preferences.md               # 用户沟通偏好
+│   │   └── worktree-workflow.md              # Git worktree 工作流的兼容入口
 │   └── scripts/init-project/
 │       ├── README.md                         # 初始化说明
 │       ├── init-unix.sh                     # macOS／Linux 入口
@@ -40,6 +41,8 @@ dsh-feishu-bridge/
 ├── assets/
 │   └── icon.svg                              # DSH 插件图标，由 Git LFS 管理
 ├── docs/
+│   ├── development/
+│   │   └── README.md                        # 人和 Agent 共用的开发与验收规范
 │   ├── feishu-bot-setup.md                   # 面向用户的机器人创建与权限说明
 │   └── feishu-send.md                        # 发送消息和附件的使用指南
 ├── locale/
@@ -61,7 +64,7 @@ dsh-feishu-bridge/
 ├── tsconfig.json                             # TypeScript 编译配置
 ├── tsconfig.client.json                      # Web TypeScript 类型检查配置
 ├── CHANGELOG.md                              # 版本变更记录
-├── README.md                                 # 面向插件使用者的安装说明
+├── README.md                                 # 安装、使用和源码开发入口
 └── LICENSE                                   # MIT 许可证
 ```
 
