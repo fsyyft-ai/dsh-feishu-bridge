@@ -3688,3 +3688,259 @@ test('a message already waiting in the same chat proceeds when the preceding rec
     restore();
   }
 });
+
+function attachSupplementInbox(t, agent) {
+  const pending = new Map();
+  const send = t.mock.fn(input => {
+    pending.set(input.id, input);
+  });
+  const remove = t.mock.fn(id => pending.delete(id));
+  Object.assign(agent, { send, inbox: { remove } });
+  return { pending, send, remove };
+}
+
+test('/ps injects text into the live turn and keeps the original reply and approval route', async t => {
+  const f = await setup(t, { config: { allowOpenIds: `${approverOpenId},ou_other` } });
+  await startApprovalTurn(f);
+  f.agent.status = 'running';
+  const { pending, send } = attachSupplementInbox(t, f.agent);
+
+  await f.bridge.receive(message('ordinary', '下一轮处理这条', { openId: 'ou_other' }));
+  assert.equal(f.prompts.length, 1);
+  assert.deepEqual(f.emojis('ordinary'), ['Get']);
+  assert.equal(send.mock.callCount(), 0);
+
+  const supplement = message('supplement', '/ps 补充条件：只看日志\n请保留原报告', { openId: 'ou_other' });
+  await Promise.all([f.bridge.receive(supplement), f.bridge.receive(supplement)]);
+  assert.equal(send.mock.callCount(), 1);
+  const [input, timing, carriesTurn] = send.mock.calls[0].arguments;
+  assert.equal(timing, 'next-step');
+  assert.equal(carriesTurn, false);
+  assert.equal(input.role, 'user');
+  assert.deepEqual(input.content, [{ type: 'text', text: '补充条件：只看日志\n请保留原报告' }]);
+  assert.equal(typeof input.source.rpcId, 'string');
+  assert.ok(input.source.rpcId.length > 0);
+  assert.notEqual(input.source.rpcId, f.prompts[0].requestId);
+  const receipt = '已提交补充指令，等待当前轮处理。';
+  assert.deepEqual(f.texts('supplement'), [receipt]);
+  assert.equal(f.prompts.length, 1);
+
+  assert.equal(pending.delete(input.id), true);
+  f.emit('agent/inbox/spliced', { inserted: [input] });
+  f.bridge.onClaimed(f.agent, input, 1);
+  f.emit('user/message', input);
+  f.emit('approval/asked', approvalAsk);
+  await f.bridge.idle();
+  assert.deepEqual(approvalNotices(f).map(({ request }) => request.data.receive_id), [approverOpenId]);
+  f.emit('approval/decided', { id: approvalAsk.id, outcome: 'allowed-once' });
+  f.answer(1, '带补充条件的原轮回复');
+  f.agent.status = 'idle';
+  await f.end(1);
+  assert.match(f.texts('origin')[0], /^带补充条件的原轮回复/);
+  assert.deepEqual(f.texts('supplement'), [receipt]);
+
+  assert.deepEqual(f.prompts.map(({ content }) => content[0].text), ['修改文件', '下一轮处理这条']);
+  f.claim(1, 2);
+  await f.end(2);
+  assert.equal(f.prompts.length, 2);
+  assert.equal(send.mock.callCount(), 1);
+});
+
+test('/ps can reach the live turn while a same-chat prompt still awaits its host receipt', async t => {
+  const f = await setup(t);
+  const prompting = f.gate();
+  const { send } = attachSupplementInbox(t, f.agent);
+  f.hooks.prompt = () => prompting.wait();
+
+  const ordinary = f.bridge.receive(message('pending-host-receipt', '正在启动的请求'));
+  await prompting.entered;
+  f.agent.status = 'running';
+  f.claim(0, 1);
+
+  let timeout;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error('/ps waited for the host prompt receipt')), 5000);
+    });
+    await Promise.race([f.bridge.receive(message('immediate-supplement', '/ps 立即补充')), deadline]);
+    assert.equal(send.mock.callCount(), 1);
+    assert.deepEqual(f.texts('immediate-supplement'), ['已提交补充指令，等待当前轮处理。']);
+    assert.equal(f.prompts.length, 1);
+  } finally {
+    clearTimeout(timeout);
+    prompting.release();
+    await ordinary;
+  }
+});
+
+test('/ps with no text replies with usage even while a turn is running', async t => {
+  const f = await setup(t);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+  const { send } = attachSupplementInbox(t, f.agent);
+
+  await f.bridge.receive(message('empty-supplement', '/ps \n  '));
+  assert.deepEqual(f.texts('empty-supplement'), ['用法：/ps <补充指令>']);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps reports that an idle session has no running turn and never starts one', async t => {
+  const f = await setup(t);
+  const { send } = attachSupplementInbox(t, f.agent);
+
+  await f.bridge.receive(message('idle-supplement', '/ps 安静地等下一轮'));
+  await f.bridge.idle();
+  assert.deepEqual(f.texts('idle-supplement'), ['当前会话没有正在运行的轮次。']);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps tells an unbound chat to bind a session', async t => {
+  const f = await setup(t, { state: { chats: {} } });
+  const { send } = attachSupplementInbox(t, f.agent);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+
+  await f.bridge.receive(message('unbound-supplement', '/ps 这条来自未绑定的聊天'));
+  assert.match(f.texts('unbound-supplement')[0], /还没有绑定会话/);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps requires the host to support both insertion and removal', async t => {
+  const f = await setup(t);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+
+  await f.bridge.receive(message('no-inbox-supplement', '/ps 宿主缺少补充能力'));
+  assert.deepEqual(f.texts('no-inbox-supplement'), ['当前 DSH 不支持补充指令。']);
+
+  f.agent.send = t.mock.fn();
+  await f.bridge.receive(message('no-removal-supplement', '/ps 宿主缺少清理能力'));
+  assert.deepEqual(f.texts('no-removal-supplement'), ['当前 DSH 不支持补充指令。']);
+  assert.equal(f.agent.send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps does not reach the host for an unauthorized sender', async t => {
+  const f = await setup(t);
+  const { send } = attachSupplementInbox(t, f.agent);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+
+  await f.bridge.receive(message('unauthorized-supplement', '/ps 未授权的补充', { openId: 'unauthorized' }));
+  const [reply] = f.replies('unauthorized-supplement', 'interactive');
+  assert.match(JSON.parse(reply.request.data.content).body.elements[0].content, /用户未授权/);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps rejects a change to the chat binding while it is pending', async t => {
+  const f = await setup(t);
+  const creating = f.gate();
+  const { send } = attachSupplementInbox(t, f.agent);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+  f.services.sessionController.create = async () => {
+    await creating.wait();
+    return { sessionId: 'replacement-session' };
+  };
+
+  const replacing = f.bridge.receive(message('replacement', '/new'));
+  await creating.entered;
+  const receiving = f.bridge.receive(message('rebound-supplement', '/ps 只补给原会话'));
+  creating.release();
+  await Promise.all([replacing, receiving]);
+
+  assert.match(f.texts('replacement')[0], /已新建并绑定会话 replacement-session/);
+  assert.deepEqual(f.texts('rebound-supplement'), ['当前绑定会话已变化，请重新发送 /ps。']);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps rejects an unbind and rebind to the same live session', async t => {
+  const f = await setup(t, { config: { logLevel: 'INFO' } });
+  const logging = f.gate();
+  const { send } = attachSupplementInbox(t, f.agent);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+  const appendFile = fs.appendFile;
+  const restore = mockBuiltin(t, fs, 'appendFile', async (file, data, options) => {
+    if (file === join(f.dir, 'activity.log') && JSON.parse(data).messageId === 'before-rebind') await logging.wait();
+    return appendFile(file, data, options);
+  });
+
+  const receiving = f.bridge.receive(message('before-rebind', '/ps 只补给保持原绑定的轮次'));
+  try {
+    await Promise.race([
+      logging.entered,
+      receiving.then(() => assert.fail('/ps finished before the inbound audit write')),
+    ]);
+    f.config.logLevel = 'WARN';
+    await f.bridge.receive(message('unbind', '/unbind'));
+    assert.equal((await f.readState()).chats.chat.sessionId, undefined);
+    await f.bridge.receive(message('rebind', '/switch 1'));
+    assert.equal((await f.readState()).chats.chat.sessionId, 's');
+  } finally {
+    logging.release();
+    restore();
+  }
+  await receiving;
+
+  assert.deepEqual(f.texts('before-rebind'), ['当前绑定会话已变化，请重新发送 /ps。']);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps rejects a replacement of the same turn number during receipt persistence', async t => {
+  const f = await setup(t);
+  const persisting = f.gate();
+  let openTurnStartSeq = 10;
+  f.agent.status = 'running';
+  f.services.agents.turnBoundaryOf = () => ({ lastTurn: 1, openTurnStartSeq });
+  f.emit('turn/start', { turn: 1 });
+  const { send } = attachSupplementInbox(t, f.agent);
+  const rename = fs.rename;
+  const restore = mockBuiltin(t, fs, 'rename', async (from, to) => {
+    if (to === f.statePath) await persisting.wait();
+    return rename(from, to);
+  });
+
+  const receiving = f.bridge.receive(message('stale-supplement', '/ps 只补给收到时的轮次'));
+  try {
+    await Promise.race([
+      persisting.entered,
+      receiving.then(() => assert.fail('/ps must finish persisting the receipt before sending')),
+    ]);
+    openTurnStartSeq = 20;
+  } finally {
+    persisting.release();
+    restore();
+  }
+  await receiving;
+
+  assert.deepEqual(f.texts('stale-supplement'), ['收到 /ps 时的轮次已结束或变化，请重新发送 /ps。']);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test('/ps removes an unclaimed supplement when the live turn is aborted', async t => {
+  const f = await setup(t);
+  const { pending, send, remove } = attachSupplementInbox(t, f.agent);
+  f.agent.status = 'running';
+  f.emit('turn/start', { turn: 1 });
+
+  await f.bridge.receive(message('unclaimed-supplement', '/ps 只补给本轮'));
+  assert.equal(send.mock.callCount(), 1);
+  const [input] = send.mock.calls[0].arguments;
+  assert.ok(input.id);
+  assert.equal(pending.get(input.id), input);
+
+  f.agent.status = 'idle';
+  f.bridge.onEvent(f.agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+  await f.bridge.idle();
+  assert.deepEqual(remove.mock.calls.map(call => call.arguments), [[input.id]]);
+  assert.equal(pending.size, 0);
+  assert.deepEqual(f.prompts, []);
+});

@@ -165,6 +165,7 @@ type StopTarget = {
 }
 
 type StopRequest = { target: StopTarget; confirm: () => void }
+type TurnSupplements = { turn: number; inbox: NonNullable<Agent['inbox']>; ids: Set<string> }
 
 interface ApprovalRoute {
   openId: string
@@ -247,6 +248,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   const activeOrigins = new Map<string, PendingItem>()
   const generations = new Map<string, number>()
   const knownRequests = new Map<string, string>()
+  const supplements = new Map<StopTarget['session'], TurnSupplements>()
   const endedTurns = new Set<string>()
   const turns = new Map<string, number>()
   const turnStarts = new Map<string, { turn: number; time: number }>()
@@ -482,6 +484,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   async function stop() {
     stopped = true
+    for (const entry of supplements.values()) discardSupplements(entry)
+    supplements.clear()
     approvals.invalidate()
     for (const sessionId of approvalNotices.keys()) cancelApprovalNotices(sessionId)
     startupNotice.stop()
@@ -526,7 +530,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (!messageId || !chatId) return Promise.resolve()
     const event = { ...incoming, messageId, chatId, openId }
     const text = messageText(event)
-    if (/^\/stop(?:\s|$)/i.test(text)) return trackReceive(receiveMessage(event, text))
+    const command = /^\/(stop|ps)(?=\s|$)/i.exec(text)?.[1]?.toLowerCase()
+    if (command) return trackReceive(receiveMessage(event, { name: command, text }))
     return queueChat(chatId, () => receiveMessage(event))
   }
 
@@ -548,12 +553,12 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     }
   }
 
-  async function receiveMessage(event: RoutedFeishuEvent, stopText?: string) {
+  async function receiveMessage(event: RoutedFeishuEvent, control?: { name: string; text: string }) {
     if (stopped) return
     const activity = recordActivity({ kind: 'inbound', type: event.messageType, messageId: event.messageId, stage: 'received' })
-    const inbound = stopText === undefined ? activity : activity.catch(() => {})
-    if (stopText === undefined) await inbound
-    const stopConnection = connection
+    const inbound = control === undefined ? activity : activity.catch(() => {})
+    if (control === undefined) await inbound
+    const receivedConnection = connection
     if (event.senderType === 'app' || (event.chatType === 'group' && !liveConfig().groupReplyAll && !mentioned(event)) || seen.has(event.messageId)) {
       await inbound
       return
@@ -561,14 +566,18 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     seen.add(event.messageId)
     if (seen.size > 1000) deleteOldest(seen)
     const saved = saveState()
-    let stopSessionId: string | undefined
-    let stopTarget: StopTarget | undefined
+    let sessionId: string | undefined
+    let target: StopTarget | undefined
+    let bindingRevision: symbol | undefined
     try {
-      // Pin the target before the first await on the stop path. In particular,
-      // an idle session can start a new turn while the dedupe write is pending.
-      if (stopText?.toLowerCase() === '/stop' && splitIds(liveConfig().allowOpenIds).includes(event.openId)) {
-        stopSessionId = chats.get(event.chatId)?.sessionId
-        if (stopSessionId) stopTarget = currentStopTarget(stopSessionId)
+      // Pin the turn before the dedupe write yields to the running Agent.
+      if (control && (control.name === 'ps' || control.text.toLowerCase() === '/stop') && splitIds(liveConfig().allowOpenIds).includes(event.openId)) {
+        const binding = chats.get(event.chatId)
+        if (binding?.sessionId) {
+          sessionId = binding.sessionId
+          bindingRevision = bindingRevisions.get(binding)
+          target = currentStopTarget(sessionId)
+        }
       }
     } finally {
       await Promise.all([inbound, saved])
@@ -579,12 +588,13 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       await safeReply(event, `用户未授权。\n需要您把这个 open_id 加到插件配置 allowOpenIds：${openId}`, replyResult)
       return
     }
-    const text = stopText ?? messageText(event)
+    const text = control?.text ?? messageText(event)
     if (stopped) return
     try {
-      if (stopText !== undefined) {
-        if (connection !== stopConnection) return
-        await stopSession(event, stopText, stopSessionId, stopTarget)
+      if (control) {
+        if (connection !== receivedConnection) return
+        if (control.name === 'ps') await safeReply(event, supplementTurn(event, text.slice(3).trim(), sessionId, target, bindingRevision))
+        else await stopSession(event, text, sessionId, target)
         return
       }
       if (text.startsWith('/')) {
@@ -746,6 +756,37 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
 
   function sameStopTarget(left: StopTarget | undefined, right: StopTarget) {
     return left?.agent === right.agent && left.session === right.session && left.turn === right.turn && left.startSeq === right.startSeq
+  }
+
+  function supplementTurn(event: RoutedFeishuEvent, text: string, sessionId: string | undefined, target: StopTarget | undefined, bindingRevision: symbol | undefined) {
+    if (!text) return '用法：/ps <补充指令>'
+    if (!sessionId) return '还没有绑定会话。先发送 /workspaces，再用 /use <序号>。'
+    const binding = chats.get(event.chatId)
+    if (binding?.sessionId !== sessionId || bindingRevisions.get(binding) !== bindingRevision) return '当前绑定会话已变化，请重新发送 /ps。'
+    if (!target) return '当前会话没有正在运行的轮次。'
+    const { agent, session, turn } = target
+    const { inbox } = agent
+    if (typeof agent.send !== 'function' || typeof inbox?.remove !== 'function') return '当前 DSH 不支持补充指令。'
+    if (!sameStopTarget(currentStopTarget(sessionId), target)) return '收到 /ps 时的轮次已结束或变化，请重新发送 /ps。'
+
+    const id = randomUUID()
+    const content = [{ type: 'text', text: senderContext(event, liveConfig()) + text }] as const
+    const entry = supplements.get(session) ?? { turn, inbox, ids: new Set<string>() }
+    entry.ids.add(id)
+    supplements.set(session, entry)
+    knownRequests.set(id, sessionId)
+    agent.send({ id, role: 'user', content, source: { kind: 'user', rpcId: id } }, 'next-step', false)
+    return '已提交补充指令，等待当前轮处理。'
+  }
+
+  function discardSupplements(entry: TurnSupplements) {
+    // The Host rejects reentrant appends while publishing session/event.
+    // Defer removal until publication ends, before the driver resumes.
+    for (const id of entry.ids) {
+      background(Promise.resolve().then(() => {
+        try { entry.inbox.remove(id) } finally { knownRequests.delete(id) }
+      }))
+    }
   }
 
   async function runSessionCommand(event: MessageRoute, text: string) {
@@ -1207,16 +1248,24 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   function onEvent(session: unknown, incoming: unknown) {
-    if (stopped || !connection) return
-    const sessionId = stringValue(record(session)?.id)
+    const sessionRecord = record(session)
+    const sessionId = stringValue(sessionRecord?.id)
     const event = record(incoming)
-    if (sessionId === undefined || !event) return
+    if (!sessionRecord || sessionId === undefined || !event) return
     const data = record(event.data)
+    const turn = numberValue(data?.turn)
+    if (event.type === 'turn/end') {
+      const entry = supplements.get(sessionRecord)
+      if (entry && entry.turn === turn) {
+        supplements.delete(sessionRecord)
+        discardSupplements(entry)
+      }
+    }
+    if (stopped || !connection) return
     if (event.type === 'approval/asked' || event.type === 'approval/decided') {
       observeApproval(sessionId, event.type, data)
       return
     }
-    const turn = numberValue(data?.turn)
     const stopRequest = stopRequests.get(sessionId)
     if (event.type === 'turn/start') {
       if (stopRequest && (stopRequest.target.session !== session || stopRequest.target.turn !== turn)) stopRequests.delete(sessionId)

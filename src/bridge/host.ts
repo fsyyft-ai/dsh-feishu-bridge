@@ -48,6 +48,15 @@ export interface Agent {
   status?: string
   session?: { id?: string; cwd?: string; header?: { origin?: string; title?: string } }
   model?: { current(): ModelSelection | undefined; select(selection: ModelSelection): void }
+  send?(message: SteeringMessage, target: 'next-step', wakeup: false): void
+  inbox?: { remove(messageId: string): boolean }
+}
+
+export interface SteeringMessage {
+  readonly id: string
+  readonly role: 'user'
+  readonly content: readonly [{ readonly type: 'text'; readonly text: string }]
+  readonly source: { readonly kind: 'user'; readonly rpcId: string }
 }
 
 export interface ModelSelection {

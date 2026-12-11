@@ -35,6 +35,7 @@ const groups = {
     entries: [
       ['/status', '查看当前绑定与队列', 'status'],
       ['/stop', '停止当前会话的本轮运行', 'stop'],
+      ['/ps <补充指令>', '给当前运行中的任务补充指令'],
       ['/compact', '压缩会话历史', 'compact'],
       ['/resend [消息ID]', '重发未送达结果'],
     ],
