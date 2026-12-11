@@ -21,9 +21,24 @@ SPDX-License-Identifier: MIT
 
 - **定位与命名。** 从 `git worktree list --porcelain` 首条记录定位主工作区，即使身处关联工作区也不嵌套创建。目录为主根下的 `.worktrees/<任务名>`，分支为 `agent/worktree/<任务名>`。两处使用相同的英文小写业务名，如 `session-management`，采用 `kebab-case`，不附日期、随机串或 Agent 名。
 - **创建与复用。** 从确认的本地基分支创建，最终合回同一分支。起点只包含已提交内容。同名目录或分支已存在时核实归属，确认属于原单才按约定复用。占用、归属不明或创建失败时保留现场，提出复用、改名或恢复建议，不覆盖、不自行转到主工作区。
+- **初始化。** 创建前用 `git rev-parse --show-toplevel` 记录发起创建的当前工作区根目录。新建成功后，主 Agent 完成[新工作区初始化](#新工作区初始化)再开发或派发写入任务。复用时不自动覆盖配置。
 - **写入边界。** 开发、暂存、构建和测试只在选定的任务目录进行。共用目录先明确文件归属和写入顺序，主 Agent 汇总差异并统一执行获授权的 Git 写操作。不代为暂存、隐藏或丢弃其他改动，不擅自切换分支。已有改动可能受影响时暂停并说明。
 - **离线验证。** 各工作区独立安装依赖，分开存放构建产物、覆盖率、临时状态和日志，按需错开端口。可共享下载缓存。资源独立时允许并行开发和验证。
 - **共享环境。** 共用 DSH 测试实例、安装位置或飞书机器人时，从安装到用户验收结束串行使用。按[真实飞书联调](../../docs/development/README.md#真实飞书联调)由 Agent 准备获授权环境，用户操作并核对。待验版本不得被下一单覆盖。
+
+### 新工作区初始化
+
+进入新 worktree 根目录，按运行平台执行该目录中的脚本。确认命令成功、退出码为零，并按[初始化结果](../scripts/init-project/README.md#初始化结果)核对本地入口和虚拟环境。
+
+| 平台 | 初始化命令 | 独立副本的权限与内容核对 |
+| --- | --- | --- |
+| [macOS 和 Linux](../scripts/init-project/README.md#macos-和-linux) | `bash .agents/scripts/init-project/init-unix.sh` | 以 `0600` 权限创建，用 `cmp -s` 比较两份文件，退出码须为零。 |
+| [Windows](../scripts/init-project/README.md#windows) | 在 PowerShell 运行 `.\.agents\scripts\init-project\init-windows.ps1`，立即核对 `$?` 和 `$LASTEXITCODE` | 写入前用文件 ACL 限制为仅当前用户可读写。用 `Get-FileHash -LiteralPath <路径> -Algorithm SHA256 -ErrorAction Stop` 分别计算摘要，在内存中确认两份 `.Hash` 均非空且相同，不输出摘要。 |
+
+1. 初始化成功后，确认先前记录的根目录下的 `.env` 是可读普通文件，新根目录下的 `.env` 不存在（包括失效链接）。在新根目录执行 `git check-ignore -v -- .env`，确认目标受 Git 忽略。
+2. 按表中权限独占新建目标文件，将源文件按字节复制为独立副本。不得覆盖已有目标、输出配置内容或暂存 `.env`。
+3. 核对副本权限和表中的内容校验结果。macOS 用 `stat -f '%Lp' .env`，Linux 用 `stat -c '%a' .env`，权限值应为 `600`。Windows 用 `Get-Acl -LiteralPath .\.env` 检查所有者、继承和访问规则，确认未向其他用户授予读写权限。
+4. 任一步骤失败或无法核实均暂停，保留现场并说明原因。Windows 缺少创建软链接的权限时，按上表链接提示用户处理后再重试。
 
 ## Worktree 交付与两次核对
 
