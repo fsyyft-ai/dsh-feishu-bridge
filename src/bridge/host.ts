@@ -16,7 +16,7 @@ export interface BridgeContext {
 export type BridgeConfig = Partial<Record<
   'appId' | 'appSecret' | 'allowOpenIds' | 'domain' | 'logLevel' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji' |
   'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'progressStyle' | 'progressVisibleLimit' | 'compactTimeoutSeconds' |
-  'startupNotification' | 'startupFooterMarkdown' | 'replyFooterTemplate' | 'groupQuestionNotifications',
+  'startupNotification' | 'startupFooterMarkdown' | 'replyFooterTemplate' | 'groupQuestionNotifications' | 'groupFailureNotifications',
   unknown
 >>
 
@@ -84,6 +84,7 @@ interface HostServiceMethods {
   }
   userQuestions: { answer(agent: QuestionAgent, callId: string, answer: QuestionAnswer): boolean }
   sessionProjections: {
+    snapshot(session: unknown, keys: ['conversationContinuation']): { values?: { conversationContinuation?: number | null } } | undefined
     snapshot(session: QuestionAgent['session'], keys: ['userQuestions']): { values?: { userQuestions?: QuestionProjection } } | undefined
     snapshot(session: unknown, keys: ['title']): { values?: { title?: unknown } } | undefined
     onChanged(listener: (session: unknown, key: string) => void): () => void

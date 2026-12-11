@@ -65,6 +65,7 @@ export interface LiveConfig extends PendingConfig {
   startupFooterMarkdown?: string
   replyFooterTemplate: string
   groupQuestionNotifications: boolean
+  groupFailureNotifications: boolean
   progressVisibleLimit: number
   compactTimeoutSeconds: number
 }

@@ -5,6 +5,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { createFailureNotifications } from './failure-notifications.js'
+import { failureText } from './failure-card.js'
 import { appendFile, mkdir, readFile, writeFile, rename, stat }  from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir, hostname } from 'node:os'
@@ -375,6 +377,21 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     report: code => log.warn(code),
   })
 
+  const failures = createFailureNotifications({
+    host, signal: footerLifecycle.signal, background, client: () => connection?.client,
+    routes: id => questions.subscriptions(id).filter(r => r.chatType === 'p2p' || liveConfig().groupFailureNotifications),
+    metadata: (session, id) => {
+      let model = ''
+      try { model = hostService(host, 'agents', 'get')?.get(id)?.model?.current()?.model ?? '' } catch { /* optional */ }
+      return { title: replySessionTitle(session) || '', workspace: targetMetadata(id).workspace, model }
+    },
+    navigate: (route, messageId, models, valid) => queueChat(route.chatId, async () => {
+      if (valid()) await switchToQuestion(route.chatId, route.sessionId)
+      if (models && valid()) return showModels({ ...route, messageId })
+    }),
+    feedback: (messageId, text) => safeReply({ messageId }, text), warn: code => log.warn(code),
+  })
+
   function questionClient() {
     if (!connection || stopped) throw new Error('飞书桥接未连接')
     return connection.client
@@ -520,6 +537,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       await connection.stop().catch(() => log.warn('CONNECTION_CLOSE_FAILED stage=reconnect'))
     }
     navigation.clear()
+    failures.clear()
     connection = undefined
     await start()
   }
@@ -539,6 +557,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       startupFooterMarkdown: stringValue(value('startupFooterMarkdown')),
       replyFooterTemplate: isReplyFooterTemplate(replyFooterTemplate) ? replyFooterTemplate : DEFAULT_REPLY_FOOTER_TEMPLATE,
       groupQuestionNotifications: value('groupQuestionNotifications') === true,
+      groupFailureNotifications: value('groupFailureNotifications') === true,
       progressStyle: value('progressStyle') === 'none' ? 'none' : 'card',
       progressVisibleLimit: progressVisibleLimit(value('progressVisibleLimit')),
       compactTimeoutSeconds: compactTimeoutSeconds(value('compactTimeoutSeconds')),
@@ -557,6 +576,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     for (const sessionId of approvalNotices.keys()) cancelApprovalNotices(sessionId)
     startupNotice.stop()
     questions.stop()
+    failures.clear()
     footerLifecycle.abort()
     stopSending(connection?.client)
     for (const item of pending.values()) if (item.card?.timer) clearTimeout(item.card.timer)
@@ -1625,6 +1645,12 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       }
     }
     if (stopped || !connection) return
+    if (turn !== undefined && event.type === 'turn/start') failures.resume(sessionId, turn)
+    if (turn !== undefined && event.type === 'turn/end' && !endedTurns.has(`${sessionId}:${turn}`)) {
+      try {
+        failures.observe(sessionRecord, sessionId, turn, numberValue(event.seq) ?? -1, turnEventTime(event.time), data?.reason)
+      } catch { log.warn('FAILURE_NOTIFICATION_FAILED') }
+    }
     observeFollow(session, event)
     if (event.type === 'approval/asked' || event.type === 'approval/decided') {
       observeApproval(sessionId, event.type, data)
@@ -1758,7 +1784,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     const failed = kind !== 'completed'
     const userStopped = isUserAbort(reason)
     if (failed && !userStopped) void appendActivity({ kind: 'turn-failed', ...owned, stage: 'turn-end', error: true, errorCode: 'TURN_FAILED' })
-    const failureText = userStopped ? '当前轮已停止。' : '处理未完成：' + safeSummary(kind || 'unknown', 80)
+    const detail = kind === 'error' && record(reason)?.error ? ` · ${failureText(reason)}` : ''
+    const failureMessage = userStopped ? '当前轮已停止。' : '处理未完成：' + safeSummary(kind || 'unknown', 80) + detail
     if (failed && !follow && activeOrigins.get(owned.sessionId)?.latestTurn === owned.turn) clearReaction(owned.messageId)
     owned.progress.status = follow && userStopped ? '已停止' : failed ? '处理未完成' : '结果待送达'
     for (const tool of owned.progress.tools) if (tool.status === '运行中') tool.status = failed ? '取消 / 未报告结果' : '未报告结果'
@@ -1766,7 +1793,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
     if (owned.card?.timer) { clearTimeout(owned.card.timer); owned.card.timer = undefined }
     const summary = structuredClone(owned.progress)
     const emptyResult = follow ? '本轮已结束。' : '本轮结束，等待后续进展。'
-    const result: RetainedResult = { taskCompleted: owned.taskCompleted === true, originRequestId: owned.originRequestId, turn: owned.turn, requestId: owned.requestId, messageId: owned.messageId, chatId: owned.chatId, openId: owned.openId, sessionId: owned.sessionId, text: failed ? [owned.text, failureText].filter(Boolean).join('\n\n') : owned.text || emptyResult, outputs: owned.outputs, sentAttachments: [], resultSent: false, config: owned.config, failed, ...(follow && { singleTurn: true }), summary, card: cardReference(owned.card) }
+    const result: RetainedResult = { taskCompleted: owned.taskCompleted === true, originRequestId: owned.originRequestId, turn: owned.turn, requestId: owned.requestId, messageId: owned.messageId, chatId: owned.chatId, openId: owned.openId, sessionId: owned.sessionId, text: failed ? [owned.text, failureMessage].filter(Boolean).join('\n\n') : owned.text || emptyResult, outputs: owned.outputs, sentAttachments: [], resultSent: false, config: owned.config, failed, ...(follow && { singleTurn: true }), summary, card: cardReference(owned.card) }
+    if (kind === 'error') failures.claim(result)
     result.displayPathVersion = 1
     const { replyFooterTemplate } = liveConfig()
     result.footerText = ''
@@ -1841,7 +1869,8 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
         const body = record.previousTurnLabel ? `${previous}\n\n${record.text}` : record.text
         const tableProgress = record.tableProgress ?? { sent: [], rejected: [] }
         let rejectedCount = tableProgress.rejected.length
-        const replies = await (record.config.enableFeishuCard ? replyResult : replyText)(conn.client, record.messageId, body, {
+        const notice = record.config.enableFeishuCard && record.failed ? failures.reply(record, body) : undefined
+        const replies = await (notice ?? (record.config.enableFeishuCard ? replyResult : replyText)(conn.client, record.messageId, body, {
           deliveryKey: record.requestId, isActive: () => !stopped && !record.isMuted?.(),
           footerData: record.footerData, footerText: record.footerText, displayPathVersion: record.displayPathVersion,
           tableProgress,
@@ -1854,7 +1883,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
                 sessionId: record.sessionId, stage: 'result', error: true, errorCode: 'CARD_TABLE_LIMIT' })
             }
           },
-        })
+        }))
         record.resultSent = true
         await saveResultProgress(record, 'result')
         if (!record.previousTurnLabel && connection === conn && !record.isMuted?.() && isPreviousTurn(record)) {
@@ -2582,6 +2611,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
   }
 
   async function handleAction(event: FeishuAction) {
+    if (event.value?.failureToken !== undefined) return failures.action(event)
     const action = event.value?.action
     if (action === 'approval-decide') {
       const { token, decision } = event.value
