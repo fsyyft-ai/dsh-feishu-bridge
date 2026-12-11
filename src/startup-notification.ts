@@ -5,9 +5,10 @@
 /** @file 延迟发送启动通知，记录收件人冷却状态并核验桌面进程。 */
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, readlink, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { hostname, uptime } from 'node:os'
-import { basename, dirname, resolve, win32 } from 'node:path'
+import { basename, dirname, posix, resolve, win32 } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { formatDisplayDateTime } from './display-time.js'
 import { welcomeMarkdown } from './welcome-message.js'
@@ -24,14 +25,28 @@ const ANCESTOR_LIMIT = 8
 const UNKNOWN = '未确认'
 const OPEN_ID = /^ou_[A-Za-z0-9]+$/
 const UUID = /^[a-f\d]{32}$/i
-const DESKTOP_NAME = /^(?:DSH(?: NEXT)?|DeepSeek Harness)(?:\.exe|\.appimage)?$/i
+const DESKTOP_NAME = /^(?:DSH(?: NEXT)?|DeepSeek Harness|dsh-desktop(?:-next)?)(?:\.exe|\.appimage)?$/i
 const ELECTRON_ROLE = /(?:^|\s)--type(?:[=\s]|$)/
 const HOST_ENTRY = /(?:^|[\/\\\s"'])app\.asar(?=$|[\/\\\s"'])|(?:^|\s)--expose-internals(?=$|\s)/
+const APP_BOOT_NAME = '@deepseek-ai/dsh-app-boot'
+const APP_BOOT_MANIFEST = `${APP_BOOT_NAME}/package.json`
+const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+const DESKTOP_PRODUCTS = new Map([
+  ['dsh-desktop-next', 'DSH NEXT'], ['@deepseek-ai/dsh-desktop-next', 'DSH NEXT'],
+  ['dsh-desktop', 'DSH'], ['@deepseek-ai/dsh-desktop', 'DSH'],
+])
+
+type StartupRuntime = Pick<NodeJS.Process, 'platform' | 'execPath' | 'pid'>
+  & Partial<Pick<NodeJS.Process, 'argv' | 'execArgv' | 'versions'>> & { resourcesPath?: string }
+type RuntimeMetadata = Pick<StartupFacts, 'appName' | 'appVersion' | 'dshVersion' | 'dshCommand'>
+type RuntimeManifest = { name?: string; version?: string; bin?: { dsh?: string }; dependencies?: Record<string, string> }
 
 /** 启动通知依赖的实时配置。 */
 export interface StartupNotificationConfig {
   /** 启动通知开关。 */
   startupNotification?: boolean
+  /** 启动通知卡底部的飞书 Markdown。 */
+  startupFooterMarkdown?: string
   /** 飞书应用 ID。 */
   appId?: string
   /** 飞书应用密钥。 */
@@ -74,6 +89,14 @@ export interface StartupFacts {
   dshPid?: number
   /** 已核验的 DSH 桌面主进程启动时间。 */
   dshStartedAt?: number
+  /** 桌面产品名称及版本。 */
+  appName?: string
+  appVersion?: string
+  /** 宿主安装中的 DSH 运行时版本。 */
+  dshVersion?: string
+  /** 已确认的桌面可执行文件及 DSH 宿主入口命令。 */
+  appCommand?: string
+  dshCommand?: string
 }
 
 /** 进程表中用于判断身份和先后关系的字段。 */
@@ -194,6 +217,69 @@ function desktopExecutable(platform: NodeJS.Platform, executable: string): strin
   return DESKTOP_NAME.test(name) ? path : undefined
 }
 
+/** 保留可执行路径和空格边界，以纯文本展示。 */
+function commandPart(value: string): string {
+  return /\s/.test(value) ? `"${value}"` : value
+}
+
+/** 只从调用方提供的已验证安装目录读取清单。 */
+async function runtimeManifest(path: string, signal: AbortSignal): Promise<RuntimeManifest | undefined> {
+  try {
+    const manifest = JSON.parse(await readFile(path, { encoding: 'utf8', signal })) as RuntimeManifest | null
+    return manifest ?? undefined
+  } catch { return undefined }
+}
+
+/** 读取版本前校验包身份及版本格式。 */
+function manifestVersion(manifest: RuntimeManifest | undefined, name: string): string | undefined {
+  const version = manifest?.version
+  return manifest?.name === name && typeof version === 'string' && VERSION.test(version) ? version : undefined
+}
+
+/** 从真实宿主入口核验安装，再读取同一安装携带的运行时版本。 */
+async function runtimeMetadata(runtime: StartupRuntime, entry: string, signal: AbortSignal): Promise<RuntimeMetadata> {
+  const { platform, execPath, resourcesPath, versions } = runtime
+  const path = platform === 'win32' ? win32 : posix
+  if (!path.isAbsolute(entry) || !path.isAbsolute(execPath)) return {}
+  const command = [commandPart(execPath), commandPart(entry)]
+  if (runtime.execArgv?.includes('--expose-internals')) command.splice(1, 0, '--expose-internals')
+  const dshCommand = command.join(' ')
+  const desktop = desktopExecutable(platform, execPath)
+  if (versions?.electron && resourcesPath && desktop) {
+    const expectedResources = platform === 'darwin' ? path.join(path.dirname(desktop), '..', 'Resources') : path.join(path.dirname(desktop), 'resources')
+    const canonical = (value: string) => platform === 'win32' ? path.normalize(value).toLowerCase() : path.normalize(value)
+    const archive = path.join(resourcesPath, 'app.asar')
+    const hostEntries = ['lib/host.js', 'node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js']
+    const isHost = hostEntries.some(file => canonical(path.join(archive, file)) === canonical(entry))
+    const isDesktopCli = canonical(path.join(archive, 'lib/desktop-cli.js')) === canonical(entry)
+    if (canonical(resourcesPath) === canonical(expectedResources) && (isHost || isDesktopCli)) {
+      const product = await runtimeManifest(path.join(archive, 'package.json'), signal)
+      const name = product?.name ?? ''
+      const displayName = DESKTOP_PRODUCTS.get(name)
+      if (!displayName) return {}
+      const boot = await runtimeManifest(path.join(archive, 'node_modules', APP_BOOT_MANIFEST), signal)
+      const dshVersion = manifestVersion(boot, APP_BOOT_NAME)
+      if (!isHost) return { dshVersion, dshCommand }
+      const plist = platform === 'darwin'
+        ? await readFile(path.join(resourcesPath, '..', 'Info.plist'), { encoding: 'utf8', signal }).catch(() => '') : ''
+      const bundleName = /<key>CFBundleName<\/key>\s*<string>([^<]+)<\/string>/.exec(plist)?.[1]
+      const appName = bundleName && DESKTOP_NAME.test(bundleName) ? bundleName : displayName
+      return { appName, appVersion: manifestVersion(product, name), dshVersion, dshCommand }
+    }
+  }
+  // CLI 与独立 Web 共用 CLI 入口。realpath 处理 npm 等包管理器创建的入口链接。
+  const cliEntry = await realpath(entry)
+  const cliRoot = path.dirname(path.dirname(cliEntry))
+  const cli = await runtimeManifest(path.join(cliRoot, 'package.json'), signal)
+  const bin = cli?.bin?.dsh
+  if (cli?.name !== '@deepseek-ai/dsh' || typeof bin !== 'string' || path.resolve(cliRoot, bin) !== cliEntry) return {}
+  if (!cli.dependencies?.[APP_BOOT_NAME]) return { dshCommand }
+  let bootPath: string
+  try { bootPath = createRequire(cliEntry).resolve(APP_BOOT_MANIFEST) } catch { return { dshCommand } }
+  const boot = await runtimeManifest(bootPath, signal)
+  return { dshVersion: manifestVersion(boot, APP_BOOT_NAME), dshCommand }
+}
+
 /** 验证当前宿主及其祖先，避免把同名进程或 Electron 辅助进程当作主进程。 */
 async function queryDesktop(runtime: Pick<NodeJS.Process, 'platform' | 'execPath' | 'pid'>, signal: AbortSignal) {
   const { platform, execPath, pid } = runtime
@@ -214,7 +300,7 @@ async function queryDesktop(runtime: Pick<NodeJS.Process, 'platform' | 'execPath
     if (parent.startedAt - child.startedAt > (platform === 'win32' ? 0 : 999)) break
     if (desktopExecutable(platform, parentPath) !== expected) break
     if (parentPath === expected && parent.command && !ELECTRON_ROLE.test(parent.command) && !HOST_ENTRY.test(parent.command)) {
-      return { dshPid: parentPid, dshStartedAt: parent.startedAt }
+      return { dshPid: parentPid, dshStartedAt: parent.startedAt, appCommand: commandPart(parent.executable) }
     }
     child = parent
   }
@@ -233,7 +319,7 @@ export async function startupFacts(now = Date.now(), {
 }: {
   signal?: AbortSignal
   report?(message: string): void
-  runtime?: Pick<NodeJS.Process, 'platform' | 'execPath' | 'pid'>
+  runtime?: StartupRuntime
   delay?(ms: number, signal: AbortSignal): Promise<void>
 } = {}): Promise<StartupFacts> {
   const facts: StartupFacts = { hostname: hostname(), systemStartedAt: now - uptime() * 1000, hostStartedAt: now - process.uptime() * 1000, hostPid: runtime.pid }
@@ -245,6 +331,11 @@ export async function startupFacts(now = Date.now(), {
   if (!['win32', 'darwin', 'linux'].includes(runtime.platform) || !Number.isSafeInteger(runtime.pid) || runtime.pid <= 0) {
     diagnostic('UNSUPPORTED_ENV', 0)
     return facts
+  }
+  const entry = runtime.argv?.[1]
+  if (entry) {
+    const metadata = await withDeadline(signal => runtimeMetadata(runtime, entry, signal), signal, TIMEOUT_MS).catch(() => ({}))
+    Object.assign(facts, metadata)
   }
   for (let attempt = 1; attempt <= DESKTOP_QUERY_ATTEMPTS; attempt++) {
     try {
@@ -267,17 +358,20 @@ export async function startupFacts(now = Date.now(), {
 }
 
 /** 生成按上海时区显示的双列启动通知。 */
-export function startupCard(facts: StartupFacts, pluginStartedAt: number, version: string): StartupCard {
+export function startupCard(facts: StartupFacts, pluginStartedAt: number, version: string, footerMarkdown?: string): StartupCard {
   const time = (value: number | undefined) => validTime(value) ? formatDisplayDateTime(value, 'Asia/Shanghai') : UNKNOWN
   const text = (content: string): PlainText => ({ tag: 'plain_text', content })
   const cell = (content: string): StartupInfoRow['columns'][number] => ({
     tag: 'column', width: 'weighted', weight: 1, elements: [{ tag: 'div', text: text(content) }],
   })
   const rows = [
-    ['插件版本', version], ['主机', facts.hostname || UNKNOWN], ['系统启动时间', time(facts.systemStartedAt)],
-    ['DSH 桌面启动时间', time(facts.dshStartedAt)], ['DSH 桌面 PID', String(facts.dshPid ?? UNKNOWN)],
-    ['插件宿主启动时间', time(facts.hostStartedAt)], ['插件宿主 / 插件 PID', String(facts.hostPid)],
-    ['插件实例启动时间', time(pluginStartedAt)], ['进程关系', '插件与宿主同进程运行'],
+    ['APP 名称', facts.appName ?? UNKNOWN], ['APP 版本', facts.appVersion ?? UNKNOWN],
+    ['DSH 版本', facts.dshVersion ?? UNKNOWN], ['插件版本', version],
+    ['操作系统启动时间', time(facts.systemStartedAt)], ['APP 启动时间', time(facts.dshStartedAt)],
+    ['DSH 启动时间', time(facts.hostStartedAt)], ['插件启动时间', time(pluginStartedAt)],
+    ['APP 进程编号', String(facts.dshPid ?? UNKNOWN)], ['DSH 进程编号', String(facts.hostPid)], ['插件进程编号', String(facts.hostPid)],
+    ['APP 入口命令', facts.appCommand ?? UNKNOWN], ['DSH 入口命令', facts.dshCommand ?? UNKNOWN],
+    ['主机', facts.hostname || UNKNOWN], ['进程关系', '插件与宿主同进程运行'],
   ]
   return {
     config: { wide_screen_mode: true },
@@ -287,7 +381,7 @@ export function startupCard(facts: StartupFacts, pluginStartedAt: number, versio
       { tag: 'hr' },
       { tag: 'note', elements: [{
         tag: 'lark_md',
-        content: welcomeMarkdown,
+        content: footerMarkdown?.trim() ? footerMarkdown : welcomeMarkdown,
       }] },
     ],
   }
@@ -392,7 +486,7 @@ export function createStartupNotification<Client>({
         // across upgrades without replaying a card bearing a different version.
         if (reusable && prior.version !== version) continue
         const attempt = reusable ? prior : {
-          card: card ??= startupCard(await facts(at, { signal, report: log }), pluginStartedAt, version),
+          card: card ??= startupCard(await facts(at, { signal, report: log }), pluginStartedAt, version, getConfig().startupFooterMarkdown),
           uuid: randomUUID().replaceAll('-', ''), attemptAt: now(), version,
         }
         if (!allowed(openId)) continue

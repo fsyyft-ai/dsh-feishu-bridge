@@ -5,10 +5,12 @@
  */
 
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Config, SECRET_REF, activateHost, apply, inject, name } from '../dist/index.js';
+import { welcomeMarkdown } from '../dist/welcome-message.js';
 
 function harness({ resolve = async () => undefined, projections, ...bridgeOverrides } = {}) {
   const events = new Map();
@@ -186,5 +188,110 @@ test('host handles listener failures and asynchronous reload failures', async t 
     '[feishu-bridge] 会话监听失败: event failed',
     '[feishu-bridge] 凭据更新失败，请重试保存',
   ]);
+  await stop();
+});
+
+test('host persists the default startup footer once and preserves raw profile settings', async () => {
+  const runtime = harness();
+  const entry = { options: { config: { appId: 'existing', injectSender: true } } };
+  let edits = 0;
+  runtime.context.fiber = { entry };
+  const editor = {
+    async edit(target, change) {
+      assert.equal(target, entry);
+      edits++;
+      target.options.config = change(target.options.config);
+    },
+  };
+  runtime.context.get = service => service === 'configEditor' ? editor : undefined;
+
+  const stop = activateHost(runtime.context, Config(entry.options.config), runtime.makeBridge);
+  assert.equal(edits, 0);
+  await setImmediate();
+  assert.equal(edits, 1);
+  assert.deepEqual(entry.options.config, { appId: 'existing', injectSender: true, startupFooterMarkdown: welcomeMarkdown });
+  await stop();
+
+  for (const configured of [welcomeMarkdown, '[Custom](https://example.com)', '', '  ']) {
+    entry.options.config.startupFooterMarkdown = configured;
+    const config = Config(entry.options.config);
+    assert.equal(config.startupFooterMarkdown.get(), configured);
+    const stop = activateHost(runtime.context, config, runtime.makeBridge);
+    await setImmediate();
+    assert.equal(edits, 1);
+    assert.equal(entry.options.config.startupFooterMarkdown, configured);
+    await stop();
+  }
+});
+
+test('a concurrent footer edit wins and shutdown cancels deferred initialization', async () => {
+  const runtime = harness();
+  const entry = { options: {} };
+  const newer = { startupFooterMarkdown: 'Saved while the plugin was loading' };
+  let pendingEdit;
+  runtime.context.fiber = { entry };
+  runtime.context.get = service => service === 'configEditor' ? {
+    async edit(target, change) {
+      assert.equal(target, entry);
+      pendingEdit = change;
+    },
+  } : undefined;
+  const stop = activateHost(runtime.context, {}, runtime.makeBridge);
+  await setImmediate();
+  assert.throws(() => pendingEdit(newer), value => typeof value === 'symbol');
+  assert.throws(() => pendingEdit({ __jsExpr: '({ appId: "dynamic" })' }), value => typeof value === 'symbol');
+  await stop();
+  assert.throws(() => pendingEdit({ appId: 'kept' }), value => typeof value === 'symbol');
+
+  pendingEdit = undefined;
+  await activateHost(runtime.context, {}, runtime.makeBridge)();
+  await setImmediate();
+  assert.equal(pendingEdit, undefined);
+});
+
+test('whole-config expressions keep ownership of their profile settings', async () => {
+  const runtime = harness();
+  const rawExpression = { __jsExpr: '({ appId: "dynamic" })' };
+  runtime.context.fiber = { entry: { options: { config: rawExpression } } };
+  const lookup = [];
+  runtime.context.get = key => { lookup.push(key); return undefined; };
+  const stop = activateHost(runtime.context, Config({ appId: 'dynamic' }), runtime.makeBridge);
+  await setImmediate();
+  assert.ok(!lookup.includes('configEditor'));
+  assert.equal(runtime.calls.find(([event]) => event === 'start')[1].startupFooterMarkdown.get(), welcomeMarkdown);
+  await stop();
+});
+
+test('startup proceeds with the default footer when profile persistence is unavailable', async t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  for (const editor of [undefined, { async edit() { throw Error('private profile data'); } }]) {
+    const runtime = harness();
+    runtime.context.fiber = { entry: { options: {} } };
+    runtime.context.get = service => service === 'configEditor' ? editor : undefined;
+    const stop = activateHost(runtime.context, Config({}), runtime.makeBridge);
+    await setImmediate();
+    assert.equal(runtime.calls.find(([event]) => event === 'start')[1].startupFooterMarkdown.get(), welcomeMarkdown);
+    assert.match(warn.mock.calls.at(-1).arguments[0], /仍使用内置默认文案/);
+    assert.doesNotMatch(warn.mock.calls.at(-1).arguments[0], /private profile data/);
+    await stop();
+  }
+});
+
+test('a hot install initializes the footer outside the inherited HMR transaction', async () => {
+  const runtime = harness();
+  const executing = new AsyncLocalStorage();
+  const entry = { options: { config: { injectSender: true } } };
+  const editor = {
+    async edit(target, change) {
+      assert.equal(executing.getStore(), undefined);
+      assert.equal(target, entry);
+      target.options.config = change(target.options.config);
+    },
+  };
+  runtime.context.fiber = { entry };
+  runtime.context.get = service => ({ hmr: { executing }, configEditor: editor })[service];
+  const stop = executing.run(true, () => activateHost(runtime.context, {}, runtime.makeBridge));
+  await setImmediate();
+  assert.deepEqual(entry.options.config, { injectSender: true, startupFooterMarkdown: welcomeMarkdown });
   await stop();
 });

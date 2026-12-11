@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createRequire } from 'node:module'
+import { setImmediate } from 'node:timers/promises'
 import Schema from '@deepseek-ai/schemastery'
 import { createBridge } from './bridge.js'
 import type { BridgeConfig, BridgeContext, BridgeOptions } from './bridge.js'
@@ -13,6 +15,7 @@ import { hostService, record } from './bridge/host.js'
 import type { QuestionAnswer, QuestionRequest } from './questions/types.js'
 import { registerSendTool } from './send-tool.js'
 import type { SendToolContext } from './send-tool.js'
+import { welcomeMarkdown } from './welcome-message.js'
 
 /** Cordis 插件 ID，和 bundle patch 的注册项一致。 */
 export const name = 'dsh-feishu-bridge'
@@ -44,6 +47,7 @@ export const Config = Schema.object({
   groupReplyAll: Schema.boolean().default(true).volatile(),
   injectSender: Schema.boolean().default(false).volatile(),
   startupNotification: Schema.boolean().default(true).volatile(),
+  startupFooterMarkdown: Schema.string().default(welcomeMarkdown).volatile(),
   groupQuestionNotifications: Schema.boolean().default(false).volatile(),
   progressStyle: Schema.union([Schema.const('card'), Schema.const('none')]).default('card').volatile(),
   progressVisibleLimit: Schema.number().step(1).min(1).max(64).default(10).volatile(),
@@ -52,6 +56,14 @@ export const Config = Schema.object({
 
 type Dispose = () => void
 type EffectCleanup = () => void | Promise<void>
+type ConfigEntry = { options: { config?: unknown } }
+const skipFooterWrite = Symbol('skip startup footer write')
+
+/** Keep raw profile settings, including an expression that supplies the entire config. */
+function needsStartupFooter(config: unknown): boolean {
+  const raw = record(config) ?? {}
+  return !Object.hasOwn(raw, 'startupFooterMarkdown') && typeof raw.__jsExpr !== 'string'
+}
 
 type HostEvents = {
   'agent/created': [agent: unknown]
@@ -64,6 +76,7 @@ type HostEvents = {
 
 /** 插件入口使用的 DSH API 结构。 */
 export interface HostContext extends BridgeContext, SendToolContext {
+  fiber?: { entry?: ConfigEntry }
   credentials: {
     resolve(reference: string): Promise<{ value?: string } | undefined | null>
   }
@@ -94,6 +107,24 @@ export function activateHost(
 ): () => Promise<void> {
   let secret = ''
   let disposed = false
+  const entry = ctx.fiber?.entry
+  if (entry && needsStartupFooter(entry.options.config)) {
+    const persist = () => setImmediate().then(async () => {
+      if (disposed) return
+      const editor = hostService(ctx, 'configEditor', 'edit')
+      if (!editor) throw new Error('Config editor unavailable')
+      await editor.edit(entry, current => {
+        if (disposed || !needsStartupFooter(current)) throw skipFooterWrite
+        return { ...current, startupFooterMarkdown: welcomeMarkdown }
+      })
+    }).catch(error => {
+      if (!disposed && error !== skipFooterWrite) console.warn('[feishu-bridge] 未能写入启动通知的默认页脚，仍使用内置默认文案')
+    })
+    // ConfigEditor serializes its write through HMR. A deferred callback alone still inherits
+    // the install transaction, so schedule the write outside that context and after apply returns.
+    const transaction = record(ctx.get('hmr'))?.executing
+    void (transaction instanceof AsyncLocalStorage ? transaction.exit(persist) : persist())
+  }
   const refreshSecret = async () => {
     const stored = await ctx.credentials.resolve(SECRET_REF)
     secret = stored?.value ?? String(config.appSecret ?? '')

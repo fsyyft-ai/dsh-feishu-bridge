@@ -61,6 +61,7 @@ export interface LiveConfig extends PendingConfig {
   groupReplyAll: boolean
   injectSender: boolean
   startupNotification: boolean
+  startupFooterMarkdown?: string
   groupQuestionNotifications: boolean
   progressVisibleLimit: number
   compactTimeoutSeconds: number

@@ -257,6 +257,18 @@ test('Host log level schema defaults legacy configs to INFO and exposes all thre
   }
 });
 
+test('Web settings hide the startup footer and only save the edited setting', async () => {
+  const form = createForm({ status: 'ready', writable: true, revision: 7, value: {
+    appId: 'cli_example', startupFooterMarkdown: 'A custom profile footer',
+  } });
+  const ui = setup({ form });
+  assert.doesNotMatch(JSON.stringify(ui.render()), /startupFooterMarkdown|A custom profile footer/);
+  update(ui, 'ackEmoji', { value: 'OK' });
+  await submit(ui);
+  assert.deepEqual(form.calls, [{ ops: [{ op: 'set', path: ['ackEmoji'], value: 'OK' }], revision: 7 }]);
+  ui.dispose();
+});
+
 test('localized log level selection defaults to INFO and saves all three levels with the current revision', async () => {
   const ui = setup();
   for (const locale of ['en', 'zh']) {

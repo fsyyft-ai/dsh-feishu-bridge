@@ -73,13 +73,14 @@ test('uses actual package version and pure text, preserving independent process 
   ])
   assert.equal(data['插件版本'], '2.3.4-pre.r005')
   assert.equal(data['主机'], '未确认')
-  assert.equal(data['DSH 桌面 PID'], '42')
-  assert.equal(data['DSH 桌面启动时间'], '1970-01-01 08:00:00')
-  assert.equal(data['插件宿主 / 插件 PID'], '15')
-  assert.equal(data['插件实例启动时间'], '未确认')
+  assert.equal(data['APP 进程编号'], '42')
+  assert.equal(data['APP 启动时间'], '1970-01-01 08:00:00')
+  assert.equal(data['DSH 进程编号'], '15')
+  assert.equal(data['插件进程编号'], '15')
+  assert.equal(data['插件启动时间'], '未确认')
   const unknown = rows(startupCard(fixtureFacts, currentTime, '2.3.4'))
-  assert.equal(unknown['DSH 桌面 PID'], '未确认')
-  assert.equal(unknown['DSH 桌面启动时间'], '未确认')
+  assert.equal(unknown['APP 进程编号'], '未确认')
+  assert.equal(unknown['APP 启动时间'], '未确认')
 })
 
 test('verifies a Windows ancestor without mistaking a same-executable utility process for the desktop', async t => {
@@ -453,4 +454,176 @@ test('fails closed on corrupt state and sanitizes write errors, even when the re
   assert.equal(logs.at(-1), 'STARTUP_NOTIFICATION_FAILED')
   assert.deepEqual(await readdir(dirname(statePath)), [])
   assert.equal(calls.length, 0)
+})
+
+test('displays runtime fields in the final order and keeps CLI or unavailable APP fields unknown', () => {
+  const card = startupCard({ ...fixtureFacts, appName: 'DSH NEXT', appVersion: '2.0.25-next', dshVersion: '0.2.3-alpha.4',
+    dshPid: 42, dshStartedAt: 0, appCommand: 'desktop executable', dshCommand: 'runtime command',
+  }, currentTime, '2.3.4-pre.r005')
+  assert.deepEqual(Object.entries(rows(card)), [
+    ['APP 名称', 'DSH NEXT'], ['APP 版本', '2.0.25-next'], ['DSH 版本', '0.2.3-alpha.4'], ['插件版本', '2.3.4-pre.r005'],
+    ['操作系统启动时间', '2025-12-18 03:33:16'], ['APP 启动时间', '1970-01-01 08:00:00'],
+    ['DSH 启动时间', '2025-12-18 03:33:19'], ['插件启动时间', '2025-12-18 03:33:20'],
+    ['APP 进程编号', '42'], ['DSH 进程编号', '15'], ['插件进程编号', '15'],
+    ['APP 入口命令', 'desktop executable'], ['DSH 入口命令', 'runtime command'],
+    ['主机', 'sample-host'], ['进程关系', '插件与宿主同进程运行'],
+  ])
+  const unknown = rows(startupCard(fixtureFacts, currentTime, '2.3.4'))
+  for (const label of ['APP 名称', 'APP 版本', 'DSH 版本', 'APP 启动时间', 'APP 进程编号', 'APP 入口命令', 'DSH 入口命令']) {
+    assert.equal(unknown[label], '未确认')
+  }
+})
+
+test('sends the configured startup footer and uses the default for missing or blank text', async t => {
+  const { calls, make } = await setup(t)
+  const content = '团队公告\n[查看帮助](https://example.com/help)'
+  await make().ready({ ...once, startupFooterMarkdown: content }, client)
+  assert.deepEqual(calls[0].card.elements.slice(-2), [
+    { tag: 'hr' }, { tag: 'note', elements: [{ tag: 'lark_md', content }] },
+  ])
+  const defaultFooter = startupCard(fixtureFacts, currentTime, '2.3.4').elements.at(-1)
+  for (const footer of ['', ' \t\n']) {
+    assert.deepEqual(startupCard(fixtureFacts, currentTime, '2.3.4', footer).elements.at(-1), defaultFooter)
+  }
+})
+
+test('reads desktop product and runtime versions from the current ASAR and never forwards host arguments', async t => {
+  const contents = '/Applications/DSH NEXT.app/Contents'
+  const resourcesPath = `${contents}/Resources`
+  const archive = `${resourcesPath}/app.asar`
+  const execPath = `${contents}/MacOS/DSH NEXT`
+  const entry = `${archive}/lib/host.js`
+  const packageFiles = {
+    [`${archive}/package.json`]: JSON.stringify({ name: 'dsh-desktop-next', version: '2.0.25-next' }),
+    [`${archive}/node_modules/@deepseek-ai/dsh-app-boot/package.json`]: JSON.stringify({ name: '@deepseek-ai/dsh-app-boot', version: '0.2.3-alpha.4' }),
+    [`${contents}/Info.plist`]: '<plist><dict><key>CFBundleName</key><string>DSH NEXT</string></dict></plist>',
+  }
+  mockBuiltin(t, files, 'readFile', async path => {
+    assert.ok(Object.hasOwn(packageFiles, path), `unexpected metadata path ${path}`)
+    return packageFiles[path]
+  })
+  mockProcess(t, (file, args, options, callback) => {
+    assert.equal(file, 'ps')
+    if (args[4] === 'comm=') callback(null, execPath)
+    else callback(null, args[2] === '30'
+      ? `29 00:03 ${execPath} --expose-internals ${entry} --private-token=host-secret`
+      : `1 00:04 ${execPath} --profile-desktop=desktop-secret`)
+  })
+  const runtime = { platform: 'darwin', execPath, pid: 30, resourcesPath, versions: { electron: '44.0.0' },
+    argv: [execPath, entry, '--private-token=host-secret'], execArgv: ['--expose-internals', '--inspect=127.0.0.1:10001'],
+  }
+  const card = startupCard(await collect(runtime), currentTime, '0.1.7')
+  const data = rows(card)
+  assert.equal(data['APP 名称'], 'DSH NEXT')
+  assert.equal(data['APP 版本'], '2.0.25-next')
+  assert.equal(data['DSH 版本'], '0.2.3-alpha.4')
+  assert.equal(data['APP 入口命令'], `"${execPath}"`)
+  assert.equal(data['DSH 入口命令'], `"${execPath}" --expose-internals "${entry}"`)
+  for (const value of ['host-secret', 'desktop-secret', '--inspect', config.appSecret]) assert.ok(!JSON.stringify(card).includes(value))
+
+  delete packageFiles[`${contents}/Info.plist`]
+  // Missing optional macOS display metadata falls back to the verified product name.
+  assert.equal(rows(startupCard(await collect(runtime), currentTime, '0.1.7'))['APP 名称'], 'DSH NEXT')
+})
+
+test('checks Windows and Linux packaged layouts and omits unverifiable metadata', async t => {
+  const windows = 'C:\\Program Files\\DSH NEXT'
+  const linux = '/opt/dsh-desktop-next'
+  const winExec = `${windows}\\DSH NEXT.exe`
+  const linuxExec = `${linux}/dsh-desktop-next`
+  const winResources = `${windows}\\resources`
+  const linuxResources = `${linux}/resources`
+  const windowsEntry = `${winResources}\\app.asar\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\index.js`
+  const linuxEntry = `${linuxResources}/app.asar/lib/host.js`
+  const pkg = '\\app.asar\\package.json'
+  const runtimeVersion = { name: '@deepseek-ai/dsh-app-boot', version: '0.2.3-alpha.4' }
+  const manifests = {
+    [`${winResources}${pkg}`]: { name: '@deepseek-ai/dsh-desktop', version: '2.0.0' },
+    [`${winResources}\\app.asar\\node_modules\\@deepseek-ai\\dsh-app-boot\\package.json`]: runtimeVersion,
+    [`${linuxResources}/app.asar/package.json`]: { name: 'dsh-desktop-next', version: 'unknown-version' },
+    [`${linuxResources}/app.asar/node_modules/@deepseek-ai/dsh-app-boot/package.json`]: runtimeVersion,
+  }
+  mockBuiltin(t, files, 'readFile', async path => {
+    if (!Object.hasOwn(manifests, path)) throw failure('ENOENT')
+    return JSON.stringify(manifests[path])
+  })
+  mockBuiltin(t, files, 'readlink', async () => linuxExec)
+  mockProcess(t, (file, args, options, callback) => {
+    if (file === 'ps') callback(null, args[2] === '30' ? `29 00:03 ${linuxExec} ${linuxEntry}` : `1 00:04 ${linuxExec}`)
+    else inspectWindows({
+      30: { executable: winExec, command: `"${winExec}" "${windowsEntry}"`, parentPid: 29, startedAt: currentTime - 100 },
+      29: { executable: winExec, command: `"${winExec}"`, parentPid: 1, startedAt: currentTime - 300 },
+    })(file, args, options, callback)
+  })
+  const runtime = (platform, execPath, resourcesPath, entry) => ({ platform, execPath, pid: 30, resourcesPath,
+    argv: [execPath, entry], versions: { electron: '44.0.0' }, execArgv: [],
+  })
+  const card = async runtime => rows(startupCard(await collect(runtime), currentTime, '0.1.7'))
+  const win = runtime('win32', winExec, winResources, windowsEntry)
+  const winData = await card(win)
+  assert.equal(winData['APP 名称'], 'DSH')
+  assert.equal(winData['APP 版本'], '2.0.0')
+  assert.equal(winData['DSH 版本'], '0.2.3-alpha.4')
+  assert.equal(winData['DSH 入口命令'], `"${winExec}" "${windowsEntry}"`)
+  const linuxData = await card(runtime('linux', linuxExec, linuxResources, linuxEntry))
+  assert.equal(linuxData['APP 名称'], 'DSH NEXT')
+  assert.equal(linuxData['APP 版本'], '未确认')
+  assert.equal(linuxData['DSH 入口命令'], `${linuxExec} ${linuxEntry}`)
+  const cliEntry = `${linuxResources}/app.asar/lib/desktop-cli.js`
+  const shim = await card(runtime('linux', linuxExec, linuxResources, cliEntry))
+  assert.equal(shim['APP 名称'], '未确认')
+  assert.equal(shim['DSH 版本'], '0.2.3-alpha.4')
+  assert.equal(shim['DSH 入口命令'], `${linuxExec} ${cliEntry}`)
+  for (const value of [{ ...win, resourcesPath: 'C:\\other\\resources' }, { ...win, argv: [winExec, './app.asar/lib/host.js'] }]) {
+    assert.equal((await card(value))['DSH 版本'], '未确认')
+  }
+  delete manifests[`${winResources}${pkg}`]
+  const unknown = await card(win)
+  assert.equal(unknown['APP 名称'], '未确认')
+  assert.equal(unknown['DSH 版本'], '未确认')
+})
+
+test('identifies npm CLI and Web hosts by their real entry and preserves an entry when app-boot is missing', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-cli-entry-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const entry = join(root, 'lib', 'bin.js')
+  const startupPackage = join(root, 'package.json')
+  const bootRoot = join(root, 'node_modules', '@deepseek-ai', 'dsh-app-boot')
+  const bootManifest = join(bootRoot, 'package.json')
+  const manifest = { name: '@deepseek-ai/dsh', version: '9.8.7', bin: { dsh: 'lib/bin.js' }, dependencies: { '@deepseek-ai/dsh-app-boot': '^0.2.2' } }
+  await mkdir(dirname(entry), { recursive: true })
+  await mkdir(bootRoot, { recursive: true })
+  await writeFile(entry, '')
+  await writeFile(startupPackage, JSON.stringify(manifest))
+  await writeFile(bootManifest, JSON.stringify({ name: '@deepseek-ai/dsh-app-boot', version: '0.2.3-alpha.4' }))
+  const execPath = process.platform === 'win32' ? 'C:\\verified\\node.exe' : '/verified/node'
+  const command = path => `${execPath} ${/\s/.test(path) ? `"${path}"` : path}`
+  const runtime = { platform: process.platform, execPath, pid: 31, argv: [execPath, entry, 'web', '--token', 'cli-secret'] }
+  const card = async () => rows(startupCard(await collect(runtime), currentTime, '0.1.7'))
+  const data = await card()
+  assert.equal(data['APP 名称'], '未确认')
+  assert.equal(data['APP 进程编号'], '未确认')
+  assert.equal(data['DSH 进程编号'], '31')
+  assert.equal(data['DSH 版本'], '0.2.3-alpha.4')
+  assert.equal(data['DSH 入口命令'], command(entry))
+  await writeFile(bootManifest, JSON.stringify({ name: '@fixture/other', version: '9.9.9' }))
+  assert.equal((await card())['DSH 版本'], '未确认')
+  await writeFile(startupPackage, JSON.stringify({ ...manifest, dependencies: undefined }))
+  assert.equal((await card())['DSH 入口命令'], command(entry))
+  await writeFile(startupPackage, JSON.stringify({ ...manifest, name: '@fixture/other' }))
+  assert.equal((await card())['DSH 入口命令'], '未确认')
+  await writeFile(startupPackage, JSON.stringify(manifest))
+  await writeFile(bootManifest, 'null')
+  assert.equal((await card())['DSH 版本'], '未确认')
+  // Use a distinct package root so Node's successful package resolution cache cannot hide the missing app-boot.
+  const other = join(root, 'other')
+  const otherEntry = join(other, 'lib', 'bin.js')
+  await mkdir(dirname(otherEntry), { recursive: true })
+  await writeFile(otherEntry, '')
+  await writeFile(join(other, 'package.json'), JSON.stringify(manifest))
+  await rm(bootManifest)
+  runtime.argv = [execPath, otherEntry]
+  const missing = await card()
+  assert.equal(missing['DSH 入口命令'], command(otherEntry))
+  assert.equal(missing['DSH 版本'], '未确认')
 })

@@ -406,6 +406,7 @@ export function createBridge(ctx: BridgeContext | undefined, config: BridgeConfi
       enableFeishuCard: value('enableFeishuCard') !== false, groupReplyAll: value('groupReplyAll') !== false,
       injectSender: value('injectSender') === true,
       startupNotification: value('startupNotification') !== false,
+      startupFooterMarkdown: stringValue(value('startupFooterMarkdown')),
       groupQuestionNotifications: value('groupQuestionNotifications') === true,
       progressStyle: value('progressStyle') === 'none' ? 'none' : 'card',
       progressVisibleLimit: progressVisibleLimit(value('progressVisibleLimit')),

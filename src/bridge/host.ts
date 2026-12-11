@@ -16,7 +16,7 @@ export interface BridgeContext {
 export type BridgeConfig = Partial<Record<
   'appId' | 'appSecret' | 'allowOpenIds' | 'domain' | 'logLevel' | 'ackEmoji' | 'reactionEmoji' | 'doneEmoji' |
   'enableFeishuCard' | 'groupReplyAll' | 'injectSender' | 'progressStyle' | 'progressVisibleLimit' | 'compactTimeoutSeconds' |
-  'startupNotification' | 'groupQuestionNotifications',
+  'startupNotification' | 'startupFooterMarkdown' | 'groupQuestionNotifications',
   unknown
 >>
 
@@ -64,6 +64,9 @@ type QuestionAnswer = import('../questions/types.js').QuestionAnswer
 type QuestionProjection = import('../questions/types.js').QuestionProjection
 
 interface HostServiceMethods {
+  configEditor: {
+    edit(entry: object, change: (current: Record<string, unknown>) => Record<string, unknown>): Promise<void>
+  }
   userQuestions: { answer(agent: QuestionAgent, callId: string, answer: QuestionAnswer): boolean }
   sessionProjections: {
     snapshot(session: QuestionAgent['session'], keys: ['userQuestions']): { values?: { userQuestions?: QuestionProjection } } | undefined
