@@ -138,6 +138,72 @@ class Progress(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'分支改变'):
             self.call(dict(last,run='changed',branch='refs/heads/new'))
 
+    def test_one_event_across_retry_special_and_clean_increment(self):
+        """串联一次有发现的增量、重叠专项和无发现增量，核对进度与三种计数。
+
+        在新教训发布后中断。两次重试复用原编号，专项只引用原教训，
+        开发核查和复验来自同一工作单。所有文件和 Git 历史均在临时库。
+        """
+        docs = self.root / 'docs/development'
+        acceptance = self.common / 'acceptance'
+        before = (docs / 'LESSONS.md').read_bytes()
+        first = self.draft(count=1)
+        path = Path(first['files']['R00001'])
+        path.write_text(path.read_text().replace('核对完成', 'X/E1 缺少线程字段，按 L000001 校验输入'))
+        draft = Path(first['files']['L000001'])
+        draft.write_text(draft.read_text().replace('## 预防动作\n模拟', '## 预防动作\n断言样本保留输入线程字段'))
+        self.assertFalse(self.ledger.exists())
+        self.assertEqual((docs / 'LESSONS.md').read_bytes(), before)
+        publish = app.publish
+
+        def interrupt(path, *args, **kwargs):
+            """只在第一次发布 R 时注入故障，保留实际写出的 L 及待续登记。"""
+            if path.name == 'R00001.md':
+                raise OSError('模拟 R 发布中断')
+            publish(path, *args, **kwargs)
+
+        with patch.object(app, 'publish', interrupt), self.assertRaisesRegex(OSError, '发布中断'):
+            self.call(first, True)
+        pending = app.load(self.ledger)
+        self.assertEqual(pending['runs']['first']['status'], 'pending')
+        self.assertIsNone(pending['cursor'])
+        lesson = docs / 'lessons/L000001.md'
+        original = lesson.read_bytes()
+        for _ in range(2):
+            self.assertEqual(self.call(first, True)['ids'], ['R00001', 'L000001'])
+        special = self.draft('overlap', 'special', 80, 120)
+        path = Path(special['files']['R00002'])
+        path.write_text(path.read_text().replace('"lessonIds": []', '"lessonIds": ["L000001"]')
+                        .replace('核对完成', '用 L000001 的输入断言核对同一事件 X/E1'))
+        source = acceptance / 'overlap.json'
+        data = json.loads(source.read_text())
+        data['evidence'][0].update(lessonIds=['L000001'], reference='开发核对输入线程字段失败')
+        data['evidence'].append(dict(data['evidence'][0], id='B', result='通过', reference='修正样本后复验线程字段通过'))
+        source.write_text(json.dumps(data))
+        self.call(special, True)
+        self.assertEqual(app.load(self.ledger)['cursor']['end'], self.sha[100])
+        clean = self.draft('clean', 'incremental', None, 150)
+        path = Path(clean['files']['R00003'])
+        path.write_text(path.read_text().replace('核对完成', '重叠区间已核对，未发现新事件'))
+        self.assertEqual(clean['commits'], self.sha[101:151])
+        self.assertEqual(clean['ids'], ['R00003'])
+        self.call(clean, True)
+        self.assertEqual(app.load(self.ledger)['cursor']['end'], self.sha[150])
+        self.assertEqual(lesson.read_bytes(), original)
+        result = app.statistics(docs, acceptance)
+        self.assertEqual(result['warnings'], [])
+        row = result['lessons']['L000001']
+        self.assertEqual((row['occurrences'], row['references'], row['checks']), (1, 2, 1))
+        self.assertEqual(row['retrospectiveIds'], ['R00001', 'R00002'])
+        self.assertEqual(len(row['checkSources']), 2)
+        self.assertEqual(row['recommendation']['level'], 'P3')
+        target = docs / 'LESSONS.md'
+        target.write_bytes(before)
+        app.lesson_index.index(docs, write=True)
+        snapshot = target.read_bytes(), target.stat().st_mtime_ns
+        app.lesson_index.index(docs, write=True)
+        self.assertEqual((target.read_bytes(), target.stat().st_mtime_ns), snapshot)
+
     def test_interrupt_after_lesson_then_resume(self):
         """教训已落盘但复盘未发布时，仅原运行能沿用预留编号恢复。"""
         req = self.draft(count=1)
